@@ -1,0 +1,1428 @@
+import Groq from "groq-sdk";
+import { z } from "zod";
+import {
+  type AnalyzeJobPayload,
+  buildProjectEditTimeline,
+  type ClipEditData,
+  type ClipSegment,
+  type ClipViralityScore,
+  type LayoutMode,
+  type LlmAnalysisResult,
+  llmAnalysisResultSchema,
+  type LlmRemixResult,
+  llmRemixResultSchema,
+  normalizeClipEditData,
+  type ProjectLens,
+  refineClipBoundaries,
+  type WordToken,
+} from "@clipstack/shared";
+import { checkAndChargeProjectAnalysisCredits } from "../credits.js";
+import { ensureWorkerSchema, pool } from "../db.js";
+import { publishProjectEvent } from "../redis.js";
+
+const HANGING_STARTER_WORDS = new Set([
+  "you've",
+  "i've",
+  "we've",
+  "they've",
+  "and",
+  "or",
+  "but",
+  "the",
+  "a",
+  "an",
+  "to",
+  "of",
+  "in",
+  "that",
+  "is",
+  "are",
+  "for",
+  "with",
+]);
+
+const FILLER_PREFIX_WORDS = new Set([
+  "now",
+  "and",
+  "so",
+  "okay",
+  "ok",
+  "well",
+  "next",
+  "then",
+  "also",
+]);
+
+const INTRO_TWO_WORD_PREFIXES = new Set(["here is", "this is", "that is"]);
+const INTRO_ONE_WORD_PREFIXES = new Set([
+  "here's",
+  "heres",
+  "this's",
+  "that's",
+  "thats",
+]);
+
+const ORDINAL_WORDS = new Set([
+  "first",
+  "second",
+  "third",
+  "fourth",
+  "fifth",
+  "sixth",
+  "seventh",
+  "eighth",
+  "ninth",
+  "tenth",
+  "1st",
+  "2nd",
+  "3rd",
+  "4th",
+  "5th",
+  "6th",
+  "7th",
+  "8th",
+  "9th",
+  "10th",
+]);
+
+const CARDINAL_WORDS = new Set([
+  "one",
+  "two",
+  "three",
+  "four",
+  "five",
+  "six",
+  "seven",
+  "eight",
+  "nine",
+  "ten",
+]);
+
+const LIST_NOUN_WORDS = new Set([
+  "point",
+  "step",
+  "thing",
+  "one",
+  "rule",
+  "way",
+  "tip",
+  "lesson",
+  "key",
+  "secret",
+  "item",
+  "principle",
+]);
+
+const STANDALONE_LIST_OPENERS = new Set([
+  "first",
+  "second",
+  "third",
+  "fourth",
+  "fifth",
+  "sixth",
+  "seventh",
+  "eighth",
+  "ninth",
+  "tenth",
+  "firstly",
+  "secondly",
+  "thirdly",
+  "fourthly",
+  "fifthly",
+  "lastly",
+  "finally",
+  "one",
+  "two",
+  "three",
+  "four",
+  "five",
+]);
+
+const DANGLING_STARTER_AFTER_PERIOD = new Set([
+  "one",
+  "two",
+  "three",
+  "four",
+  "five",
+  "now",
+  "and",
+  "so",
+  "but",
+  "the",
+  "this",
+  "that",
+  "you",
+  "i",
+  "we",
+  "he",
+  "she",
+  "they",
+  "it",
+  "you've",
+  "i've",
+]);
+
+const DANGLING_TRAILING_WORDS = new Set([
+  "you've",
+  "i've",
+  "we've",
+  "they've",
+  "don't",
+  "doesn't",
+  "won't",
+  "can't",
+  "isn't",
+  "aren't",
+  "and",
+  "or",
+  "but",
+  "the",
+  "a",
+  "an",
+  "to",
+  "of",
+  "in",
+  "for",
+  "with",
+  "that",
+  "which",
+  "who",
+  "if",
+  "when",
+  "because",
+  "so",
+  "as",
+]);
+
+export function normalizeToken(w: string): string {
+  return w
+    .replace(/^[^a-zA-Z0-9']+|[^a-zA-Z0-9']+$/g, "")
+    .toLowerCase();
+}
+
+function isCardinalOrOrdinalOrDigit(norm: string): boolean {
+  return ORDINAL_WORDS.has(norm) || CARDINAL_WORDS.has(norm) || /^\d+$/.test(norm);
+}
+
+function skipOptionalConnectingIsPhrase(
+  words: WordToken[],
+  idx: number,
+  maxIdx: number,
+): number {
+  if (idx > maxIdx) return idx;
+  const norm = normalizeToken(words[idx]!.w);
+  if (norm === "is" || norm === "was" || norm === "are") {
+    let next = idx + 1;
+    if (next <= maxIdx) {
+      const follow = normalizeToken(words[next]!.w);
+      if (follow === "this" || follow === "to") {
+        next += 1;
+      }
+    }
+    return next;
+  }
+  return idx;
+}
+
+export function stripLeadingListNumber(
+  words: WordToken[],
+  startIdx: number,
+  endIdx: number,
+): number {
+  let cursor = startIdx;
+
+  for (let pass = 0; pass < 2; pass++) {
+    let idx = cursor;
+    const windowLimit = Math.min(endIdx - 1, idx + 8);
+    if (idx > windowLimit) break;
+
+    let candidateIdx = idx;
+
+    // Also skip 1-2 trailing words from a previous sentence separated by a >= 0.6s pause before a list-number opener
+    if (cursor === startIdx && pass === 0) {
+      for (let skip = 1; skip <= 2 && idx + skip <= windowLimit; skip++) {
+        const gap = words[idx + skip]!.s - words[idx + skip - 1]!.e;
+        if (gap >= 0.6) {
+          candidateIdx = idx + skip;
+          break;
+        }
+      }
+    }
+
+    // Optional filler prefix tokens
+    while (
+      candidateIdx <= windowLimit &&
+      FILLER_PREFIX_WORDS.has(normalizeToken(words[candidateIdx]!.w))
+    ) {
+      candidateIdx += 1;
+    }
+
+    // Optional intro prefix tokens ("here's", "here is", "this is", "that's")
+    if (candidateIdx <= windowLimit) {
+      const w0 = normalizeToken(words[candidateIdx]!.w);
+      if (INTRO_ONE_WORD_PREFIXES.has(w0)) {
+        candidateIdx += 1;
+      } else if (candidateIdx + 1 <= windowLimit) {
+        const pair = `${w0} ${normalizeToken(words[candidateIdx + 1]!.w)}`;
+        if (INTRO_TWO_WORD_PREFIXES.has(pair)) {
+          candidateIdx += 2;
+        }
+      }
+    }
+
+    if (candidateIdx > windowLimit) break;
+
+    const t0 = normalizeToken(words[candidateIdx]!.w);
+    let matchedEnd: number | null = null;
+
+    // Pattern 1 & 2: "the <ordinal> (point|step|thing|one|...) (is|is this|is to)?"
+    if (t0 === "the" && candidateIdx + 2 <= windowLimit) {
+      const t1 = normalizeToken(words[candidateIdx + 1]!.w);
+      const t2 = normalizeToken(words[candidateIdx + 2]!.w);
+      if (ORDINAL_WORDS.has(t1) && LIST_NOUN_WORDS.has(t2)) {
+        matchedEnd = skipOptionalConnectingIsPhrase(
+          words,
+          candidateIdx + 3,
+          windowLimit,
+        );
+      }
+    }
+
+    // Pattern 3: "(number|step|point|...) (<cardinal>|<ordinal>|\d+) (is|is this|is to)?"
+    if (
+      matchedEnd === null &&
+      (t0 === "number" || LIST_NOUN_WORDS.has(t0)) &&
+      t0 !== "one" &&
+      candidateIdx + 1 <= windowLimit
+    ) {
+      const t1 = normalizeToken(words[candidateIdx + 1]!.w);
+      if (isCardinalOrOrdinalOrDigit(t1)) {
+        matchedEnd = skipOptionalConnectingIsPhrase(
+          words,
+          candidateIdx + 2,
+          windowLimit,
+        );
+      }
+    }
+
+    // Pattern 4: Standalone ordinal/number opener followed by punctuation or "is" / "of all"
+    if (matchedEnd === null && STANDALONE_LIST_OPENERS.has(t0)) {
+      const raw0 = words[candidateIdx]!.w.trim();
+      const hasTrailPunct = /[,.:;\-]$/.test(raw0);
+      const nextNorm =
+        candidateIdx + 1 <= windowLimit
+          ? normalizeToken(words[candidateIdx + 1]!.w)
+          : "";
+      const next2Norm =
+        candidateIdx + 2 <= windowLimit
+          ? normalizeToken(words[candidateIdx + 2]!.w)
+          : "";
+
+      if (nextNorm === "of" && next2Norm === "all") {
+        matchedEnd = candidateIdx + 3;
+      } else if (nextNorm === "is") {
+        matchedEnd = skipOptionalConnectingIsPhrase(
+          words,
+          candidateIdx + 1,
+          windowLimit,
+        );
+      } else if (hasTrailPunct) {
+        matchedEnd = candidateIdx + 1;
+      }
+    }
+
+    if (matchedEnd === null || matchedEnd <= cursor) {
+      break;
+    }
+
+    // Safety guard: keep at least 2 words and >= 0.8s remaining
+    if (
+      endIdx - matchedEnd >= 1 &&
+      matchedEnd <= endIdx &&
+      words[endIdx]!.e - words[matchedEnd]!.s >= 0.8
+    ) {
+      cursor = matchedEnd;
+    } else {
+      break;
+    }
+  }
+
+  return cursor;
+}
+
+export function trimDanglingTrailingWords(
+  words: WordToken[],
+  startIdx: number,
+  endIdx: number,
+): number {
+  let cursor = endIdx;
+  if (cursor <= startIdx + 2) return cursor;
+
+  const canTrimTo = (nextEnd: number): boolean =>
+    nextEnd > startIdx + 1 &&
+    words[nextEnd]!.e - words[startIdx]!.s >= 1.0;
+
+  // Case A: "...very basic things. One"
+  if (
+    cursor - 1 >= startIdx + 1 &&
+    /[.!?]$/.test(words[cursor - 1]!.w) &&
+    !/[.!?]$/.test(words[cursor]!.w) &&
+    canTrimTo(cursor - 1)
+  ) {
+    cursor -= 1;
+  }
+
+  // Case B: "...sentence end. One more" -> step back past sentence boundary if short starter leaked
+  if (
+    cursor - 2 >= startIdx + 1 &&
+    /[.!?]$/.test(words[cursor - 2]!.w) &&
+    !/[.!?]$/.test(words[cursor]!.w) &&
+    DANGLING_STARTER_AFTER_PERIOD.has(normalizeToken(words[cursor - 1]!.w)) &&
+    canTrimTo(cursor - 2)
+  ) {
+    cursor -= 2;
+  }
+
+  // Case C: Up to 2 iterations for clear dangling trailing words
+  for (let i = 0; i < 2; i++) {
+    if (cursor <= startIdx + 2) break;
+    const rawLast = words[cursor]!.w.trim();
+    if (/[.!?]$/.test(rawLast)) break;
+    const normLast = normalizeToken(rawLast);
+    if (DANGLING_TRAILING_WORDS.has(normLast) && canTrimTo(cursor - 1)) {
+      cursor -= 1;
+    } else {
+      break;
+    }
+  }
+
+  return cursor;
+}
+
+export function groupWordsIntoTimestampedSentences(words: WordToken[]): string {
+  const sentences: string[] = [];
+  let current: WordToken[] = [];
+
+  for (let i = 0; i < words.length; i++) {
+    const token = words[i]!;
+    const nextToken = words[i + 1];
+    current.push(token);
+
+    const endsSentence = /[.!?]$/.test(token.w);
+    const pauseGap = nextToken ? nextToken.s - token.e : 0;
+    const hasMajorPause = pauseGap >= 0.7;
+    const hasPause = pauseGap >= 0.35;
+    const hasClausePunct = /[,;:]$/.test(token.w);
+    const isHangingStarter = HANGING_STARTER_WORDS.has(normalizeToken(token.w));
+
+    const shouldBreak =
+      endsSentence && (current.length >= 10 || pauseGap >= 0.6) ||
+      hasMajorPause ||
+      (hasPause && current.length >= 8) ||
+      (hasClausePunct && current.length >= 14) ||
+      (current.length >= 22 && !isHangingStarter) ||
+      current.length >= 26;
+
+    if (shouldBreak && current.length > 0) {
+      const first = current[0]!;
+      const last = current[current.length - 1]!;
+      sentences.push(
+        `[${first.s.toFixed(1)}-${last.e.toFixed(1)}] ${current.map((w) => w.w).join(" ")}`,
+      );
+      current = [];
+    }
+  }
+  if (current.length > 0) {
+    const first = current[0]!;
+    const last = current[current.length - 1]!;
+    sentences.push(
+      `[${first.s.toFixed(1)}-${last.e.toFixed(1)}] ${current.map((w) => w.w).join(" ")}`,
+    );
+  }
+  return sentences.join("\n");
+}
+
+export function splitTranscriptIntoChunks(
+  words: WordToken[],
+  maxCharsPerChunk = 11500,
+): string[] {
+  const formatted = groupWordsIntoTimestampedSentences(words);
+  if (!formatted) return [];
+  if (formatted.length <= maxCharsPerChunk) {
+    return [formatted];
+  }
+
+  const lines = formatted.split("\n");
+  const chunks: string[] = [];
+  let currentLines: string[] = [];
+  let currentLen = 0;
+
+  for (const line of lines) {
+    const addLen = line.length + (currentLines.length > 0 ? 1 : 0);
+    if (currentLines.length > 0 && currentLen + addLen > maxCharsPerChunk) {
+      chunks.push(currentLines.join("\n"));
+      currentLines = [line];
+      currentLen = line.length;
+    } else {
+      currentLines.push(line);
+      currentLen += addLen;
+    }
+  }
+
+  if (currentLines.length > 0) {
+    chunks.push(currentLines.join("\n"));
+  }
+
+  return chunks;
+}
+
+export function extractJsonObject(raw: string): unknown {
+  const cleaned = raw
+    .trim()
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  const firstBrace = cleaned.indexOf("{");
+  const lastBrace = cleaned.lastIndexOf("}");
+  const slice =
+    firstBrace !== -1 && lastBrace > firstBrace
+      ? cleaned.slice(firstBrace, lastBrace + 1)
+      : cleaned;
+  return JSON.parse(slice) as unknown;
+}
+
+function parseGroqRetryWaitMs(err: unknown): number {
+  const msg = err instanceof Error ? err.message : String(err);
+  const match = /try again in\s+(\d+(?:\.\d+)?)\s*(ms|s|m)/i.exec(msg);
+  if (match) {
+    const val = Number.parseFloat(match[1]!);
+    const unit = match[2]!.toLowerCase();
+    const baseMs =
+      unit === "ms" ? val : unit === "m" ? val * 60_000 : val * 1000;
+    return Math.min(75_000, Math.max(2000, Math.round(baseMs + 1500)));
+  }
+
+  const anyErr = err as { headers?: Record<string, string> | { get?: (k: string) => string | null } };
+  const retryAfterRaw =
+    typeof anyErr?.headers?.get === "function"
+      ? anyErr.headers.get("retry-after")
+      : (anyErr?.headers as Record<string, string> | undefined)?.["retry-after"];
+  if (retryAfterRaw) {
+    const secs = Number.parseFloat(retryAfterRaw);
+    if (Number.isFinite(secs) && secs > 0) {
+      return Math.min(75_000, Math.max(2000, Math.round(secs * 1000 + 1500)));
+    }
+  }
+
+  return 20_000;
+}
+
+function getHttpStatus(err: unknown): number | undefined {
+  const anyErr = err as { status?: number; statusCode?: number };
+  if (typeof anyErr?.status === "number") return anyErr.status;
+  if (typeof anyErr?.statusCode === "number") return anyErr.statusCode;
+  return undefined;
+}
+
+export async function createGroqCompletionWithRetry(
+  groq: Groq,
+  params: {
+    model: string;
+    temperature: number;
+    systemPrompt: string;
+    userPrompt: string;
+    useJsonMode?: boolean;
+    maxRetries?: number;
+  },
+): Promise<string> {
+  const {
+    model,
+    temperature,
+    systemPrompt,
+    userPrompt,
+    useJsonMode = true,
+    maxRetries = 5,
+  } = params;
+
+  let jsonMode = useJsonMode;
+  let transientAttempts = 0;
+
+  for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
+    try {
+      const completion = await groq.chat.completions.create({
+        model,
+        temperature,
+        ...(jsonMode ? { response_format: { type: "json_object" as const } } : {}),
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt },
+        ],
+      });
+      const content = completion.choices[0]?.message?.content;
+      if (!content) {
+        throw new Error("Groq LLM returned an empty response");
+      }
+      return content;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const status = getHttpStatus(err);
+
+      if (msg.includes("json_validate_failed") && jsonMode) {
+        jsonMode = false;
+        continue;
+      }
+
+      if (status === 413 || msg.includes("Request too large")) {
+        throw err;
+      }
+
+      const isRateLimit =
+        status === 429 ||
+        msg.includes("try again in") ||
+        (msg.includes("rate_limit_exceeded") && status !== 413);
+
+      if (isRateLimit && attempt <= maxRetries) {
+        const waitMs = parseGroqRetryWaitMs(err);
+        console.log(
+          `[worker:groq] Rate limit hit, waiting ${(waitMs / 1000).toFixed(1)}s before retry (attempt ${attempt}/${maxRetries})...`,
+        );
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+        continue;
+      }
+
+      const isTransient =
+        (status !== undefined && status >= 500) ||
+        /ECONNRESET|ETIMEDOUT|fetch failed|network/i.test(msg);
+
+      if (isTransient && transientAttempts < 2) {
+        transientAttempts += 1;
+        await new Promise((resolve) =>
+          setTimeout(resolve, 3000 * transientAttempts),
+        );
+        continue;
+      }
+
+      throw err;
+    }
+  }
+
+  throw new Error("Groq LLM request failed after maximum retries");
+}
+
+function findBestWordRange(
+  words: WordToken[],
+  rawStart: number,
+  rawEnd: number,
+): { startIdx: number; endIdx: number } {
+  let bestStartIdx = 0;
+  let minStartDiff = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < words.length; i++) {
+    const diff = Math.abs(words[i]!.s - rawStart);
+    if (diff < minStartDiff) {
+      minStartDiff = diff;
+      bestStartIdx = i;
+    }
+  }
+
+  let bestEndIdx = words.length - 1;
+  let minEndDiff = Number.POSITIVE_INFINITY;
+  for (let i = bestStartIdx; i < words.length; i++) {
+    const diff = Math.abs(words[i]!.e - rawEnd);
+    if (diff < minEndDiff) {
+      minEndDiff = diff;
+      bestEndIdx = i;
+    }
+  }
+
+  if (bestEndIdx < bestStartIdx) {
+    bestEndIdx = bestStartIdx;
+  }
+
+  return { startIdx: bestStartIdx, endIdx: bestEndIdx };
+}
+
+export function snapToWordBoundaries(
+  words: WordToken[],
+  rawStart: number,
+  rawEnd: number,
+  options?: { stripListNumbers?: boolean },
+): { startSec: number; endSec: number } {
+  if (words.length === 0) {
+    return {
+      startSec: Math.max(0, Number(rawStart.toFixed(3))),
+      endSec: Math.max(rawStart + 1, Number(rawEnd.toFixed(3))),
+    };
+  }
+
+  let { startIdx, endIdx } = findBestWordRange(words, rawStart, rawEnd);
+  if (options?.stripListNumbers) {
+    startIdx = stripLeadingListNumber(words, startIdx, endIdx);
+  }
+  endIdx = trimDanglingTrailingWords(words, startIdx, endIdx);
+
+  const refined = refineClipBoundaries(words, startIdx, endIdx, {
+    searchRadiusWords: 5,
+    minDurationSec: 1.5,
+  });
+
+  return {
+    startSec: refined.startSec,
+    endSec: refined.endSec,
+  };
+}
+
+export function snapSegmentsToWordBoundaries(
+  words: WordToken[],
+  rawSegments?: ClipSegment[] | null,
+  fallbackStart?: number,
+  fallbackEnd?: number,
+  options?: { stripListNumbers?: boolean },
+): ClipSegment[] {
+  const candidates: ClipSegment[] =
+    Array.isArray(rawSegments) && rawSegments.length > 0
+      ? rawSegments
+      : fallbackStart !== undefined && fallbackEnd !== undefined
+        ? [{ start_sec: fallbackStart, end_sec: fallbackEnd }]
+        : [];
+
+  const snapped: ClipSegment[] = [];
+  for (const seg of candidates) {
+    if (
+      !Number.isFinite(seg.start_sec) ||
+      !Number.isFinite(seg.end_sec) ||
+      seg.end_sec <= seg.start_sec
+    ) {
+      continue;
+    }
+    const { startSec, endSec } = snapToWordBoundaries(
+      words,
+      seg.start_sec,
+      seg.end_sec,
+      options,
+    );
+    if (endSec <= startSec) continue;
+
+    // Skip if any already-accepted segment completely contains this range
+    const containedInExisting = snapped.some(
+      (existing) =>
+        startSec >= existing.start_sec - 0.3 &&
+        endSec <= existing.end_sec + 0.3,
+    );
+    if (containedInExisting) {
+      continue;
+    }
+
+    // Merge if overlapping or nearly touching the immediately previous segment
+    const prev = snapped[snapped.length - 1];
+    if (
+      prev &&
+      startSec <= prev.end_sec + 0.35 &&
+      endSec >= prev.start_sec - 0.35
+    ) {
+      prev.start_sec = Number(Math.min(prev.start_sec, startSec).toFixed(3));
+      prev.end_sec = Number(Math.max(prev.end_sec, endSec).toFixed(3));
+      continue;
+    }
+
+    // Skip if overlapping any earlier non-adjacent segment to avoid repeating lines
+    const overlapsEarlier = snapped
+      .slice(0, -1)
+      .some(
+        (existing) =>
+          startSec < existing.end_sec - 0.1 && endSec > existing.start_sec + 0.1,
+      );
+    if (overlapsEarlier) {
+      continue;
+    }
+
+    snapped.push({ start_sec: startSec, end_sec: endSec });
+  }
+
+  if (snapped.length === 0 && words.length > 0) {
+    const first = words[0]!;
+    const last = words[Math.min(words.length - 1, 60)]!;
+    snapped.push({ start_sec: first.s, end_sec: Math.max(first.s + 0.5, last.e) });
+  }
+
+  return snapped;
+}
+
+function describeLens(lens: ProjectLens, customPrompt: string | null): string {
+  switch (lens) {
+    case "best_hook":
+      return "Focus on the sharpest opening hooks, curiosity gaps, and high-retention story beats.";
+    case "contrarian_take":
+      return "Focus on bold, counter-intuitive perspectives, myth-busting insights, and strong creator opinions.";
+    case "custom_prompt":
+      return customPrompt?.trim()
+        ? `Follow this custom creator lens closely: ${customPrompt.trim()}`
+        : "Find the most compelling self-contained segments for solo creator social distribution.";
+    case "actionable_tip":
+    default:
+      return "Focus on concrete, step-by-step advice, frameworks, and practical takeaways viewers can immediately apply.";
+  }
+}
+
+export function buildClipViralityScore(
+  rawScore: ClipViralityScore | undefined,
+  hookReason: string,
+  segments: ClipSegment[],
+): ClipViralityScore {
+  const clamp = (v: number, min: number, max: number) =>
+    Math.min(max, Math.max(min, v));
+
+  if (rawScore) {
+    return {
+      value: Math.round(clamp(rawScore.value, 0, 100)),
+      hook: Number(clamp(rawScore.hook, 0, 10).toFixed(1)),
+      completeness: Number(clamp(rawScore.completeness, 0, 10).toFixed(1)),
+      payoff: Number(clamp(rawScore.payoff, 0, 10).toFixed(1)),
+      reason: rawScore.reason.trim().slice(0, 280),
+    };
+  }
+
+  const durSec = segments.reduce((s, seg) => s + (seg.end_sec - seg.start_sec), 0);
+  const idealDurBonus = durSec >= 20 && durSec <= 65 ? 8.2 : 7.2;
+  const hook = segments.length > 1 ? 8.4 : 7.8;
+  const completeness = idealDurBonus;
+  const payoff = segments.length > 1 ? 8.5 : 7.9;
+  const value = Math.round(((hook + completeness + payoff) / 30) * 100);
+  const shortReason = hookReason.split(/[.!?]/)[0]?.trim() || "Strong standalone insight";
+
+  return {
+    value,
+    hook,
+    completeness,
+    payoff,
+    reason: shortReason.slice(0, 240),
+  };
+}
+
+export async function syncProjectEditTimeline(projectId: string): Promise<void> {
+  const projRes = await pool.query<{
+    source_r2_key: string | null;
+    proxy_r2_key: string | null;
+    fps: string | null;
+    duration_sec: string | null;
+    width: number | null;
+    height: number | null;
+  }>(
+    `SELECT source_r2_key, proxy_r2_key, fps, duration_sec, width, height
+     FROM projects
+     WHERE id = $1`,
+    [projectId],
+  );
+  const proj = projRes.rows[0];
+  if (!proj) return;
+
+  const [transcriptRes, clipsRes] = await Promise.all([
+    pool.query<{ words: WordToken[] }>(
+      "SELECT words FROM transcripts WHERE project_id = $1",
+      [projectId],
+    ),
+    pool.query<{
+      id: string;
+      title: string;
+      start_sec: string;
+      end_sec: string;
+      segments: ClipSegment[];
+      layout_mode: LayoutMode;
+      crop_config: { xOffsetRatio?: number; autoTrack?: boolean } | null;
+      caption_preset: string;
+      edit_data: Partial<ClipEditData> | null;
+    }>(
+      `SELECT id, title, start_sec, end_sec, segments, layout_mode, crop_config, caption_preset, edit_data
+       FROM clips
+       WHERE project_id = $1
+       ORDER BY start_sec ASC`,
+      [projectId],
+    ),
+  ]);
+
+  const timeline = buildProjectEditTimeline({
+    source: {
+      original: proj.source_r2_key,
+      proxy: proj.proxy_r2_key,
+      fps: Number.parseFloat(proj.fps ?? "30") || 30,
+      durationSec: Number.parseFloat(proj.duration_sec ?? "0") || 0,
+      width: proj.width ?? 1920,
+      height: proj.height ?? 1080,
+    },
+    words: Array.isArray(transcriptRes.rows[0]?.words)
+      ? transcriptRes.rows[0]!.words
+      : [],
+    clips: clipsRes.rows.map((c) => ({
+      id: c.id,
+      title: c.title,
+      start_sec: Number(c.start_sec),
+      end_sec: Number(c.end_sec),
+      segments: Array.isArray(c.segments) ? c.segments : [],
+      layout_mode: c.layout_mode,
+      crop_config: c.crop_config,
+      caption_preset: c.caption_preset,
+      edit_data: c.edit_data,
+    })),
+  });
+
+  await pool.query(
+    "UPDATE projects SET edit_timeline = $1::jsonb WHERE id = $2",
+    [JSON.stringify(timeline), projectId],
+  );
+}
+
+function buildMockAnalysis(
+  words: WordToken[],
+  title: string,
+): { single: LlmAnalysisResult; remixes: LlmRemixResult["clips"] } {
+  const firstStart = words[0]?.s ?? 0;
+  const lastEnd = words[words.length - 1]?.e ?? 60;
+  const span = Math.max(10, lastEnd - firstStart);
+  const mid = firstStart + span * 0.5;
+  const seg1End = Number((firstStart + Math.min(12, span * 0.25)).toFixed(3));
+  const seg2Start = Number((firstStart + span * 0.55).toFixed(3));
+  const seg2End = Number(
+    Math.min(lastEnd, seg2Start + Math.min(14, span * 0.25)).toFixed(3),
+  );
+
+  return {
+    single: {
+      clips: [
+        {
+          title: `Why Transcript-First Editing Wins (${title})`,
+          hook_reason:
+            "Opens with a relatable creator pain point and immediately reframes the workflow.",
+          start_sec: firstStart,
+          end_sec: Math.min(lastEnd, firstStart + Math.min(45, span * 0.6)),
+          score: {
+            value: 84,
+            hook: 8.6,
+            completeness: 8.5,
+            payoff: 8.1,
+            reason: "Strong contrarian opener with a clear transcript-first takeaway.",
+          },
+        },
+        {
+          title: "One Video Into a Week of Vertical Clips",
+          hook_reason:
+            "Delivers the concrete video-clipping payoff with clear next steps.",
+          start_sec: Math.max(firstStart, mid - 5),
+          end_sec: lastEnd,
+          score: {
+            value: 79,
+            hook: 7.7,
+            completeness: 8.2,
+            payoff: 8.0,
+            reason: "Concrete step-by-step payoff that stands alone cleanly.",
+          },
+        },
+      ],
+    },
+    remixes: [
+      {
+        title: `Highlight Remix: ${title.slice(0, 48)}`,
+        hook_reason:
+          "Stitches the opening hook together with the core payoff segment.",
+        segments: [
+          { start_sec: firstStart, end_sec: seg1End },
+          { start_sec: seg2Start, end_sec: seg2End },
+        ],
+        score: {
+          value: 88,
+          hook: 9.0,
+          completeness: 8.6,
+          payoff: 8.8,
+          reason: "Fast-paced hook-to-payoff stitch with zero filler.",
+        },
+      },
+    ],
+  };
+}
+
+export async function processAnalyzeJob(
+  payload: AnalyzeJobPayload,
+): Promise<void> {
+  const { projectId } = payload;
+
+  try {
+    await ensureWorkerSchema();
+    const projectRes = await pool.query<{
+      id: string;
+      user_id: string;
+      title: string;
+      lens: ProjectLens;
+      custom_prompt: string | null;
+      duration_sec: string | null;
+    }>(
+      `SELECT p.id, p.user_id, p.title, p.lens, p.custom_prompt, p.duration_sec
+       FROM projects p
+       WHERE p.id = $1`,
+      [projectId],
+    );
+
+    const project = projectRes.rows[0];
+    if (!project) {
+      throw new Error(`Project not found: ${projectId}`);
+    }
+
+    const transcriptRes = await pool.query<{
+      full_text: string;
+      words: WordToken[];
+    }>("SELECT full_text, words FROM transcripts WHERE project_id = $1", [
+      projectId,
+    ]);
+    const transcript = transcriptRes.rows[0];
+    if (!transcript) {
+      throw new Error(`Transcript not found for project ${projectId}`);
+    }
+
+    const durationSec = Number.parseFloat(project.duration_sec ?? "0") || 60;
+    // Check balance and charge once per project BEFORE starting AI analysis
+    await checkAndChargeProjectAnalysisCredits(projectId, durationSec);
+
+    const words = Array.isArray(transcript.words) ? transcript.words : [];
+
+    let result: LlmAnalysisResult;
+    let autoRemixes: LlmRemixResult["clips"] = [];
+
+    if (process.env.DEV_MOCK_AI === "true") {
+      const mock = buildMockAnalysis(words, project.title);
+      result = mock.single;
+      autoRemixes = mock.remixes;
+    } else {
+      const apiKey = process.env.GROQ_API_KEY?.trim();
+      if (!apiKey) {
+        throw new Error(
+          "GROQ_API_KEY is not set. Provide a Groq API key or set DEV_MOCK_AI=true.",
+        );
+      }
+
+      const groq = new Groq({ apiKey });
+      const model = process.env.GROQ_LLM_MODEL || "openai/gpt-oss-120b";
+      const chunks = splitTranscriptIntoChunks(words, 11500);
+
+      if (chunks.length <= 1) {
+        const timestampedTranscript = chunks[0] ?? "";
+        const systemPrompt = `You are an expert solo-creator short-form video editor.
+Analyze the timestamped transcript and return ONLY valid JSON matching this exact shape:
+{
+  "clips": [
+    {
+      "title": "Concise punchy title",
+      "hook_reason": "1-2 sentences explaining why this segment works under the chosen lens",
+      "start_sec": 12.4,
+      "end_sec": 54.8,
+      "score": {
+        "value": 82,
+        "hook": 8.4,
+        "completeness": 8.1,
+        "payoff": 8.0,
+        "reason": "One-line estimate reason covering hook strength and payoff."
+      }
+    }
+  ]
+}
+
+Rules:
+- Propose 5 to 8 self-contained clips (or fewer if the video is shorter than 2 minutes) targeting 25 to 75 seconds each.
+- Exclude spoken list/outline number lead-ins (e.g., "Here's the first one", "The second point is", "Now here's number three", "Number five is", "That's number one") so every standalone clip opens cleanly on the actual insight/advice.
+- Start and end every clip on complete spoken sentences without mid-thought openers ("and", "so", "but", unbound pronouns) or dangling trailing words.
+- Every start_sec and end_sec MUST come from the provided transcript timestamps. Never invent timestamps beyond the transcript.
+- score is a structured quality estimate: value (0-100), hook (0-10), completeness (0-10), payoff (0-10), and a concise 1-line reason.`;
+
+        const userPrompt = `Project Title: ${project.title}
+Editorial Lens: ${describeLens(project.lens, project.custom_prompt)}
+
+Timestamped Transcript:
+${timestampedTranscript}`;
+
+        const content = await createGroqCompletionWithRetry(groq, {
+          model,
+          temperature: 0.35,
+          systemPrompt,
+          userPrompt,
+        });
+
+        const parsedJson = extractJsonObject(content);
+        result = llmAnalysisResultSchema.parse(parsedJson);
+
+        // Also generate 2 to 4 multi-cut stitched remixes
+        try {
+          const autoRemixSystemPrompt = `You are an expert short-form video editor specializing in remixing and stitching highlights from long-form transcripts.
+Return ONLY valid JSON matching this exact shape:
+{
+  "clips": [
+    {
+      "title": "Concise punchy remix title",
+      "hook_reason": "1-2 sentences explaining why these combined moments work together",
+      "segments": [
+        { "start_sec": 12.4, "end_sec": 24.8 },
+        { "start_sec": 134.2, "end_sec": 152.0 }
+      ]
+    }
+  ]
+}
+
+Rules:
+- Generate 2 to 4 stitched multi-segment highlight clips under the creator's editorial lens.
+- EVERY clip MUST combine 2 to 5 separate non-contiguous timestamp entries in "segments" pulled from across the transcript into one cohesive 25 to 75 second highlight. Never return a 1-segment clip.
+- Exclude spoken point/step/list numbers from the start of segments so each cut opens cleanly on the core point.
+- Every segment MUST be at least 4 seconds, end on a completed sentence, and NOT overlap any other segment in the same clip.
+- Every start_sec and end_sec MUST come strictly from the provided transcript timestamps.`;
+
+          const autoRemixUserPrompt = `Project Title: ${project.title}
+Editorial Lens: ${describeLens(project.lens, project.custom_prompt)}
+
+Timestamped Transcript:
+${timestampedTranscript}`;
+
+          const remixContent = await createGroqCompletionWithRetry(groq, {
+            model,
+            temperature: 0.4,
+            systemPrompt: autoRemixSystemPrompt,
+            userPrompt: autoRemixUserPrompt,
+          });
+          const parsedRemix = llmRemixResultSchema.parse(
+            extractJsonObject(remixContent),
+          );
+          autoRemixes = parsedRemix.clips;
+        } catch (err) {
+          console.warn(
+            `[worker:analyze] Auto-remix generation failed for project ${projectId}:`,
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      } else {
+        const chunkMapSchema = z.object({
+          clips: z
+            .array(
+              z.object({
+                title: z.string().trim().min(1).max(180),
+                hook_reason: z.string().trim().min(1).max(500),
+                start_sec: z.number().nonnegative(),
+                end_sec: z.number().positive(),
+              }),
+            )
+            .default([]),
+          remix_moments: z
+            .array(
+              z.object({
+                label: z.string().trim().min(1).max(120),
+                quote_summary: z.string().trim().min(1).max(320),
+                start_sec: z.number().nonnegative(),
+                end_sec: z.number().positive(),
+              }),
+            )
+            .default([]),
+        });
+
+        const mapSystemPrompt = `You are an expert solo-creator short-form video editor.
+Analyze this transcript section and return ONLY valid JSON matching this exact shape:
+{
+  "clips": [
+    {
+      "title": "Concise punchy title",
+      "hook_reason": "1-2 sentences explaining why this segment works under the chosen lens",
+      "start_sec": 12.4,
+      "end_sec": 54.8
+    }
+  ],
+  "remix_moments": [
+    {
+      "label": "Short topic label",
+      "quote_summary": "Concise summary of what is said in this moment",
+      "start_sec": 12.4,
+      "end_sec": 26.8
+    }
+  ]
+}
+
+Rules:
+- clips: Propose 2 to 4 best self-contained clips from THIS section targeting 25 to 75 seconds each.
+- remix_moments: Extract 3 to 5 punchy non-overlapping 4 to 18 second moments from THIS section suitable for stitching into multi-cut highlight remixes.
+- Exclude spoken list/outline number lead-ins (e.g., "Here's the first one", "The second point is", "Now here's number three", "Number five is", "That's number one") so every clip and moment opens cleanly on the actual insight.
+- Start and end every clip and moment on complete spoken sentences without dangling trailing words.
+- Every start_sec and end_sec MUST come strictly from the provided transcript timestamps.`;
+
+        const allCandidates: Array<{
+          title: string;
+          hook_reason: string;
+          start_sec: number;
+          end_sec: number;
+        }> = [];
+        const allRemixMoments: Array<{
+          label: string;
+          quote_summary: string;
+          start_sec: number;
+          end_sec: number;
+        }> = [];
+
+        for (let idx = 0; idx < chunks.length; idx++) {
+          const chunkUserPrompt = `Project Title: ${project.title}
+Section ${idx + 1} of ${chunks.length}
+Editorial Lens: ${describeLens(project.lens, project.custom_prompt)}
+
+Timestamped Transcript Section:
+${chunks[idx]!}`;
+
+          const chunkContent = await createGroqCompletionWithRetry(groq, {
+            model,
+            temperature: 0.35,
+            systemPrompt: mapSystemPrompt,
+            userPrompt: chunkUserPrompt,
+          });
+          const parsedChunk = chunkMapSchema.parse(
+            extractJsonObject(chunkContent),
+          );
+          allCandidates.push(...parsedChunk.clips);
+          for (const m of parsedChunk.remix_moments) {
+            if (m.end_sec - m.start_sec >= 3.5) {
+              allRemixMoments.push(m);
+            }
+          }
+        }
+
+        const reduceSchema = z.object({
+          selected_clip_indices: z
+            .array(z.number().int().nonnegative())
+            .default([]),
+        });
+
+        const reduceSystemPrompt = `You are an expert solo-creator short-form video editor.
+Review the candidate clips across the full video, and return ONLY valid JSON matching this exact shape:
+{
+  "selected_clip_indices": [0, 2, 4, 6, 8, 10]
+}
+
+Rules:
+- Select 5 to 8 candidate clip indices representing the strongest, most diverse non-overlapping video clips across the entire video.`;
+
+        const candidatesText = allCandidates
+          .map(
+            (c, idx) =>
+              `[${idx}] "${c.title}" (${c.start_sec.toFixed(1)}-${c.end_sec.toFixed(1)}): ${c.hook_reason}`,
+          )
+          .join("\n");
+
+        const reduceUserPrompt = `Project Title: ${project.title}
+Editorial Lens: ${describeLens(project.lens, project.custom_prompt)}
+
+Candidate Clips:
+${candidatesText}`;
+
+        const reduceContent = await createGroqCompletionWithRetry(groq, {
+          model,
+          temperature: 0.35,
+          systemPrompt: reduceSystemPrompt,
+          userPrompt: reduceUserPrompt,
+        });
+        const reduced = reduceSchema.parse(extractJsonObject(reduceContent));
+
+        const seenIndices = new Set<number>();
+        const pickedClips = reduced.selected_clip_indices
+          .filter((i) => {
+            if (i < 0 || i >= allCandidates.length || seenIndices.has(i)) {
+              return false;
+            }
+            seenIndices.add(i);
+            return true;
+          })
+          .slice(0, 8)
+          .map((i) => allCandidates[i]!);
+
+        if (pickedClips.length === 0 && allCandidates.length > 0) {
+          const step = Math.max(1, Math.floor(allCandidates.length / 8));
+          for (
+            let i = 0;
+            i < allCandidates.length && pickedClips.length < 8;
+            i += step
+          ) {
+            pickedClips.push(allCandidates[i]!);
+          }
+        }
+
+        result = llmAnalysisResultSchema.parse({
+          clips: pickedClips,
+        });
+
+        // Also assemble 3 to 4 multi-cut stitched remixes across the full video
+        if (allRemixMoments.length >= 2) {
+          try {
+            const reduceRemixSystemPrompt = `You are an expert short-form video editor assembling stitched highlight remixes from timestamped moments pulled across a long-form video.
+Return ONLY valid JSON matching this exact shape:
+{
+  "clips": [
+    {
+      "title": "Concise punchy remix title",
+      "hook_reason": "1-2 sentences explaining why these combined moments work together",
+      "segments": [
+        { "start_sec": 12.4, "end_sec": 24.8 },
+        { "start_sec": 134.2, "end_sec": 152.0 }
+      ]
+    }
+  ]
+}
+
+Rules:
+- Assemble 3 to 4 cohesive 25 to 75 second stitched remix clips under the creator's editorial lens.
+- EVERY clip MUST combine 2 to 5 separate non-contiguous entries in "segments" from different parts of the video. Never return a 1-segment clip.
+- You MUST use exact start_sec and end_sec ranges from the Extracted Moments list below.`;
+
+            const momentsListText = allRemixMoments
+              .map(
+                (m, i) =>
+                  `[${i + 1}] (${m.start_sec.toFixed(2)} - ${m.end_sec.toFixed(2)}) ${m.label}: ${m.quote_summary}`,
+              )
+              .join("\n");
+
+            const reduceRemixUserPrompt = `Project Title: ${project.title}
+Editorial Lens: ${describeLens(project.lens, project.custom_prompt)}
+
+Extracted Moments Across Full Video:
+${momentsListText}`;
+
+            const remixContent = await createGroqCompletionWithRetry(groq, {
+              model,
+              temperature: 0.4,
+              systemPrompt: reduceRemixSystemPrompt,
+              userPrompt: reduceRemixUserPrompt,
+            });
+            const parsedRemix = llmRemixResultSchema.parse(
+              extractJsonObject(remixContent),
+            );
+            autoRemixes = parsedRemix.clips;
+          } catch (err) {
+            console.warn(
+              `[worker:analyze] Multi-chunk auto-remix failed for project ${projectId}:`,
+              err instanceof Error ? err.message : String(err),
+            );
+          }
+        }
+      }
+    }
+
+    // Clear previous drafts if re-running analysis
+    await pool.query("DELETE FROM clips WHERE project_id = $1", [projectId]);
+    await pool.query("DELETE FROM written_assets WHERE project_id = $1", [
+      projectId,
+    ]);
+
+    // Insert single continuous clips (normalized to 1 segment)
+    for (const clip of result.clips) {
+      const snappedSegments = snapSegmentsToWordBoundaries(
+        words,
+        clip.segments,
+        clip.start_sec,
+        clip.end_sec,
+        { stripListNumbers: true },
+      );
+      if (snappedSegments.length === 0) continue;
+      const firstSeg = snappedSegments[0]!;
+      const lastSeg = snappedSegments[snappedSegments.length - 1]!;
+      const singleSegment: ClipSegment[] = [
+        { start_sec: firstSeg.start_sec, end_sec: lastSeg.end_sec },
+      ];
+      const clipScore = buildClipViralityScore(
+        clip.score,
+        clip.hook_reason,
+        singleSegment,
+      );
+      const editData = normalizeClipEditData({
+        raw: { score: clipScore },
+        startSec: firstSeg.start_sec,
+        endSec: lastSeg.end_sec,
+        segments: singleSegment,
+        layoutMode: "crop_9_16",
+        xOffsetRatio: 0.5,
+        autoTrack: true,
+        captionPreset: "karaoke_lime",
+      });
+
+      await pool.query(
+        `INSERT INTO clips (project_id, title, hook_reason, start_sec, end_sec, segments, layout_mode, crop_config, caption_preset, edit_data, status)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'crop_9_16', '{"xOffsetRatio": 0.5, "autoTrack": true}'::jsonb, 'karaoke_lime', $7::jsonb, 'draft')`,
+        [
+          projectId,
+          clip.title,
+          clip.hook_reason,
+          firstSeg.start_sec,
+          lastSeg.end_sec,
+          JSON.stringify(singleSegment),
+          JSON.stringify(editData),
+        ],
+      );
+    }
+
+    // Insert auto-generated multi-cut stitched remixes (>= 2 segments strictly)
+    for (const rClip of autoRemixes) {
+      const snappedSegments = snapSegmentsToWordBoundaries(
+        words,
+        rClip.segments,
+        rClip.start_sec,
+        rClip.end_sec,
+        { stripListNumbers: true },
+      ).slice(0, 12);
+      if (snappedSegments.length < 2) continue;
+
+      const firstSeg = snappedSegments[0]!;
+      const lastSeg = snappedSegments[snappedSegments.length - 1]!;
+      const clipScore = buildClipViralityScore(
+        rClip.score,
+        rClip.hook_reason,
+        snappedSegments,
+      );
+      const editData = normalizeClipEditData({
+        raw: { score: clipScore },
+        startSec: firstSeg.start_sec,
+        endSec: lastSeg.end_sec,
+        segments: snappedSegments,
+        layoutMode: "crop_9_16",
+        xOffsetRatio: 0.5,
+        autoTrack: true,
+        captionPreset: "karaoke_lime",
+      });
+
+      await pool.query(
+        `INSERT INTO clips (project_id, title, hook_reason, start_sec, end_sec, segments, layout_mode, crop_config, caption_preset, edit_data, status)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'crop_9_16', '{"xOffsetRatio": 0.5, "autoTrack": true}'::jsonb, 'karaoke_lime', $7::jsonb, 'draft')`,
+        [
+          projectId,
+          rClip.title,
+          rClip.hook_reason,
+          firstSeg.start_sec,
+          lastSeg.end_sec,
+          JSON.stringify(snappedSegments),
+          JSON.stringify(editData),
+        ],
+      );
+    }
+
+    await syncProjectEditTimeline(projectId);
+
+    await pool.query(
+      "UPDATE projects SET status = 'ready', error_message = NULL WHERE id = $1",
+      [projectId],
+    );
+
+    await publishProjectEvent({
+      type: "project.status",
+      projectId,
+      status: "ready",
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    await pool.query(
+      "UPDATE projects SET status = 'failed', error_message = $1 WHERE id = $2",
+      [message.slice(0, 1000), projectId],
+    );
+    await publishProjectEvent({
+      type: "project.status",
+      projectId,
+      status: "failed",
+      errorMessage: message,
+      timestamp: new Date().toISOString(),
+    });
+    throw err;
+  }
+}

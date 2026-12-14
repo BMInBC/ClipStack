@@ -1,0 +1,365 @@
+import type { AspectRatio, ExportResolution } from "./plans.js";
+import type { ClipSegment, LayoutMode, WordToken } from "./types.js";
+
+export interface NormalizedCropBox {
+  x: number;
+  y: number;
+  scale?: number;
+}
+
+export interface ReframeKeyframe {
+  t_ms: number;
+  x: number;
+  y: number;
+}
+
+export interface ClipViralityScore {
+  value: number;
+  hook: number;
+  completeness: number;
+  payoff: number;
+  reason: string;
+}
+
+export interface ClipPackagingData {
+  title: string;
+  description: string;
+  hashtags: string[];
+  regenerations_used: number;
+  updated_at: string;
+}
+
+export type LogoOverlayPosition =
+  | "top_left"
+  | "top_right"
+  | "bottom_left"
+  | "bottom_right";
+
+export interface TimelineOverlay {
+  type: "logo";
+  r2_key: string;
+  position: LogoOverlayPosition;
+  scale: number;
+  opacity: number;
+}
+
+export interface TimelineAudioSettings {
+  volume: number;
+  fade_in_ms: number;
+  fade_out_ms: number;
+}
+
+export interface TimelineSourceRangeMs {
+  start_ms: number;
+  end_ms: number;
+}
+
+export interface TimelineWordToken {
+  w: string;
+  start_ms: number;
+  end_ms: number;
+}
+
+export interface ClipEditData {
+  source_range: TimelineSourceRangeMs;
+  segments: TimelineSourceRangeMs[];
+  output: {
+    aspect: AspectRatio;
+    resolution?: ExportResolution;
+    layout_mode: LayoutMode;
+  };
+  reframe: {
+    crops: Record<AspectRatio, NormalizedCropBox>;
+    auto_track: boolean;
+    moving_subject_track: boolean;
+    keyframes: ReframeKeyframe[];
+  };
+  captions: {
+    style_id: string;
+  };
+  overlays: TimelineOverlay[];
+  audio: TimelineAudioSettings;
+  score: ClipViralityScore | null;
+  packaging: ClipPackagingData | null;
+}
+
+export interface TimelineClip {
+  id: string;
+  title: string;
+  source_range: TimelineSourceRangeMs;
+  segments: TimelineSourceRangeMs[];
+  output: {
+    aspect: AspectRatio;
+    resolution?: ExportResolution;
+    layout_mode: LayoutMode;
+  };
+  reframe: {
+    crops: Record<AspectRatio, NormalizedCropBox>;
+    auto_track: boolean;
+    moving_subject_track: boolean;
+    keyframes: ReframeKeyframe[];
+  };
+  captions: {
+    style_id: string;
+    words: TimelineWordToken[];
+  };
+  overlays: TimelineOverlay[];
+  audio: TimelineAudioSettings;
+  score: ClipViralityScore | null;
+  packaging: ClipPackagingData | null;
+}
+
+export interface EditTimeline {
+  version: "1.0";
+  source: {
+    original: string | null;
+    proxy: string | null;
+    fps: number;
+    duration_ms: number;
+    width: number;
+    height: number;
+  };
+  clips: TimelineClip[];
+}
+
+export const DEFAULT_ASPECT_CROPS: Record<AspectRatio, NormalizedCropBox> = {
+  "9:16": { x: 0.5, y: 0.5 },
+  "1:1": { x: 0.5, y: 0.5 },
+  "16:9": { x: 0.5, y: 0.5 },
+};
+
+function clamp01(val: number, fallback = 0.5): number {
+  if (!Number.isFinite(val)) return fallback;
+  return Math.min(1, Math.max(0, Number(val.toFixed(4))));
+}
+
+function toMs(sec: number): number {
+  if (!Number.isFinite(sec)) return 0;
+  return Math.max(0, Math.round(sec * 1000));
+}
+
+function cloneDefaultCrops(xFallback = 0.5): Record<AspectRatio, NormalizedCropBox> {
+  const safeX = clamp01(xFallback, 0.5);
+  return {
+    "9:16": { x: safeX, y: 0.5 },
+    "1:1": { x: safeX, y: 0.5 },
+    "16:9": { x: 0.5, y: 0.5 },
+  };
+}
+
+export function normalizeClipEditData(input: {
+  raw?: Partial<ClipEditData> | null;
+  startSec: number;
+  endSec: number;
+  segments?: ClipSegment[] | null;
+  layoutMode?: LayoutMode;
+  xOffsetRatio?: number;
+  autoTrack?: boolean;
+  captionPreset?: string;
+}): ClipEditData {
+  const raw = input.raw ?? {};
+  const fallbackX = clamp01(input.xOffsetRatio ?? 0.5, 0.5);
+  const segList =
+    Array.isArray(input.segments) && input.segments.length > 0
+      ? input.segments.map((s) => ({
+          start_ms: toMs(s.start_sec),
+          end_ms: Math.max(toMs(s.start_sec) + 200, toMs(s.end_sec)),
+        }))
+      : Array.isArray(raw.segments) && raw.segments.length > 0
+        ? raw.segments.map((s) => ({
+            start_ms: Math.max(0, Math.round(s.start_ms)),
+            end_ms: Math.max(Math.round(s.start_ms) + 200, Math.round(s.end_ms)),
+          }))
+        : [
+            {
+              start_ms: toMs(input.startSec),
+              end_ms: Math.max(toMs(input.startSec) + 200, toMs(input.endSec)),
+            },
+          ];
+
+  const minStartMs = Math.min(...segList.map((s) => s.start_ms));
+  const maxEndMs = Math.max(...segList.map((s) => s.end_ms));
+
+  const crops = cloneDefaultCrops(fallbackX);
+  if (raw.reframe?.crops) {
+    for (const aspect of ["9:16", "1:1", "16:9"] as const) {
+      const box = raw.reframe.crops[aspect];
+      if (box) {
+        crops[aspect] = {
+          x: clamp01(box.x, fallbackX),
+          y: clamp01(box.y, 0.5),
+          ...(typeof box.scale === "number" ? { scale: box.scale } : {}),
+        };
+      }
+    }
+  }
+
+  const aspect: AspectRatio =
+    raw.output?.aspect === "1:1" || raw.output?.aspect === "16:9"
+      ? raw.output.aspect
+      : "9:16";
+
+  const layoutMode: LayoutMode =
+    raw.output?.layout_mode === "fit_blur" || input.layoutMode === "fit_blur"
+      ? "fit_blur"
+      : "crop_9_16";
+
+  return {
+    source_range: {
+      start_ms: minStartMs,
+      end_ms: maxEndMs,
+    },
+    segments: segList,
+    output: {
+      aspect,
+      ...(raw.output?.resolution ? { resolution: raw.output.resolution } : {}),
+      layout_mode: layoutMode,
+    },
+    reframe: {
+      crops,
+      auto_track:
+        typeof raw.reframe?.auto_track === "boolean"
+          ? raw.reframe.auto_track
+          : Boolean(input.autoTrack ?? true),
+      moving_subject_track: Boolean(raw.reframe?.moving_subject_track ?? false),
+      keyframes: Array.isArray(raw.reframe?.keyframes)
+        ? raw.reframe.keyframes.map((k) => ({
+            t_ms: Math.max(0, Math.round(k.t_ms)),
+            x: clamp01(k.x, 0.5),
+            y: clamp01(k.y, 0.5),
+          }))
+        : [],
+    },
+    captions: {
+      style_id:
+        raw.captions?.style_id?.trim() ||
+        input.captionPreset?.trim() ||
+        "karaoke_lime",
+    },
+    overlays: Array.isArray(raw.overlays) ? raw.overlays : [],
+    audio: {
+      volume: typeof raw.audio?.volume === "number" ? raw.audio.volume : 1,
+      fade_in_ms:
+        typeof raw.audio?.fade_in_ms === "number" ? raw.audio.fade_in_ms : 20,
+      fade_out_ms:
+        typeof raw.audio?.fade_out_ms === "number" ? raw.audio.fade_out_ms : 20,
+    },
+    score: raw.score ?? null,
+    packaging: raw.packaging ?? null,
+  };
+}
+
+export function updateClipRangeMs(
+  editData: ClipEditData,
+  startMs: number,
+  endMs: number,
+  segmentIndex = 0,
+): ClipEditData {
+  const safeStart = Math.max(0, Math.round(startMs));
+  const safeEnd = Math.max(safeStart + 200, Math.round(endMs));
+  const segments =
+    editData.segments.length > 0
+      ? editData.segments.map((s, idx) =>
+          idx === segmentIndex ? { start_ms: safeStart, end_ms: safeEnd } : { ...s },
+        )
+      : [{ start_ms: safeStart, end_ms: safeEnd }];
+
+  return {
+    ...editData,
+    segments,
+    source_range: {
+      start_ms: Math.min(...segments.map((s) => s.start_ms)),
+      end_ms: Math.max(...segments.map((s) => s.end_ms)),
+    },
+  };
+}
+
+export function sliceWordsForTimeline(
+  words: WordToken[],
+  segments: TimelineSourceRangeMs[],
+): TimelineWordToken[] {
+  if (!Array.isArray(words) || words.length === 0 || segments.length === 0) {
+    return [];
+  }
+  const result: TimelineWordToken[] = [];
+  for (const seg of segments) {
+    const segStartSec = seg.start_ms / 1000;
+    const segEndSec = seg.end_ms / 1000;
+    for (const token of words) {
+      if (token.e <= segStartSec || token.s >= segEndSec) continue;
+      result.push({
+        w: token.w,
+        start_ms: Math.max(seg.start_ms, Math.round(token.s * 1000)),
+        end_ms: Math.min(seg.end_ms, Math.round(token.e * 1000)),
+      });
+    }
+  }
+  return result;
+}
+
+export function buildProjectEditTimeline(input: {
+  source: {
+    original: string | null;
+    proxy: string | null;
+    fps: number;
+    durationSec: number;
+    width: number;
+    height: number;
+  };
+  words?: WordToken[];
+  clips: Array<{
+    id: string;
+    title: string;
+    start_sec: number;
+    end_sec: number;
+    segments?: ClipSegment[];
+    layout_mode: LayoutMode;
+    crop_config?: { xOffsetRatio?: number; autoTrack?: boolean } | null;
+    caption_preset: string;
+    edit_data?: Partial<ClipEditData> | null;
+  }>;
+}): EditTimeline {
+  const words = input.words ?? [];
+  const timelineClips: TimelineClip[] = input.clips.map((clip) => {
+    const edit = normalizeClipEditData({
+      raw: clip.edit_data,
+      startSec: clip.start_sec,
+      endSec: clip.end_sec,
+      segments: clip.segments,
+      layoutMode: clip.layout_mode,
+      xOffsetRatio: clip.crop_config?.xOffsetRatio,
+      autoTrack: clip.crop_config?.autoTrack,
+      captionPreset: clip.caption_preset,
+    });
+
+    return {
+      id: clip.id,
+      title: clip.title,
+      source_range: edit.source_range,
+      segments: edit.segments,
+      output: edit.output,
+      reframe: edit.reframe,
+      captions: {
+        style_id: edit.captions.style_id,
+        words: sliceWordsForTimeline(words, edit.segments),
+      },
+      overlays: edit.overlays,
+      audio: edit.audio,
+      score: edit.score,
+      packaging: edit.packaging,
+    };
+  });
+
+  return {
+    version: "1.0",
+    source: {
+      original: input.source.original,
+      proxy: input.source.proxy,
+      fps: Number.isFinite(input.source.fps) && input.source.fps > 0 ? input.source.fps : 30,
+      duration_ms: toMs(input.source.durationSec),
+      width: input.source.width || 1920,
+      height: input.source.height || 1080,
+    },
+    clips: timelineClips,
+  };
+}

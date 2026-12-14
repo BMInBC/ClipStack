@@ -1,0 +1,1237 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { Icon } from "@iconify/react";
+import {
+  classifyAndNormalizeImportUrl,
+  type ProjectLens,
+  type ProjectStatus,
+  RIGHTS_CONFIRMATION_TEXT,
+  RIGHTS_CONFIRMATION_VERSION,
+} from "@clipstack/shared";
+import { useAuth } from "@/components/AuthProvider";
+import { StudioNav } from "@/components/StudioNav";
+import { YoutubeFileHelpPanel } from "@/components/YoutubeFileHelpPanel";
+import { formatBytes, formatTimecode } from "@/lib/format";
+
+interface ProjectSummary {
+  id: string;
+  title: string;
+  lens: ProjectLens;
+  custom_prompt: string | null;
+  status: ProjectStatus;
+  duration_sec: number | null;
+  width: number | null;
+  height: number | null;
+  error_message: string | null;
+  analysis_credits_charged?: number;
+  team_id?: string | null;
+  created_at: string;
+  clip_count: number;
+}
+
+interface DashboardPlanSummary {
+  planTier: string;
+  planConfig: {
+    label: string;
+    maxExportResolution: string;
+    maxImportFileSizeBytes?: number;
+    features?: {
+      link_import?: boolean;
+    };
+  };
+  monthlyCreditsTotal: number;
+  usedCreditsThisMonth: number;
+  remainingCredits: number;
+  team: { id: string; name: string; role: string } | null;
+}
+
+const LENS_OPTIONS: Array<{
+  id: ProjectLens;
+  label: string;
+  hint: string;
+  icon: string;
+}> = [
+  {
+    id: "actionable_tip",
+    label: "Actionable Tip",
+    hint: "Step-by-step frameworks and practical advice",
+    icon: "solar:lightbulb-bolt-linear",
+  },
+  {
+    id: "best_hook",
+    label: "Best Hook",
+    hint: "Sharp openers and high-retention story beats",
+    icon: "solar:bolt-linear",
+  },
+  {
+    id: "contrarian_take",
+    label: "Contrarian Take",
+    hint: "Bold viewpoints and myth-busting insights",
+    icon: "solar:chat-square-code-linear",
+  },
+  {
+    id: "custom_prompt",
+    label: "Custom Prompt",
+    hint: "Describe exactly what moments to extract",
+    icon: "solar:pen-new-square-linear",
+  },
+];
+
+const STATUS_BADGE: Record<
+  ProjectStatus,
+  { label: string; className: string; pulse?: boolean }
+> = {
+  uploading: {
+    label: "Uploading",
+    className: "border-black/15 bg-[#ececea] text-[#6f6f6d]",
+    pulse: true,
+  },
+  ingesting: {
+    label: "Ingesting",
+    className: "border-[#f2503f]/30 bg-[#f2503f]/10 text-[#f2503f]",
+    pulse: true,
+  },
+  transcribing: {
+    label: "Transcribing",
+    className: "border-[#f2503f]/30 bg-[#f2503f]/10 text-[#f2503f]",
+    pulse: true,
+  },
+  analyzing: {
+    label: "Analyzing",
+    className: "border-[#f2503f]/30 bg-[#f2503f]/10 text-[#f2503f]",
+    pulse: true,
+  },
+  ready: {
+    label: "Ready",
+    className: "border-[#111111] bg-[#111111] text-white",
+  },
+  failed: {
+    label: "Failed",
+    className: "border-red-200 bg-red-50 text-red-700",
+  },
+};
+
+const ACCEPTED_TYPES = new Set([
+  "video/mp4",
+  "video/quicktime",
+  "video/x-matroska",
+  "video/webm",
+]);
+
+function inferMimeType(file: File): string {
+  if (ACCEPTED_TYPES.has(file.type)) return file.type;
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith(".mov")) return "video/quicktime";
+  if (lower.endsWith(".mkv")) return "video/x-matroska";
+  if (lower.endsWith(".webm")) return "video/webm";
+  return "video/mp4";
+}
+
+async function uploadPartWithRetry(
+  url: string,
+  blob: Blob,
+  onProgress: (loadedBytes: number) => void,
+  retries = 3,
+): Promise<string> {
+  let attempt = 0;
+  while (true) {
+    try {
+      const etag = await new Promise<string>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open("PUT", url, true);
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable) {
+            onProgress(ev.loaded);
+          }
+        };
+        xhr.onload = () => {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            const rawEtag =
+              xhr.getResponseHeader("ETag") ||
+              xhr.getResponseHeader("etag") ||
+              `"part-${Date.now()}"`;
+            resolve(rawEtag);
+          } else {
+            reject(new Error(`Chunk upload failed with HTTP ${xhr.status}`));
+          }
+        };
+        xhr.onerror = () => reject(new Error("Network error during chunk upload"));
+        xhr.send(blob);
+      });
+      return etag;
+    } catch (err) {
+      attempt += 1;
+      if (attempt >= retries) throw err;
+      await new Promise((r) => setTimeout(r, 800 * attempt));
+    }
+  }
+}
+
+export default function DashboardPage() {
+  const router = useRouter();
+  const { profile } = useAuth();
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const activeSseRef = useRef<Map<string, EventSource>>(new Map());
+
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [loadingProjects, setLoadingProjects] = useState(true);
+  const [deletingProjectId, setDeletingProjectId] = useState<string | null>(null);
+
+  const [sourceMode, setSourceMode] = useState<"upload" | "link">("upload");
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [linkUrl, setLinkUrl] = useState("");
+  const [importingLink, setImportingLink] = useState(false);
+  const [rightsConfirmed, setRightsConfirmed] = useState(false);
+  const [showYoutubeHelp, setShowYoutubeHelp] = useState(false);
+  const [title, setTitle] = useState("");
+  const [lens, setLens] = useState<ProjectLens>("actionable_tip");
+  const [customPrompt, setCustomPrompt] = useState("");
+  const [dragging, setDragging] = useState(false);
+
+  const [uploading, setUploading] = useState(false);
+  const [uploadPercent, setUploadPercent] = useState(0);
+  const [uploadStatusText, setUploadStatusText] = useState("");
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [planSummary, setPlanSummary] = useState<DashboardPlanSummary | null>(null);
+  const [selectedTeamId, setSelectedTeamId] = useState<string>("");
+
+  const linkImportAllowed = Boolean(planSummary?.planConfig?.features?.link_import);
+  const isAccountSuspended = Boolean(profile?.suspended_at);
+
+  const fetchProjects = useCallback(async () => {
+    try {
+      const res = await fetch("/api/projects", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        projects: ProjectSummary[];
+        planSummary?: DashboardPlanSummary;
+      };
+      setProjects(data.projects || []);
+      if (data.planSummary) {
+        setPlanSummary(data.planSummary);
+        setSelectedTeamId((prev) =>
+          prev === "" && data.planSummary?.team?.id
+            ? data.planSummary.team.id
+            : prev,
+        );
+      }
+    } finally {
+      setLoadingProjects(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchProjects();
+  }, [fetchProjects]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const sp = new URLSearchParams(window.location.search);
+    const linkParam = sp.get("link") || sp.get("youtube");
+    const t = sp.get("title");
+    if (linkParam) {
+      setSourceMode("link");
+      setLinkUrl(linkParam);
+      const classified = classifyAndNormalizeImportUrl(linkParam);
+      if (!classified.ok && (classified.code === "BLOCKED_SOURCE" || classified.isYouTube)) {
+        setErrorMsg(classified.reason);
+        setShowYoutubeHelp(true);
+      }
+    }
+    if (t) {
+      setTitle(t);
+    }
+  }, []);
+
+  // Subscribe to SSE updates for any active in-flight projects
+  useEffect(() => {
+    const inFlight = projects.filter(
+      (p) =>
+        p.status === "uploading" ||
+        p.status === "ingesting" ||
+        p.status === "transcribing" ||
+        p.status === "analyzing",
+    );
+
+    const activeIds = new Set(inFlight.map((p) => p.id));
+
+    // Close completed SSE listeners
+    for (const [id, es] of activeSseRef.current.entries()) {
+      if (!activeIds.has(id)) {
+        es.close();
+        activeSseRef.current.delete(id);
+      }
+    }
+
+    // Open SSE listeners for newly active projects
+    for (const proj of inFlight) {
+      if (activeSseRef.current.has(proj.id)) continue;
+      const es = new EventSource(`/api/projects/${proj.id}/events`);
+      es.onmessage = (ev) => {
+        try {
+          const payload = JSON.parse(ev.data) as {
+            type: string;
+            projectId: string;
+            status?: ProjectStatus;
+            errorMessage?: string | null;
+          };
+          if (payload.type === "project.status" && payload.status) {
+            setProjects((prev) =>
+              prev.map((item) =>
+                item.id === payload.projectId
+                  ? {
+                      ...item,
+                      status: payload.status!,
+                      error_message:
+                        payload.errorMessage ?? item.error_message,
+                    }
+                  : item,
+              ),
+            );
+            if (payload.status === "ready" || payload.status === "failed") {
+              void fetchProjects();
+            }
+          }
+        } catch {
+          // ignore malformed SSE heartbeat/frame
+        }
+      };
+      activeSseRef.current.set(proj.id, es);
+    }
+  }, [projects, fetchProjects]);
+
+  useEffect(() => {
+    const map = activeSseRef.current;
+    return () => {
+      for (const es of map.values()) {
+        es.close();
+      }
+      map.clear();
+    };
+  }, []);
+
+  const hasInFlightProjects = projects.some((p) =>
+    ["uploading", "ingesting", "transcribing", "analyzing"].includes(p.status),
+  );
+
+  useEffect(() => {
+    if (!hasInFlightProjects) return;
+    const timer = setInterval(() => {
+      void fetchProjects();
+    }, 4000);
+    return () => clearInterval(timer);
+  }, [hasInFlightProjects, fetchProjects]);
+
+  const handleDeleteProject = async (proj: ProjectSummary) => {
+    if (deletingProjectId) return;
+    const confirmed = window.confirm(
+      `Delete "${proj.title}"? This will remove the project, its transcript, and all clips.`,
+    );
+    if (!confirmed) return;
+
+    setDeletingProjectId(proj.id);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(`/api/projects/${proj.id}`, {
+        method: "DELETE",
+      });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(data.error || `Failed to delete project (${res.status})`);
+      }
+
+      const sse = activeSseRef.current.get(proj.id);
+      if (sse) {
+        sse.close();
+        activeSseRef.current.delete(proj.id);
+      }
+
+      setProjects((prev) => prev.filter((item) => item.id !== proj.id));
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Failed to delete project",
+      );
+    } finally {
+      setDeletingProjectId(null);
+    }
+  };
+
+  const handleFilePick = (file: File | undefined) => {
+    if (!file) return;
+    setErrorMsg(null);
+    setSelectedFile(file);
+    if (!title.trim()) {
+      setTitle(file.name.replace(/\.[^/.]+$/, "").replace(/[_-]+/g, " "));
+    }
+  };
+
+  const handleLinkUrlChange = (value: string) => {
+    setLinkUrl(value);
+    const trimmed = value.trim();
+    if (!trimmed) {
+      setErrorMsg(null);
+      return;
+    }
+    try {
+      const check = classifyAndNormalizeImportUrl(trimmed);
+      if (!check.ok && (check.code === "BLOCKED_SOURCE" || check.isYouTube)) {
+        setErrorMsg(check.reason);
+        setShowYoutubeHelp(true);
+      } else {
+        setErrorMsg(null);
+      }
+    } catch {
+      // Wait for user to finish typing URL
+    }
+  };
+
+  const handleStartUpload = async () => {
+    if (!selectedFile || uploading) return;
+    if (!rightsConfirmed) {
+      setErrorMsg(
+        `Please check "${RIGHTS_CONFIRMATION_TEXT}" before uploading.`,
+      );
+      return;
+    }
+    if (isAccountSuspended) {
+      setErrorMsg(
+        "Your account is suspended due to repeated rights policy violations.",
+      );
+      return;
+    }
+    setErrorMsg(null);
+    setUploading(true);
+    setUploadPercent(0);
+    setUploadStatusText("Initializing multipart upload...");
+
+    try {
+      const mimeType = inferMimeType(selectedFile);
+      const initRes = await fetch("/api/uploads/init", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          filename: selectedFile.name,
+          mimeType,
+          sizeBytes: selectedFile.size,
+          title: title.trim() || undefined,
+          lens,
+          customPrompt: lens === "custom_prompt" ? customPrompt : undefined,
+          teamId: selectedTeamId || undefined,
+          rightsConfirmed: true,
+          rightsTextVersion: RIGHTS_CONFIRMATION_VERSION,
+        }),
+      });
+
+      const initData = (await initRes.json()) as {
+        error?: string;
+        projectId?: string;
+        uploadId?: string;
+        partSize?: number;
+        parts?: Array<{ partNumber: number; url: string }>;
+      };
+
+      if (
+        !initRes.ok ||
+        !initData.projectId ||
+        !initData.uploadId ||
+        !initData.partSize ||
+        !initData.parts
+      ) {
+        throw new Error(initData.error || "Failed to initialize upload");
+      }
+
+      const { projectId, uploadId, partSize, parts } = initData;
+      const partLoadedBytes = new Array<number>(parts.length).fill(0);
+      const completedParts: Array<{ PartNumber: number; ETag: string }> = [];
+
+      const updateTotalProgress = () => {
+        const sum = partLoadedBytes.reduce((acc, v) => acc + v, 0);
+        const pct = Math.min(
+          99,
+          Math.round((sum / Math.max(1, selectedFile.size)) * 100),
+        );
+        setUploadPercent(pct);
+      };
+
+      setUploadStatusText(`Uploading ${parts.length} chunk(s) directly to S3...`);
+
+      // 3 concurrent chunk uploads
+      let cursor = 0;
+      const concurrency = Math.min(3, parts.length);
+
+      const worker = async () => {
+        while (cursor < parts.length) {
+          const idx = cursor;
+          cursor += 1;
+          const part = parts[idx]!;
+          const start = (part.partNumber - 1) * partSize;
+          const end = Math.min(selectedFile.size, start + partSize);
+          const chunk = selectedFile.slice(start, end);
+
+          const etag = await uploadPartWithRetry(part.url, chunk, (loaded) => {
+            partLoadedBytes[idx] = loaded;
+            updateTotalProgress();
+          });
+
+          partLoadedBytes[idx] = chunk.size;
+          updateTotalProgress();
+          completedParts.push({ PartNumber: part.partNumber, ETag: etag });
+        }
+      };
+
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
+      setUploadStatusText("Finalizing upload & queuing ingest...");
+      const completeRes = await fetch("/api/uploads/complete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          projectId,
+          uploadId,
+          parts: completedParts.sort((a, b) => a.PartNumber - b.PartNumber),
+        }),
+      });
+
+      if (!completeRes.ok) {
+        const errData = (await completeRes.json()) as { error?: string };
+        throw new Error(errData.error || "Failed to complete multipart upload");
+      }
+
+      setUploadPercent(100);
+      setSelectedFile(null);
+      setTitle("");
+      setRightsConfirmed(false);
+      await fetchProjects();
+      router.push(`/projects/${projectId}`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Upload failed");
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleStartLinkImport = async () => {
+    const cleanUrl = linkUrl.trim();
+    if (!cleanUrl || importingLink) return;
+
+    // Client-side blocked source guard: never fetch blocked/YouTube URLs
+    const classified = classifyAndNormalizeImportUrl(cleanUrl);
+    if (!classified.ok) {
+      setErrorMsg(classified.reason);
+      if (classified.code === "BLOCKED_SOURCE" || classified.isYouTube) {
+        setShowYoutubeHelp(true);
+      }
+      return;
+    }
+
+    if (!linkImportAllowed) {
+      setErrorMsg(
+        "Paste-link import requires a Starter or Pro plan. Upload a file directly or upgrade to unlock link imports.",
+      );
+      return;
+    }
+
+    if (!rightsConfirmed) {
+      setErrorMsg(
+        `Please check "${RIGHTS_CONFIRMATION_TEXT}" before importing.`,
+      );
+      return;
+    }
+
+    if (isAccountSuspended) {
+      setErrorMsg(
+        "Your account is suspended due to repeated rights policy violations.",
+      );
+      return;
+    }
+
+    setErrorMsg(null);
+    setImportingLink(true);
+
+    try {
+      const res = await fetch("/api/imports/link", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: cleanUrl,
+          title: title.trim() || undefined,
+          lens,
+          customPrompt: lens === "custom_prompt" ? customPrompt : undefined,
+          teamId: selectedTeamId || undefined,
+          rightsConfirmed: true,
+          rightsTextVersion: RIGHTS_CONFIRMATION_VERSION,
+        }),
+      });
+
+      const data = (await res.json()) as {
+        projectId?: string;
+        error?: string;
+        showYoutubeHelp?: boolean;
+      };
+      if (!res.ok || !data.projectId) {
+        if (data.showYoutubeHelp) {
+          setShowYoutubeHelp(true);
+        }
+        throw new Error(data.error || "Failed to start link import");
+      }
+
+      setLinkUrl("");
+      setTitle("");
+      setRightsConfirmed(false);
+      await fetchProjects();
+      router.push(`/projects/${data.projectId}`);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Link import failed",
+      );
+    } finally {
+      setImportingLink(false);
+    }
+  };
+
+  const isSubmitting = uploading || importingLink;
+
+  return (
+    <div className="relative min-h-screen bg-[#ececea] text-[#111111]">
+      <div className="relative z-10 flex min-h-screen flex-col">
+        <StudioNav />
+
+        <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-8 sm:px-6 lg:px-8">
+          {isAccountSuspended && (
+            <div className="mb-6 rounded-2xl border border-red-300 bg-red-50 px-5 py-4 text-sm text-red-900">
+              <strong>Account Suspended:</strong>{" "}
+              {profile?.suspension_reason ||
+                "Uploads and imports are disabled due to repeated rights policy violations."}
+            </div>
+          )}
+
+          {/* Uploader + Lens Section */}
+          <div className="grid gap-6 lg:grid-cols-12">
+            <section className="glass-card rounded-[28px] p-6 sm:p-8 lg:col-span-7">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <span className="font-script text-[18px]">
+                    ( new project )
+                  </span>
+                  <h1 className="mt-0.5 text-2xl font-medium tracking-[-0.03em] text-[#111111] sm:text-3xl">
+                    {sourceMode === "link"
+                      ? "Paste Video File Link"
+                      : "Upload Long-Form Video"}
+                  </h1>
+                </div>
+                <div className="flex items-center gap-1 rounded-full border border-black/10 bg-[#ececea]/70 p-1">
+                  <button
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={() => {
+                      setErrorMsg(null);
+                      setSourceMode("upload");
+                    }}
+                    className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
+                      sourceMode === "upload"
+                        ? "bg-[#111111] text-white shadow-sm"
+                        : "text-[#6f6f6d] hover:text-[#111111]"
+                    }`}
+                  >
+                    <Icon icon="solar:cloud-upload-linear" className="h-3.5 w-3.5" />
+                    Upload File
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={() => {
+                      setErrorMsg(null);
+                      setSourceMode("link");
+                    }}
+                    className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
+                      sourceMode === "link"
+                        ? "bg-[#111111] text-white shadow-sm"
+                        : "text-[#6f6f6d] hover:text-[#111111]"
+                    }`}
+                  >
+                    <Icon
+                      icon={
+                        linkImportAllowed
+                          ? "solar:link-circle-linear"
+                          : "solar:lock-linear"
+                      }
+                      className="h-3.5 w-3.5"
+                    />
+                    Paste Link
+                    {!linkImportAllowed && (
+                      <span className="rounded-full bg-[#f2503f]/15 px-1.5 py-0.5 text-[9px] font-bold uppercase text-[#f2503f]">
+                        Starter+
+                      </span>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {sourceMode === "upload" ? (
+                <>
+                  {/* Dropzone */}
+                  <div
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setDragging(true);
+                    }}
+                    onDragLeave={() => setDragging(false)}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setDragging(false);
+                      handleFilePick(e.dataTransfer.files?.[0]);
+                    }}
+                    onClick={() => !isSubmitting && fileInputRef.current?.click()}
+                    className={`mt-6 flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed px-6 py-10 text-center transition ${
+                      dragging
+                        ? "border-[#f2503f] bg-[#f2503f]/10"
+                        : "border-black/15 bg-[#ececea]/50 hover:border-[#f2503f] hover:bg-white"
+                    }`}
+                  >
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept="video/mp4,video/quicktime,video/x-matroska,video/webm,.mp4,.mov,.mkv,.webm"
+                      className="hidden"
+                      onChange={(e) => handleFilePick(e.target.files?.[0])}
+                    />
+
+                    <span className="flex h-14 w-14 items-center justify-center rounded-2xl bg-[#111111] text-white">
+                      <Icon icon="solar:cloud-upload-linear" className="h-7 w-7" />
+                    </span>
+
+                    {selectedFile ? (
+                      <div className="mt-4">
+                        <p className="text-base font-semibold text-[#111111]">
+                          {selectedFile.name}
+                        </p>
+                        <p className="mt-1 text-xs font-medium text-[#f2503f]">
+                          {formatBytes(selectedFile.size)} • Ready to upload
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="mt-4">
+                        <p className="text-base font-medium text-[#111111]">
+                          Drag &amp; drop your video here, or{" "}
+                          <span className="text-[#f2503f] underline underline-offset-4">
+                            browse files
+                          </span>
+                        </p>
+                        <p className="mt-1.5 text-xs text-[#6f6f6d]">
+                          Supports MP4, MOV, MKV, and WebM • 10 MiB S3 parallel
+                          chunked upload
+                        </p>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="mt-3 flex items-center justify-between gap-2 text-xs text-[#6f6f6d]">
+                    <span>
+                      Using a video from your YouTube channel?
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowYoutubeHelp((prev) => !prev)}
+                      className="font-medium text-[#f2503f] underline underline-offset-4 hover:text-[#111111]"
+                    >
+                      {showYoutubeHelp
+                        ? "Hide YouTube file guide"
+                        : "Get your YouTube video file"}
+                    </button>
+                  </div>
+                </>
+              ) : !linkImportAllowed ? (
+                <div className="mt-6 rounded-2xl border border-[#f2503f]/25 bg-[#ececea]/65 p-6">
+                  <div className="flex items-start gap-3.5">
+                    <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[#111111] text-white">
+                      <Icon icon="solar:lock-linear" className="h-5 w-5" />
+                    </span>
+                    <div>
+                      <p className="text-sm font-semibold text-[#111111]">
+                        Paste Link requires Starter or Pro
+                      </p>
+                      <p className="mt-1 text-xs leading-relaxed text-[#6f6f6d]">
+                        Upgrade to Starter or Pro to import from direct HTTP/HTTPS
+                        video file URLs or public single-file Google Drive and
+                        Dropbox links. On Free, download your file and use{" "}
+                        <strong>Upload File</strong> instead.
+                      </p>
+                      <div className="mt-4 flex flex-wrap items-center gap-2.5">
+                        <Link
+                          href="/#pricing"
+                          className="rounded-full bg-[#f2503f] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#d93a2a]"
+                        >
+                          Upgrade to Starter / Pro →
+                        </Link>
+                        <button
+                          type="button"
+                          onClick={() => setSourceMode("upload")}
+                          className="rounded-full border border-black/15 bg-white px-4 py-1.5 text-xs font-medium text-[#111111]"
+                        >
+                          Switch to Upload File
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowYoutubeHelp((prev) => !prev)}
+                          className="text-xs font-medium text-[#6f6f6d] underline underline-offset-4 hover:text-[#111111]"
+                        >
+                          Get your YouTube video file
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="mt-6 rounded-2xl border border-black/10 bg-[#ececea]/55 p-6">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[#111111] text-white">
+                        <Icon icon="solar:link-circle-linear" className="h-5 w-5" />
+                      </span>
+                      <div>
+                        <p className="text-sm font-semibold text-[#111111]">
+                          Paste a direct video URL, Google Drive, or Dropbox file
+                          link
+                        </p>
+                        <p className="text-xs text-[#6f6f6d]">
+                          Supports direct MP4/MOV/MKV/WebM URLs and public
+                          single-file shares. YouTube links are not supported.
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="mt-4">
+                    <label className="font-mono-tech block text-[10px] font-medium uppercase tracking-wider text-[#6f6f6d]">
+                      Video File or Public Share URL
+                    </label>
+                    <input
+                      type="url"
+                      value={linkUrl}
+                      onChange={(e) => handleLinkUrlChange(e.target.value)}
+                      placeholder="https://drive.google.com/file/d/... or https://.../video.mp4"
+                      disabled={isSubmitting}
+                      className="mt-2 w-full rounded-xl border border-black/10 bg-white px-4 py-3 text-sm text-[#111111] placeholder:text-[#9a9a98] focus:border-[#f2503f] focus:outline-none disabled:opacity-60"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {showYoutubeHelp && (
+                <YoutubeFileHelpPanel
+                  onClose={() => setShowYoutubeHelp(false)}
+                  onSwitchToUpload={() => {
+                    setErrorMsg(null);
+                    setSourceMode("upload");
+                  }}
+                />
+              )}
+
+              {/* Project Title & Workspace */}
+              <div className="mt-5 grid gap-4 sm:grid-cols-2">
+                <div className={planSummary?.team ? "" : "sm:col-span-2"}>
+                  <label className="font-mono-tech block text-[10px] font-medium uppercase tracking-wider text-[#6f6f6d]">
+                    {sourceMode === "link"
+                      ? "Project Title (Optional)"
+                      : "Project Title"}
+                  </label>
+                  <input
+                    type="text"
+                    value={title}
+                    onChange={(e) => setTitle(e.target.value)}
+                    placeholder={
+                      sourceMode === "link"
+                        ? "Leave blank to infer from the video filename"
+                        : "e.g., Why Solo Creators Should Edit From Transcripts"
+                    }
+                    disabled={isSubmitting}
+                    className="mt-2 w-full rounded-xl border border-black/10 bg-[#ececea]/50 px-4 py-2.5 text-sm text-[#111111] placeholder:text-[#9a9a98] focus:border-[#f2503f] focus:bg-white focus:outline-none"
+                  />
+                </div>
+                {planSummary?.team && (
+                  <div>
+                    <label className="font-mono-tech block text-[10px] font-medium uppercase tracking-wider text-[#6f6f6d]">
+                      Workspace Pool
+                    </label>
+                    <select
+                      value={selectedTeamId}
+                      disabled={isSubmitting}
+                      onChange={(e) => setSelectedTeamId(e.target.value)}
+                      className="mt-2 w-full rounded-xl border border-black/10 bg-[#ececea]/50 px-3.5 py-2.5 text-sm text-[#111111] focus:border-[#f2503f] focus:bg-white focus:outline-none"
+                    >
+                      <option value={planSummary.team.id}>
+                        Team: {planSummary.team.name} (Shared pool)
+                      </option>
+                      <option value="">Personal Workspace</option>
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              {planSummary && (
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-black/10 bg-[#ececea]/60 px-3.5 py-2 text-xs text-[#6f6f6d]">
+                  <span>
+                    Plan:{" "}
+                    <strong className="text-[#f2503f]">
+                      {planSummary.planConfig.label}
+                    </strong>{" "}
+                    (max {planSummary.planConfig.maxExportResolution.toUpperCase()}
+                    {planSummary.planConfig.maxImportFileSizeBytes
+                      ? ` • ${Math.round(
+                          planSummary.planConfig.maxImportFileSizeBytes /
+                            (1024 * 1024 * 1024),
+                        )} GiB file cap`
+                      : ""}
+                    )
+                  </span>
+                  <span className="font-mono-tech text-[11px]">
+                    <strong className="text-[#111111]">
+                      {planSummary.remainingCredits}
+                    </strong>
+                    /{planSummary.monthlyCreditsTotal} credits left (1 cr = 1 min,
+                    charged once)
+                  </span>
+                </div>
+              )}
+
+              {/* Required Rights Confirmation */}
+              {(sourceMode === "upload" || linkImportAllowed) && (
+                <div className="mt-4 rounded-xl border border-black/10 bg-white/80 p-3.5">
+                  <label className="flex cursor-pointer items-start gap-2.5 text-xs text-[#111111]">
+                    <input
+                      type="checkbox"
+                      checked={rightsConfirmed}
+                      disabled={isSubmitting}
+                      onChange={(e) => setRightsConfirmed(e.target.checked)}
+                      className="mt-0.5 h-4 w-4 shrink-0 accent-[#f2503f]"
+                    />
+                    <span>
+                      <strong className="font-semibold">
+                        {RIGHTS_CONFIRMATION_TEXT}
+                      </strong>{" "}
+                      <span className="text-[#6f6f6d]">
+                        I confirm I am responsible for having full rights to this
+                        content and complying with source platform terms.{" "}
+                        <Link
+                          href="/terms"
+                          className="font-medium text-[#f2503f] underline underline-offset-2"
+                        >
+                          Terms of Use
+                        </Link>
+                      </span>
+                    </span>
+                  </label>
+                </div>
+              )}
+
+              {/* Progress / Error */}
+              {uploading && (
+                <div className="mt-5 rounded-xl border border-black/10 bg-[#111111] p-4 text-white">
+                  <div className="flex items-center justify-between text-xs font-medium">
+                    <span className="text-white/85">{uploadStatusText}</span>
+                    <span className="font-mono-tech font-bold text-[#f2503f]">
+                      {uploadPercent}%
+                    </span>
+                  </div>
+                  <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-white/15">
+                    <div
+                      className="h-full rounded-full bg-[#f2503f] transition-all duration-200"
+                      style={{ width: `${uploadPercent}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {errorMsg && (
+                <div className="mt-4 flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+                  <Icon
+                    icon="solar:danger-triangle-linear"
+                    className="h-5 w-5 shrink-0"
+                  />
+                  <span>{errorMsg}</span>
+                </div>
+              )}
+
+              <div className="mt-6 flex items-center justify-end gap-3">
+                {sourceMode === "upload" ? (
+                  <>
+                    {selectedFile && !isSubmitting && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedFile(null);
+                          setTitle("");
+                        }}
+                        className="rounded-full border border-black/10 bg-white px-5 py-2.5 text-sm font-medium text-[#6f6f6d] hover:text-[#111111]"
+                      >
+                        Clear
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={
+                        !selectedFile ||
+                        !rightsConfirmed ||
+                        isSubmitting ||
+                        isAccountSuspended
+                      }
+                      onClick={handleStartUpload}
+                      className="btn-dark inline-flex items-center gap-2 rounded-full px-6 py-3 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <Icon
+                        icon={
+                          uploading
+                            ? "solar:refresh-linear"
+                            : "solar:clapperboard-play-linear"
+                        }
+                        className={`h-4 w-4 ${uploading ? "animate-spin" : ""}`}
+                      />
+                      <span>
+                        {uploading ? "Uploading..." : "Upload & Start Pipeline"}
+                      </span>
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={
+                      !linkImportAllowed ||
+                      !linkUrl.trim() ||
+                      !rightsConfirmed ||
+                      isSubmitting ||
+                      isAccountSuspended
+                    }
+                    onClick={handleStartLinkImport}
+                    className="btn-dark inline-flex items-center gap-2 rounded-full px-6 py-3 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <Icon
+                      icon={
+                        importingLink
+                          ? "solar:refresh-linear"
+                          : "solar:link-circle-linear"
+                      }
+                      className={`h-4 w-4 ${importingLink ? "animate-spin" : ""}`}
+                    />
+                    <span>
+                      {importingLink
+                        ? "Queuing Import..."
+                        : "Import Link & Start Pipeline"}
+                    </span>
+                  </button>
+                )}
+              </div>
+            </section>
+
+            {/* Clip Lens Selector */}
+            <section className="glass-card rounded-[28px] p-6 sm:p-8 lg:col-span-5">
+              <span className="font-script text-[18px]">( discovery lens )</span>
+              <h2 className="mt-0.5 text-2xl font-medium tracking-[-0.03em] text-[#111111]">
+                How should ClipStack cut your video?
+              </h2>
+              <p className="mt-1.5 text-xs text-[#6f6f6d]">
+                Choose an editorial lens to guide highlight detection &amp;
+                remixes.
+              </p>
+
+              <div className="mt-5 grid gap-3">
+                {LENS_OPTIONS.map((opt) => {
+                  const active = lens === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      disabled={uploading}
+                      onClick={() => setLens(opt.id)}
+                      className={`flex items-start gap-3.5 rounded-2xl border p-4 text-left transition ${
+                        active
+                          ? "border-[#111111] bg-[#ececea]/75 shadow-sm"
+                          : "border-black/10 bg-[#ececea]/35 hover:border-black/25 hover:bg-white"
+                      }`}
+                    >
+                      <span
+                        className={`mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+                          active
+                            ? "bg-[#f2503f] text-white"
+                            : "bg-[#111111]/10 text-[#111111]"
+                        }`}
+                      >
+                        <Icon icon={opt.icon} className="h-5 w-5" />
+                      </span>
+                      <div>
+                        <p className="text-sm font-semibold text-[#111111]">
+                          {opt.label}
+                        </p>
+                        <p className="mt-0.5 text-xs text-[#6f6f6d]">
+                          {opt.hint}
+                        </p>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {lens === "custom_prompt" && (
+                <div className="mt-4">
+                  <label className="font-mono-tech block text-[10px] font-medium uppercase tracking-wider text-[#6f6f6d]">
+                    Custom Editorial Prompt
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={customPrompt}
+                    onChange={(e) => setCustomPrompt(e.target.value)}
+                    placeholder="e.g., Extract segments where I explain PostgreSQL indexing or concrete benchmarks..."
+                    disabled={uploading}
+                    className="mt-2 w-full rounded-xl border border-black/10 bg-[#ececea]/50 px-3.5 py-2.5 text-sm text-[#111111] placeholder:text-[#9a9a98] focus:border-[#f2503f] focus:bg-white focus:outline-none"
+                  />
+                </div>
+              )}
+            </section>
+          </div>
+
+          {/* Recent Projects Grid */}
+          <section className="mt-10">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="text-2xl font-medium tracking-[-0.03em] text-[#111111]">
+                  Recent Projects
+                </h2>
+                <p className="text-xs text-[#6f6f6d]">
+                  Live pipeline status synced over Server-Sent Events
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void fetchProjects()}
+                className="inline-flex items-center gap-1.5 rounded-full border border-black/10 bg-white px-4 py-1.5 text-xs font-medium text-[#111111] shadow-sm hover:border-[#f2503f]"
+              >
+                <Icon icon="solar:refresh-linear" className="h-3.5 w-3.5" />
+                Refresh
+              </button>
+            </div>
+
+            {loadingProjects ? (
+              <div className="mt-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                {Array.from({ length: 3 }).map((_, idx) => (
+                  <div
+                    key={idx}
+                    className="glass-card-subtle h-44 animate-pulse rounded-[28px] p-6"
+                  />
+                ))}
+              </div>
+            ) : projects.length === 0 ? (
+              <div className="glass-card mt-5 flex flex-col items-center justify-center rounded-[28px] p-12 text-center">
+                <Icon
+                  icon="solar:videocamera-linear"
+                  className="h-10 w-10 text-[#9a9a98]"
+                />
+                <p className="mt-3 text-base font-medium text-[#111111]">
+                  No videos processed yet
+                </p>
+                <p className="mt-1 text-xs text-[#6f6f6d]">
+                  Upload a video or paste a YouTube URL above to generate your
+                  first clean-cut clips and stitched remixes.
+                </p>
+              </div>
+            ) : (
+              <div className="mt-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                {projects.map((proj) => {
+                  const badge = STATUS_BADGE[proj.status] || STATUS_BADGE.uploading;
+                  const isDeleting = deletingProjectId === proj.id;
+                  return (
+                    <div
+                      key={proj.id}
+                      className={`glass-card group relative flex flex-col justify-between rounded-[24px] p-5 transition hover:border-[#f2503f]/45 ${
+                        isDeleting ? "opacity-60" : ""
+                      }`}
+                    >
+                      <div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className={`font-mono-tech inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10px] font-bold uppercase ${badge.className}`}
+                          >
+                            {badge.pulse && (
+                              <span className="h-1.5 w-1.5 rounded-full bg-current animate-pulse" />
+                            )}
+                            {badge.label}
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs text-[#9a9a98]">
+                              {new Date(proj.created_at).toLocaleDateString()}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={Boolean(deletingProjectId)}
+                              aria-label={`Delete ${proj.title}`}
+                              title="Delete project"
+                              onClick={() => void handleDeleteProject(proj)}
+                              className="relative z-10 inline-flex h-6 w-6 items-center justify-center rounded-full text-[#9a9a98] transition hover:bg-red-50 hover:text-red-600 focus:outline-none disabled:pointer-events-none disabled:opacity-40"
+                            >
+                              <Icon
+                                icon={
+                                  isDeleting
+                                    ? "solar:refresh-linear"
+                                    : "solar:close-circle-linear"
+                                }
+                                className={`h-4 w-4 ${isDeleting ? "animate-spin" : ""}`}
+                              />
+                            </button>
+                          </div>
+                        </div>
+
+                        <h3 className="mt-3 line-clamp-2 text-lg font-medium tracking-tight text-[#111111] group-hover:text-[#f2503f]">
+                          <Link
+                            href={`/projects/${proj.id}`}
+                            className="after:absolute after:inset-0 focus:outline-none"
+                          >
+                            {proj.title}
+                          </Link>
+                        </h3>
+
+                        {proj.error_message && (
+                          <p className="mt-2 line-clamp-2 text-xs text-red-600">
+                            {proj.error_message}
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="hairline-t mt-5 flex items-center justify-between pt-3 text-xs text-[#6f6f6d]">
+                        <div className="flex items-center gap-3">
+                          <span className="inline-flex items-center gap-1">
+                            <Icon
+                              icon="solar:clock-circle-linear"
+                              className="h-3.5 w-3.5 text-[#f2503f]"
+                            />
+                            {proj.duration_sec
+                              ? formatTimecode(proj.duration_sec)
+                              : "--:--"}
+                          </span>
+                          <span className="inline-flex items-center gap-1">
+                            <Icon
+                              icon="solar:scissors-linear"
+                              className="h-3.5 w-3.5 text-[#111111]"
+                            />
+                            {proj.clip_count} clips
+                          </span>
+                        </div>
+                        <span className="inline-flex items-center gap-1 font-semibold text-[#111111] group-hover:text-[#f2503f]">
+                          Open
+                          <Icon
+                            icon="solar:arrow-right-linear"
+                            className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5"
+                          />
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </main>
+      </div>
+    </div>
+  );
+}

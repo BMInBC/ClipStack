@@ -1,0 +1,14 @@
+{
+  "name": "clipstack-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@10.6.5",
+  "scripts": {
+    "dev": "pnpm --parallel --filter @clipstack/web --filter @clipstack/worker dev",
+    "dev:web": "pnpm --filter @clipstack/web dev",
+    "dev:worker": "pnpm --filter @clipstack/worker dev",
+    "build": "pnpm --filter @clipstack/shared build && pnpm --filter @clipstack/worker build && pnpm --filter @clipstack/web build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm --filter @clipstack/shared test"
+  }
+}

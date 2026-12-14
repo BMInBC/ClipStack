@@ -1,0 +1,29 @@
+{
+  "name": "@clipstack/worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "cleanup:media": "tsx src/cleanup-media-cli.ts"
+  },
+  "dependencies": {
+    "@clipstack/shared": "workspace:*",
+    "bullmq": "^5.40.1",
+    "dotenv": "^16.4.7",
+    "groq-sdk": "^1.6.0",
+    "ioredis": "^5.5.0",
+    "onnxruntime-node": "^1.31.1",
+    "pg": "^8.13.3",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "@types/pg": "^8.11.11",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3"
+  }
+}

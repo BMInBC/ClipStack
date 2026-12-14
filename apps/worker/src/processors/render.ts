@@ -1,0 +1,559 @@
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import {
+  type AspectRatio,
+  type BrandKit,
+  canUseAspectRatio,
+  canUseExportResolution,
+  type ClipEditData,
+  type ClipSegment,
+  type CropConfig,
+  type CropKeyframe,
+  DEFAULT_BRAND_KIT,
+  type EditTimeline,
+  type ExportResolution,
+  generateAssCaptions,
+  generateSrtCaptions,
+  getPlanConfig,
+  getResolutionDimensions,
+  getSegmentsTotalDuration,
+  hasPlanFeature,
+  type LayoutMode,
+  type LogoOverlayPosition,
+  normalizeClipEditData,
+  normalizeClipSegments,
+  type RenderJobPayload,
+  resolveEffectivePlanTier,
+  type WordToken,
+} from "@clipstack/shared";
+import { downloadObjectToFile, uploadFileToS3 } from "@clipstack/shared/storage";
+import { ensureWorkerSchema, pool } from "../db.js";
+import {
+  buildDynamicCropAxisExpr,
+  buildDynamicCropXExpr,
+  trackMovingSubjectInVideo,
+  trackSpeakerInVideo,
+} from "../face-tracker.js";
+import { escapeFilterPath, runFfmpeg } from "../ffmpeg.js";
+import { publishProjectEvent } from "../redis.js";
+
+function computeLogoOverlayCoords(
+  position: LogoOverlayPosition,
+  marginPx: number,
+): { x: string; y: string } {
+  switch (position) {
+    case "top_left":
+      return { x: `${marginPx}`, y: `${marginPx}` };
+    case "bottom_left":
+      return { x: `${marginPx}`, y: `H-h-${marginPx}` };
+    case "bottom_right":
+      return { x: `W-w-${marginPx}`, y: `H-h-${marginPx}` };
+    case "top_right":
+    default:
+      return { x: `W-w-${marginPx}`, y: `${marginPx}` };
+  }
+}
+
+export async function processRenderJob(payload: RenderJobPayload): Promise<void> {
+  const { projectId, clipId, assContent } = payload;
+  const workDir = path.join(os.tmpdir(), "jobs", `render-${clipId}`);
+
+  try {
+    await ensureWorkerSchema();
+
+    const rowRes = await pool.query<{
+      clip_id: string;
+      start_sec: string;
+      end_sec: string;
+      segments: ClipSegment[] | null;
+      layout_mode: LayoutMode;
+      crop_config: CropConfig | null;
+      caption_preset: string;
+      edit_data: Partial<ClipEditData> | null;
+      source_r2_key: string | null;
+      width: number | null;
+      height: number | null;
+      team_id: string | null;
+      edit_timeline: EditTimeline | null;
+      user_brand_kit: Partial<BrandKit> | null;
+      team_brand_kit: Partial<BrandKit> | null;
+      billing_plan_tier: string;
+      billing_owner_email: string;
+      words: WordToken[] | null;
+    }>(
+      `SELECT c.id AS clip_id,
+              c.start_sec,
+              c.end_sec,
+              c.segments,
+              c.layout_mode,
+              c.crop_config,
+              c.caption_preset,
+              c.edit_data,
+              p.source_r2_key,
+              p.width,
+              p.height,
+              p.team_id,
+              p.edit_timeline,
+              u.brand_kit AS user_brand_kit,
+              t_team.brand_kit AS team_brand_kit,
+              COALESCE(t_owner.plan_tier, u.plan_tier) AS billing_plan_tier,
+              COALESCE(t_owner.email, u.email) AS billing_owner_email,
+              t.words
+       FROM clips c
+       JOIN projects p ON p.id = c.project_id
+       JOIN users u ON u.id = p.user_id
+       LEFT JOIN teams t_team ON t_team.id = p.team_id
+       LEFT JOIN users t_owner ON t_owner.id = t_team.owner_user_id
+       LEFT JOIN transcripts t ON t.project_id = p.id
+       WHERE c.id = $1 AND p.id = $2`,
+      [clipId, projectId],
+    );
+
+    const row = rowRes.rows[0];
+    if (!row) {
+      throw new Error(`Clip ${clipId} not found for project ${projectId}`);
+    }
+    if (!row.source_r2_key) {
+      throw new Error(
+        "Original source video expired and was deleted after the free-tier retention period.",
+      );
+    }
+
+    const effectivePlan = resolveEffectivePlanTier(
+      row.billing_plan_tier,
+      row.billing_owner_email,
+    );
+    const planCfg = getPlanConfig(effectivePlan);
+
+    // Prefer unified EditTimeline instruction clip when present, then clips.edit_data, then legacy columns
+    const timelineClip =
+      payload.timelineClip ??
+      row.edit_timeline?.clips?.find((tc) => tc.id === clipId);
+
+    const editData = normalizeClipEditData({
+      raw: (timelineClip ?? row.edit_data ?? {}) as Partial<ClipEditData>,
+      startSec: Number.parseFloat(row.start_sec),
+      endSec: Number.parseFloat(row.end_sec),
+      segments: row.segments,
+      layoutMode: row.layout_mode,
+      xOffsetRatio: row.crop_config?.xOffsetRatio,
+      autoTrack: row.crop_config?.autoTrack,
+      captionPreset: row.caption_preset,
+    });
+
+    const aspectRatio: AspectRatio = payload.aspectRatio ?? editData.output.aspect ?? "9:16";
+    if (!canUseAspectRatio(effectivePlan, aspectRatio)) {
+      throw new Error(
+        `Aspect ratio ${aspectRatio} requires Starter or Pro plan.`,
+      );
+    }
+
+    const resolution: ExportResolution =
+      payload.resolution ??
+      editData.output.resolution ??
+      planCfg.maxExportResolution;
+    if (!canUseExportResolution(effectivePlan, resolution)) {
+      throw new Error(
+        `${resolution.toUpperCase()} export is not allowed on ${planCfg.label} plan (max ${planCfg.maxExportResolution.toUpperCase()}).`,
+      );
+    }
+
+    const { width: outW, height: outH } = getResolutionDimensions(
+      aspectRatio,
+      resolution,
+    );
+
+    const segments: ClipSegment[] =
+      editData.segments.length > 0
+        ? editData.segments.map((s) => ({
+            start_sec: Number((s.start_ms / 1000).toFixed(3)),
+            end_sec: Number((s.end_ms / 1000).toFixed(3)),
+          }))
+        : normalizeClipSegments(
+            Number.parseFloat(row.start_sec),
+            Number.parseFloat(row.end_sec),
+            row.segments,
+          );
+
+    const startSec = segments[0]!.start_sec;
+    const endSec = segments[segments.length - 1]!.end_sec;
+    const totalDurationSec = Math.max(
+      0.5,
+      Number(getSegmentsTotalDuration(segments).toFixed(3)),
+    );
+    const words = Array.isArray(row.words) ? row.words : [];
+
+    const brandKitsAllowed = hasPlanFeature(effectivePlan, "brand_kits");
+    const rawKit = row.team_id ? row.team_brand_kit : row.user_brand_kit;
+    const brandKit: BrandKit = brandKitsAllowed
+      ? { ...DEFAULT_BRAND_KIT, ...(rawKit ?? {}) }
+      : { ...DEFAULT_BRAND_KIT };
+
+    const cropBox = editData.reframe.crops[aspectRatio] ?? { x: 0.5, y: 0.5 };
+    const xOffsetRatio = Math.min(1, Math.max(0, cropBox.x));
+    const yOffsetRatio = Math.min(1, Math.max(0, cropBox.y));
+
+    await pool.query("UPDATE clips SET status = 'rendering' WHERE id = $1", [
+      clipId,
+    ]);
+    await publishProjectEvent({
+      type: "clip.progress",
+      projectId,
+      clipId,
+      status: "rendering",
+      percent: 1,
+      timestamp: new Date().toISOString(),
+    });
+
+    await mkdir(workDir, { recursive: true });
+    const sourcePath = path.join(workDir, "source.mp4");
+    const assPath = path.join(workDir, "captions.ass");
+    const srtPath = path.join(workDir, "captions.srt");
+    const outputPath = path.join(workDir, "output.mp4");
+    const logoPath = path.join(workDir, "logo.png");
+
+    await downloadObjectToFile(row.source_r2_key, sourcePath);
+
+    let hasLogoOverlay = false;
+    const activeOverlay =
+      brandKitsAllowed && editData.overlays[0]?.r2_key
+        ? editData.overlays[0]
+        : brandKitsAllowed && brandKit.logoR2Key
+          ? {
+              type: "logo" as const,
+              r2_key: brandKit.logoR2Key,
+              position: brandKit.logoPosition ?? "top_right",
+              scale: brandKit.logoScale ?? 0.14,
+              opacity: brandKit.logoOpacity ?? 0.9,
+            }
+          : null;
+
+    if (activeOverlay) {
+      try {
+        await downloadObjectToFile(activeOverlay.r2_key, logoPath);
+        hasLogoOverlay = true;
+      } catch (logoErr) {
+        console.warn(
+          `[worker:render] Failed to download brand kit logo, continuing without overlay:`,
+          logoErr instanceof Error ? logoErr.message : String(logoErr),
+        );
+      }
+    }
+
+    const finalAss =
+      assContent ||
+      generateAssCaptions({
+        words,
+        clipStartSec: startSec,
+        clipEndSec: endSec,
+        segments,
+        brandKit,
+        captionPreset: editData.captions.style_id || row.caption_preset,
+        playResX: outW,
+        playResY: outH,
+      });
+
+    const finalSrt = generateSrtCaptions({
+      words,
+      clipStartSec: startSec,
+      clipEndSec: endSec,
+      segments,
+      wordsPerLine: brandKit.wordsPerLine,
+    });
+
+    await Promise.all([
+      writeFile(assPath, finalAss, "utf8"),
+      writeFile(srtPath, finalSrt, "utf8"),
+    ]);
+
+    const fontsDir = process.env.FONTS_DIR || "/app/fonts";
+    const escapedAss = escapeFilterPath(assPath);
+    const escapedFonts = escapeFilterPath(fontsDir);
+
+    const targetAspectNumeric =
+      aspectRatio === "1:1" ? 1 : aspectRatio === "16:9" ? 16 / 9 : 9 / 16;
+    const aspectExpr =
+      aspectRatio === "1:1" ? "1" : aspectRatio === "16:9" ? "16/9" : "9/16";
+
+    let cropXExpr = `(iw-ow)*${xOffsetRatio.toFixed(4)}`;
+    let cropYExpr = `(ih-oh)*${yOffsetRatio.toFixed(4)}`;
+
+    const sourceWidth = row.width ?? 1920;
+    const sourceHeight = row.height ?? 1080;
+
+    if (editData.output.layout_mode === "crop_9_16") {
+      if (editData.reframe.moving_subject_track) {
+        if (!hasPlanFeature(effectivePlan, "moving_subject_tracking")) {
+          throw new Error(
+            "Moving-subject tracking requires the Pro plan.",
+          );
+        }
+        try {
+          const movingFrames = await trackMovingSubjectInVideo({
+            videoPath: sourcePath,
+            sourceWidth,
+            sourceHeight,
+            aspectRatio,
+            segments,
+            fps: 4,
+            rebaseToZero: true,
+          });
+          if (movingFrames.length > 0) {
+            cropXExpr = buildDynamicCropAxisExpr(
+              movingFrames.map((f) => ({ t: f.t_ms / 1000, v: f.x })),
+              "x",
+              xOffsetRatio,
+            );
+            cropYExpr = buildDynamicCropAxisExpr(
+              movingFrames.map((f) => ({ t: f.t_ms / 1000, v: f.y })),
+              "y",
+              yOffsetRatio,
+            );
+          }
+        } catch (trackErr) {
+          console.warn(
+            `[worker:render] Moving-subject tracking fallback for clip ${clipId}:`,
+            trackErr instanceof Error ? trackErr.message : String(trackErr),
+          );
+        }
+      } else if (editData.reframe.auto_track) {
+        if (sourceWidth / Math.max(1, sourceHeight) > targetAspectNumeric + 0.05) {
+          try {
+            const keyframes: CropKeyframe[] = await trackSpeakerInVideo({
+              videoPath: sourcePath,
+              sourceWidth,
+              sourceHeight,
+              segments,
+              fps: 2,
+              rebaseToZero: true,
+            });
+            cropXExpr = buildDynamicCropXExpr(keyframes, xOffsetRatio);
+          } catch (trackErr) {
+            console.warn(
+              `[worker:render] Dynamic speaker tracking fallback to static crop for clip ${clipId}:`,
+              trackErr instanceof Error ? trackErr.message : String(trackErr),
+            );
+          }
+        }
+      }
+    }
+
+    const args: string[] = ["-y"];
+    const filterParts: string[] = [];
+
+    if (segments.length <= 1) {
+      const seg = segments[0]!;
+      const segDur = Math.max(0.5, Number((seg.end_sec - seg.start_sec).toFixed(3)));
+      args.push(
+        "-ss",
+        seg.start_sec.toFixed(3),
+        "-i",
+        sourcePath,
+        "-t",
+        segDur.toFixed(3),
+      );
+      if (hasLogoOverlay) {
+        args.push("-i", logoPath);
+      }
+      args.push("-threads", "2");
+
+      if (editData.output.layout_mode === "fit_blur") {
+        filterParts.push(
+          `[0:v]split=2[bg][fg]`,
+          `[bg]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},boxblur=20:5[blurred]`,
+          `[fg]scale=${outW}:${outH}:force_original_aspect_ratio=decrease[sharp]`,
+          `[blurred][sharp]overlay=(W-w)/2:(H-h)/2[framed]`,
+        );
+      } else {
+        filterParts.push(
+          `[0:v]crop=w='min(iw,ih*${aspectExpr})':h='min(ih,iw/(${aspectExpr}))':x='${cropXExpr}':y='${cropYExpr}',scale=${outW}:${outH}:flags=lanczos[framed]`,
+        );
+      }
+
+      if (hasLogoOverlay && activeOverlay) {
+        const logoWidthPx = Math.max(48, Math.round(outW * activeOverlay.scale));
+        const marginPx = Math.max(24, Math.round(outW * 0.04));
+        const coords = computeLogoOverlayCoords(activeOverlay.position, marginPx);
+        filterParts.push(
+          `[1:v]scale=${logoWidthPx}:-1,format=rgba,colorchannelmixer=aa=${activeOverlay.opacity.toFixed(2)}[logo]`,
+          `[framed][logo]overlay=${coords.x}:${coords.y}[withlogo]`,
+          `[withlogo]ass='${escapedAss}':fontsdir='${escapedFonts}'[vout]`,
+        );
+      } else {
+        filterParts.push(
+          `[framed]ass='${escapedAss}':fontsdir='${escapedFonts}'[vout]`,
+        );
+      }
+
+      args.push(
+        "-filter_complex",
+        filterParts.join(";"),
+        "-map",
+        "[vout]",
+        "-map",
+        "0:a?",
+      );
+    } else {
+      args.push("-i", sourcePath);
+      if (hasLogoOverlay) {
+        args.push("-i", logoPath);
+      }
+      args.push("-threads", "2");
+
+      const concatInputs: string[] = [];
+
+      segments.forEach((seg, idx) => {
+        const s = seg.start_sec.toFixed(3);
+        const e = seg.end_sec.toFixed(3);
+        const segDur = seg.end_sec - seg.start_sec;
+        filterParts.push(
+          `[0:v]trim=start=${s}:end=${e},setpts=PTS-STARTPTS[v${idx}]`,
+        );
+        if (segDur > 0.1) {
+          const fadeOutStart = Math.max(0.02, segDur - 0.02).toFixed(3);
+          filterParts.push(
+            `[0:a]atrim=start=${s}:end=${e},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.02,afade=t=out:st=${fadeOutStart}:d=0.02[a${idx}]`,
+          );
+        } else {
+          filterParts.push(
+            `[0:a]atrim=start=${s}:end=${e},asetpts=PTS-STARTPTS[a${idx}]`,
+          );
+        }
+        concatInputs.push(`[v${idx}][a${idx}]`);
+      });
+
+      filterParts.push(
+        `${concatInputs.join("")}concat=n=${segments.length}:v=1:a=1[vcat][acat]`,
+      );
+
+      if (editData.output.layout_mode === "fit_blur") {
+        filterParts.push(
+          `[vcat]split=2[bg][fg]`,
+          `[bg]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},boxblur=20:5[blurred]`,
+          `[fg]scale=${outW}:${outH}:force_original_aspect_ratio=decrease[sharp]`,
+          `[blurred][sharp]overlay=(W-w)/2:(H-h)/2[framed]`,
+        );
+      } else {
+        filterParts.push(
+          `[vcat]crop=w='min(iw,ih*${aspectExpr})':h='min(ih,iw/(${aspectExpr}))':x='${cropXExpr}':y='${cropYExpr}',scale=${outW}:${outH}:flags=lanczos[framed]`,
+        );
+      }
+
+      if (hasLogoOverlay && activeOverlay) {
+        const logoWidthPx = Math.max(48, Math.round(outW * activeOverlay.scale));
+        const marginPx = Math.max(24, Math.round(outW * 0.04));
+        const coords = computeLogoOverlayCoords(activeOverlay.position, marginPx);
+        filterParts.push(
+          `[1:v]scale=${logoWidthPx}:-1,format=rgba,colorchannelmixer=aa=${activeOverlay.opacity.toFixed(2)}[logo]`,
+          `[framed][logo]overlay=${coords.x}:${coords.y}[withlogo]`,
+          `[withlogo]ass='${escapedAss}':fontsdir='${escapedFonts}'[vout]`,
+        );
+      } else {
+        filterParts.push(
+          `[framed]ass='${escapedAss}':fontsdir='${escapedFonts}'[vout]`,
+        );
+      }
+
+      args.push(
+        "-filter_complex",
+        filterParts.join(";"),
+        "-map",
+        "[vout]",
+        "-map",
+        "[acat]",
+      );
+    }
+
+    args.push(
+      "-c:v",
+      "libx264",
+      "-preset",
+      "veryfast",
+      "-crf",
+      resolution === "4k" ? "20" : "21",
+      "-pix_fmt",
+      "yuv420p",
+      "-c:a",
+      "aac",
+      "-b:a",
+      "128k",
+      "-ac",
+      "2",
+      "-movflags",
+      "+faststart",
+      "-progress",
+      "pipe:1",
+      "-nostats",
+      outputPath,
+    );
+
+    const totalUs = totalDurationSec * 1_000_000;
+    let lastEmitAt = 0;
+
+    await runFfmpeg({
+      args,
+      timeoutMs: resolution === "4k" ? 12 * 60 * 1000 : 6 * 60 * 1000,
+      onProgressUs: (outTimeUs) => {
+        const now = Date.now();
+        if (now - lastEmitAt < 500) return;
+        lastEmitAt = now;
+        const percent = Math.min(
+          98,
+          Math.max(1, Math.round((outTimeUs / totalUs) * 100)),
+        );
+        void publishProjectEvent({
+          type: "clip.progress",
+          projectId,
+          clipId,
+          status: "rendering",
+          percent,
+          timestamp: new Date().toISOString(),
+        });
+      },
+    });
+
+    const outputKey = `outputs/${projectId}/${clipId}.mp4`;
+    const srtKey = `outputs/${projectId}/${clipId}.srt`;
+
+    await Promise.all([
+      uploadFileToS3(outputKey, outputPath, "video/mp4"),
+      uploadFileToS3(srtKey, srtPath, "application/x-subrip"),
+    ]);
+
+    await pool.query(
+      `UPDATE clips
+       SET status = 'completed',
+           output_r2_key = $1,
+           srt_r2_key = $2
+       WHERE id = $3`,
+      [outputKey, srtKey, clipId],
+    );
+
+    await publishProjectEvent({
+      type: "clip.progress",
+      projectId,
+      clipId,
+      status: "completed",
+      percent: 100,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    await pool.query("UPDATE clips SET status = 'failed' WHERE id = $1", [
+      clipId,
+    ]);
+    await publishProjectEvent({
+      type: "clip.progress",
+      projectId,
+      clipId,
+      status: "failed",
+      percent: 0,
+      errorMessage: message,
+      timestamp: new Date().toISOString(),
+    });
+    throw err;
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+}

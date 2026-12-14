@@ -1,0 +1,368 @@
+import Groq from "groq-sdk";
+import { z } from "zod";
+import {
+  type ClipSegment,
+  type ClipViralityScore,
+  type LlmRemixResult,
+  llmRemixResultSchema,
+  normalizeClipEditData,
+  type RemixJobPayload,
+  type RemixMode,
+  type WordToken,
+} from "@clipstack/shared";
+import { pool } from "../db.js";
+import { publishProjectEvent } from "../redis.js";
+import {
+  buildClipViralityScore,
+  createGroqCompletionWithRetry,
+  extractJsonObject,
+  snapSegmentsToWordBoundaries,
+  splitTranscriptIntoChunks,
+  syncProjectEditTimeline,
+} from "./analyze.js";
+
+function buildMockRemix(words: WordToken[], prompt: string): LlmRemixResult {
+  const firstStart = words[0]?.s ?? 0;
+  const lastEnd = words[words.length - 1]?.e ?? 60;
+  const span = Math.max(12, lastEnd - firstStart);
+  const seg1End = Number((firstStart + Math.min(12, span * 0.22)).toFixed(3));
+  const seg2Start = Number((firstStart + span * 0.52).toFixed(3));
+  const seg2End = Number(
+    Math.min(lastEnd, seg2Start + Math.min(15, span * 0.25)).toFixed(3),
+  );
+
+  return {
+    clips: [
+      {
+        title: `Remix Highlight: ${prompt.slice(0, 48)}`,
+        hook_reason:
+          "Stitches the opening hook together with the core payoff segment.",
+        segments: [
+          { start_sec: firstStart, end_sec: seg1End },
+          { start_sec: seg2Start, end_sec: seg2End },
+        ],
+      },
+    ],
+  };
+}
+
+function buildModeInstructions(mode: RemixMode): string {
+  switch (mode) {
+    case "single":
+      return `Generate 3 to 6 contiguous single-range clips matching the creator's prompt.
+Each clip should have a single item in "segments": [{ "start_sec": ..., "end_sec": ... }] lasting 20 to 75 seconds.`;
+    case "both":
+      return `Generate 3 to 5 clips matching the creator's prompt: include both stitched multi-segment compilation clips (2 to 5 non-contiguous moments combined) AND standout single-moment clips.`;
+    case "mix":
+    default:
+      return `Generate 3 to 5 stitched multi-segment highlight/compilation clips matching the creator's prompt.
+EVERY clip MUST have at least 2 (and up to 5) separate non-contiguous entries in "segments" ("segments": [{ "start_sec": ..., "end_sec": ... }, ...]) pulled from across the transcript into one cohesive 25 to 75 second story or summary. Never return a 1-segment clip in mix mode.`;
+  }
+}
+
+export async function processRemixJob(payload: RemixJobPayload): Promise<void> {
+  const { projectId, prompt, mode, replaceExisting = false } = payload;
+
+  try {
+    const projectRes = await pool.query<{
+      id: string;
+      title: string;
+    }>(
+      `SELECT id, title
+       FROM projects
+       WHERE id = $1`,
+      [projectId],
+    );
+
+    const project = projectRes.rows[0];
+    if (!project) {
+      throw new Error(`Project not found: ${projectId}`);
+    }
+
+    const transcriptRes = await pool.query<{ words: WordToken[] }>(
+      "SELECT words FROM transcripts WHERE project_id = $1",
+      [projectId],
+    );
+    const transcript = transcriptRes.rows[0];
+    if (!transcript || !Array.isArray(transcript.words) || transcript.words.length === 0) {
+      throw new Error(`Transcript words not available for project ${projectId}`);
+    }
+
+    const words = transcript.words;
+
+    let result: LlmRemixResult;
+
+    if (process.env.DEV_MOCK_AI === "true") {
+      result = buildMockRemix(words, prompt);
+    } else {
+      const apiKey = process.env.GROQ_API_KEY?.trim();
+      if (!apiKey) {
+        throw new Error(
+          "GROQ_API_KEY is not set. Provide a Groq API key or set DEV_MOCK_AI=true.",
+        );
+      }
+
+      const groq = new Groq({ apiKey });
+      const model = process.env.GROQ_LLM_MODEL || "openai/gpt-oss-120b";
+      const chunks = splitTranscriptIntoChunks(words, 11500);
+
+      const sharedClipRules = `Rules:
+- ${buildModeInstructions(mode)}
+- For individual-topic mixes and standalone clips, cut off spoken point/step/list numbers (e.g., "Here's the first one", "The second point is", "Now here's number three", "Number five is", "Step 4", "That's number one"). Start start_sec immediately after the numbering phrase on the substantive point itself (e.g., "Get serious", "Get smart", "You've got to get going", "Get away").
+- No micro-cuts or overlapping cuts: every segment in segments MUST be a complete thought of at least 4 seconds (avoid 1-2 second fragments like "Get serious." alone; include its immediate follow-up explanation), MUST NOT overlap any other segment in the same clip, and MUST end on a completed sentence (never on a dangling word like "you've" or "One").
+- Every start_sec and end_sec MUST come strictly from the provided transcript timestamps. Never invent timestamps beyond the transcript.
+- Keep segments in chronological or intentional narrative order without duplicating the exact same lines.`;
+
+      if (chunks.length <= 1) {
+        const timestampedTranscript = chunks[0] ?? "";
+        const systemPrompt = `You are an expert short-form video editor specializing in remixing and stitching highlights from long-form transcripts.
+Return ONLY valid JSON matching this exact shape:
+{
+  "clips": [
+    {
+      "title": "Concise punchy title",
+      "hook_reason": "1-2 sentences explaining why these combined moments work together",
+      "segments": [
+        { "start_sec": 12.4, "end_sec": 24.8 },
+        { "start_sec": 134.2, "end_sec": 152.0 }
+      ]
+    }
+  ]
+}
+
+${sharedClipRules}`;
+
+        const userPrompt = `Project Title: ${project.title}
+Creator Remix Prompt: ${prompt}
+
+Timestamped Transcript:
+${timestampedTranscript}`;
+
+        const content = await createGroqCompletionWithRetry(groq, {
+          model,
+          temperature: 0.4,
+          systemPrompt,
+          userPrompt,
+        });
+
+        const parsedJson = extractJsonObject(content);
+        result = llmRemixResultSchema.parse(parsedJson);
+      } else {
+        const momentMapSchema = z.object({
+          moments: z
+            .array(
+              z.object({
+                label: z.string().trim().min(1).max(120),
+                quote_summary: z.string().trim().min(1).max(320),
+                start_sec: z.number().nonnegative(),
+                end_sec: z.number().positive(),
+              }),
+            )
+            .default([]),
+        });
+
+        const mapSystemPrompt = `You are an expert short-form video editor scanning one section of a long-form transcript for moments matching the creator's remix prompt.
+Return ONLY valid JSON matching this exact shape:
+{
+  "moments": [
+    {
+      "label": "Short topic label",
+      "quote_summary": "Concise summary of what is said in this moment",
+      "start_sec": 12.4,
+      "end_sec": 28.6
+    }
+  ]
+}
+
+Rules:
+- Find 3 to 6 standout non-overlapping moments in THIS section relevant to the creator's remix prompt (or fewer if this section has less relevant material).
+- Exclude spoken point/step/list numbers from start_sec so each moment opens cleanly on the substantive idea.
+- Each moment MUST be a complete thought of at least 4 seconds, ending on a complete sentence without dangling words.
+- Every start_sec and end_sec MUST come strictly from the provided transcript timestamps.`;
+
+        const allMoments: Array<{
+          label: string;
+          quote_summary: string;
+          start_sec: number;
+          end_sec: number;
+        }> = [];
+
+        for (let idx = 0; idx < chunks.length; idx++) {
+          const chunkUserPrompt = `Project Title: ${project.title}
+Section ${idx + 1} of ${chunks.length}
+Creator Remix Prompt: ${prompt}
+
+Timestamped Transcript Section:
+${chunks[idx]!}`;
+
+          const chunkContent = await createGroqCompletionWithRetry(groq, {
+            model,
+            temperature: 0.35,
+            systemPrompt: mapSystemPrompt,
+            userPrompt: chunkUserPrompt,
+          });
+          const parsedChunk = momentMapSchema.parse(
+            extractJsonObject(chunkContent),
+          );
+          for (const m of parsedChunk.moments) {
+            if (m.end_sec - m.start_sec >= 3.5) {
+              allMoments.push(m);
+            }
+          }
+        }
+
+        if (allMoments.length === 0) {
+          throw new Error(
+            "No matching moments found across transcript for this remix prompt",
+          );
+        }
+
+        const reduceSystemPrompt = `You are an expert short-form video editor assembling final remixed clips from timestamped highlights pulled across a long-form video.
+Return ONLY valid JSON matching this exact shape:
+{
+  "clips": [
+    {
+      "title": "Concise punchy title",
+      "hook_reason": "1-2 sentences explaining why these combined moments work together",
+      "segments": [
+        { "start_sec": 12.4, "end_sec": 24.8 },
+        { "start_sec": 134.2, "end_sec": 152.0 }
+      ]
+    }
+  ]
+}
+
+${sharedClipRules}
+- You MUST use exact start_sec and end_sec ranges from the Extracted Moments list below (do not invent or modify timestamps).`;
+
+        const momentsListText = allMoments
+          .map(
+            (m, i) =>
+              `[${i + 1}] (${m.start_sec.toFixed(2)} - ${m.end_sec.toFixed(2)}) ${m.label}: ${m.quote_summary}`,
+          )
+          .join("\n");
+
+        const reduceUserPrompt = `Project Title: ${project.title}
+Creator Remix Prompt: ${prompt}
+
+Extracted Moments Across Full Video:
+${momentsListText}`;
+
+        const reduceContent = await createGroqCompletionWithRetry(groq, {
+          model,
+          temperature: 0.4,
+          systemPrompt: reduceSystemPrompt,
+          userPrompt: reduceUserPrompt,
+        });
+        result = llmRemixResultSchema.parse(extractJsonObject(reduceContent));
+      }
+    }
+
+    if (replaceExisting) {
+      await pool.query(
+        "DELETE FROM clips WHERE project_id = $1 AND status = 'draft'",
+        [projectId],
+      );
+    }
+
+    const keepSpokenNumbers =
+      /\b(keep|include|with)\s+(the\s+)?(point|step|list)?\s*numbers?\b/i.test(
+        prompt,
+      );
+
+    const prepared: Array<{
+      title: string;
+      hook_reason: string;
+      segments: ClipSegment[];
+      score?: ClipViralityScore;
+    }> = [];
+
+    for (const clip of result.clips) {
+      let snappedSegments: ClipSegment[] = snapSegmentsToWordBoundaries(
+        words,
+        clip.segments,
+        clip.start_sec,
+        clip.end_sec,
+        { stripListNumbers: !keepSpokenNumbers },
+      ).slice(0, 12);
+      if (snappedSegments.length === 0) continue;
+
+      if (mode === "single") {
+        const firstSeg = snappedSegments[0]!;
+        const lastSeg = snappedSegments[snappedSegments.length - 1]!;
+        snappedSegments = [
+          { start_sec: firstSeg.start_sec, end_sec: lastSeg.end_sec },
+        ];
+      }
+
+      prepared.push({
+        title: clip.title,
+        hook_reason: clip.hook_reason,
+        segments: snappedSegments,
+        score: clip.score,
+      });
+    }
+
+    const clipsToInsert =
+      mode === "mix"
+        ? (() => {
+            const multiCut = prepared.filter((c) => c.segments.length >= 2);
+            return multiCut.length > 0 ? multiCut : prepared;
+          })()
+        : prepared;
+
+    let addedCount = 0;
+    for (const clip of clipsToInsert) {
+      const firstSeg = clip.segments[0]!;
+      const lastSeg = clip.segments[clip.segments.length - 1]!;
+      const clipScore = buildClipViralityScore(
+        clip.score,
+        clip.hook_reason,
+        clip.segments,
+      );
+      const editData = normalizeClipEditData({
+        raw: { score: clipScore },
+        startSec: firstSeg.start_sec,
+        endSec: lastSeg.end_sec,
+        segments: clip.segments,
+        layoutMode: "crop_9_16",
+        xOffsetRatio: 0.5,
+        autoTrack: true,
+        captionPreset: "karaoke_lime",
+      });
+
+      await pool.query(
+        `INSERT INTO clips (project_id, title, hook_reason, start_sec, end_sec, segments, layout_mode, crop_config, caption_preset, edit_data, status)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'crop_9_16', '{"xOffsetRatio": 0.5, "autoTrack": true}'::jsonb, 'karaoke_lime', $7::jsonb, 'draft')`,
+        [
+          projectId,
+          clip.title,
+          clip.hook_reason,
+          firstSeg.start_sec,
+          lastSeg.end_sec,
+          JSON.stringify(clip.segments),
+          JSON.stringify(editData),
+        ],
+      );
+      addedCount += 1;
+    }
+
+    await syncProjectEditTimeline(projectId);
+
+    await publishProjectEvent({
+      type: "project.remixed",
+      projectId,
+      addedCount,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    await publishProjectEvent({
+      type: "project.remix_failed",
+      projectId,
+      errorMessage: message.slice(0, 500),
+      timestamp: new Date().toISOString(),
+    });
+    throw err;
+  }
+}

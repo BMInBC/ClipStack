@@ -1,0 +1,3064 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
+import { useParams } from "next/navigation";
+import { Icon } from "@iconify/react";
+import {
+  type AspectRatio,
+  type BrandKit,
+  canUseAspectRatio,
+  canUseExportResolution,
+  CAPTION_PRESETS,
+  type CaptionPresetId,
+  type ClipEditData,
+  type ClipSegment,
+  type ClipStatus,
+  type CropKeyframe,
+  DEFAULT_BRAND_KIT,
+  type ExportResolution,
+  getCreditsConfig,
+  getPlanConfig,
+  getSegmentsTotalDuration,
+  hasPlanFeature,
+  interpolateTrackX,
+  type LayoutMode,
+  normalizeClipSegments,
+  type PlanDefinition,
+  type PlanTier,
+  type ProjectStatus,
+  type TeamRole,
+  type WordToken,
+} from "@clipstack/shared";
+import { StudioNav } from "@/components/StudioNav";
+import { formatTimecode } from "@/lib/format";
+
+interface ProjectDetail {
+  id: string;
+  title: string;
+  lens: string;
+  custom_prompt: string | null;
+  status: ProjectStatus;
+  duration_sec: number | null;
+  width: number | null;
+  height: number | null;
+  error_message: string | null;
+  face_track?: CropKeyframe[];
+  media_purged_at?: string | null;
+  proxy_url: string | null;
+}
+
+interface ClipItem {
+  id: string;
+  project_id: string;
+  title: string;
+  hook_reason: string;
+  start_sec: number;
+  end_sec: number;
+  segments: ClipSegment[];
+  layout_mode: LayoutMode;
+  crop_config: { xOffsetRatio?: number; autoTrack?: boolean };
+  caption_preset: string;
+  edit_data?: ClipEditData;
+  score_locked?: boolean;
+  packaging_locked?: boolean;
+  status: ClipStatus;
+  output_url: string | null;
+  preview_url: string | null;
+  srt_url: string | null;
+}
+
+interface StudioAccessInfo {
+  role: TeamRole;
+  effectivePlanTier: PlanTier;
+  planConfig: PlanDefinition;
+}
+
+const PIPELINE_STAGES: Array<{
+  key: ProjectStatus;
+  label: string;
+  icon: string;
+}> = [
+  { key: "ingesting", label: "Ingesting", icon: "solar:video-frame-linear" },
+  {
+    key: "transcribing",
+    label: "Transcribing",
+    icon: "solar:soundwave-linear",
+  },
+  {
+    key: "analyzing",
+    label: "Finding Clips",
+    icon: "solar:magic-stick-3-linear",
+  },
+  { key: "ready", label: "Ready", icon: "solar:check-circle-linear" },
+];
+
+export default function ProjectStudioPage() {
+  const params = useParams<{ id: string }>();
+  const projectId = params.id;
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const pendingSeekRef = useRef<{ time: number; autoPlay: boolean } | null>(
+    null,
+  );
+  const transcriptContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const [project, setProject] = useState<ProjectDetail | null>(null);
+  const [words, setWords] = useState<WordToken[]>([]);
+  const [clips, setClips] = useState<ClipItem[]>([]);
+  const [brandKit, setBrandKit] = useState<BrandKit>(DEFAULT_BRAND_KIT);
+  const [studioAccess, setStudioAccess] = useState<StudioAccessInfo | null>(null);
+  const [dragHandleMode, setDragHandleMode] = useState<"start" | "end" | null>(
+    null,
+  );
+  const [packagingBusyClipId, setPackagingBusyClipId] = useState<string | null>(
+    null,
+  );
+  const [clipActionError, setClipActionError] = useState<
+    Record<string, string>
+  >({});
+  const [loading, setLoading] = useState(true);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+
+  const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
+  const [playerMode, setPlayerMode] = useState<"proxy" | "rendered">("proxy");
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  const [loopClip, setLoopClip] = useState(false);
+  const [clipBoundedMode, setClipBoundedMode] = useState(true);
+  const [renderedDuration, setRenderedDuration] = useState(0);
+  const [rightTab, setRightTab] = useState<"single" | "remixed">("single");
+  const [currentTime, setCurrentTime] = useState(0);
+  const [trimMode, setTrimMode] = useState<
+    "seek" | "set_start" | "set_end" | "add_cut" | "edit_words"
+  >("seek");
+  const [editingWordIdx, setEditingWordIdx] = useState<number | null>(null);
+  const [editingWordText, setEditingWordText] = useState("");
+  const [transcriptSaveState, setTranscriptSaveState] = useState<
+    "idle" | "saving" | "saved"
+  >("idle");
+  const wordEditCancelRef = useRef(false);
+
+  const [editingTitleClipId, setEditingTitleClipId] = useState<string | null>(
+    null,
+  );
+  const [editingTitleText, setEditingTitleText] = useState("");
+  const [confirmDeleteClipId, setConfirmDeleteClipId] = useState<string | null>(
+    null,
+  );
+  const [deletingClipId, setDeletingClipId] = useState<string | null>(null);
+  const [renderProgress, setRenderProgress] = useState<Record<string, number>>(
+    {},
+  );
+  const [savingClipId, setSavingClipId] = useState<string | null>(null);
+
+  const [remixPrompt, setRemixPrompt] = useState("");
+  const [isRemixing, setIsRemixing] = useState(false);
+  const [remixError, setRemixError] = useState<string | null>(null);
+  const knownClipIdsRef = useRef<Set<string> | null>(null);
+  const activeSegmentIndexRef = useRef<number>(0);
+  const seekingTargetRef = useRef<{
+    segIdx: number;
+    targetTime: number;
+    startedAt: number;
+  } | null>(null);
+  const lastSyncedClipIdRef = useRef<string | null>(null);
+
+  const loadProject = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/projects/${projectId}`, {
+        cache: "no-store",
+      });
+      if (!res.ok) {
+        const err = (await res.json()) as { error?: string };
+        throw new Error(err.error || "Failed to load project");
+      }
+      const data = (await res.json()) as {
+        project: ProjectDetail;
+        transcript: { words: WordToken[] } | null;
+        clips: ClipItem[];
+        brandKit?: BrandKit;
+        access?: StudioAccessInfo;
+      };
+
+      setProject((prev) => ({
+        ...data.project,
+        proxy_url:
+          prev && prev.id === data.project.id && prev.proxy_url
+            ? prev.proxy_url
+            : data.project.proxy_url,
+      }));
+      if (data.brandKit) {
+        setBrandKit({ ...DEFAULT_BRAND_KIT, ...data.brandKit });
+      }
+      if (data.access) {
+        setStudioAccess(data.access);
+      }
+      setWords(data.transcript?.words ?? []);
+      const loadedClips = data.clips ?? [];
+      setClips(loadedClips);
+
+      if (knownClipIdsRef.current) {
+        const addedClips = loadedClips.filter(
+          (c) => !knownClipIdsRef.current!.has(c.id),
+        );
+        if (addedClips.length > 0) {
+          knownClipIdsRef.current = null;
+          setIsRemixing(false);
+          const preferredRemix =
+            addedClips.find(
+              (c) =>
+                normalizeClipSegments(c.start_sec, c.end_sec, c.segments)
+                  .length > 1,
+            ) ?? addedClips[0]!;
+          const isRemix =
+            normalizeClipSegments(
+              preferredRemix.start_sec,
+              preferredRemix.end_sec,
+              preferredRemix.segments,
+            ).length > 1;
+          setRightTab(isRemix ? "remixed" : "single");
+          setSelectedClipId(preferredRemix.id);
+        }
+      } else {
+        setSelectedClipId((prev) => {
+          if (prev && loadedClips.some((c) => c.id === prev)) return prev;
+          const firstSingle = loadedClips.find(
+            (c) =>
+              normalizeClipSegments(c.start_sec, c.end_sec, c.segments)
+                .length <= 1,
+          );
+          return (firstSingle ?? loadedClips[0])?.id ?? null;
+        });
+      }
+      setFetchError(null);
+    } catch (err) {
+      setFetchError(err instanceof Error ? err.message : "Failed to load project");
+    } finally {
+      setLoading(false);
+    }
+  }, [projectId]);
+
+  useEffect(() => {
+    void loadProject();
+  }, [loadProject]);
+
+  // SSE subscription for project & clip render updates
+  useEffect(() => {
+    const es = new EventSource(`/api/projects/${projectId}/events`);
+    es.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data) as {
+          type: string;
+          status?: string;
+          clipId?: string;
+          percent?: number;
+          errorMessage?: string | null;
+        };
+
+        if (msg.type === "project.status" && msg.status) {
+          const nextStatus = msg.status as ProjectStatus;
+          setProject((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  status: nextStatus,
+                  error_message: msg.errorMessage ?? prev.error_message,
+                }
+              : prev,
+          );
+          if (
+            nextStatus === "transcribing" ||
+            nextStatus === "analyzing" ||
+            nextStatus === "ready" ||
+            nextStatus === "failed"
+          ) {
+            void loadProject();
+          }
+        }
+
+        if (msg.type === "clip.progress" && msg.clipId) {
+          const clipId = msg.clipId;
+          const status = (msg.status || "rendering") as ClipStatus;
+          if (typeof msg.percent === "number") {
+            setRenderProgress((prev) => ({ ...prev, [clipId]: msg.percent! }));
+          }
+          setClips((prev) =>
+            prev.map((c) => (c.id === clipId ? { ...c, status } : c)),
+          );
+          if (status === "completed" || status === "failed") {
+            void loadProject();
+          }
+        }
+
+        if (msg.type === "project.remixed") {
+          setRemixError(null);
+          void loadProject().finally(() => setIsRemixing(false));
+        }
+
+        if (msg.type === "project.remix_failed") {
+          knownClipIdsRef.current = null;
+          setIsRemixing(false);
+          setRemixError(msg.errorMessage || "Remix failed");
+        }
+      } catch {
+        // ignore keepalive / non-JSON frames
+      }
+    };
+
+    return () => es.close();
+  }, [projectId, loadProject]);
+
+  const hasActiveWork =
+    project !== null &&
+    (isRemixing ||
+      ["uploading", "ingesting", "transcribing", "analyzing"].includes(
+        project.status,
+      ) ||
+      clips.some((c) => c.status === "queued" || c.status === "rendering"));
+
+  useEffect(() => {
+    if (!hasActiveWork) return;
+    const timer = setInterval(() => {
+      void loadProject();
+    }, isRemixing ? 2500 : 3000);
+    return () => clearInterval(timer);
+  }, [hasActiveWork, isRemixing, loadProject]);
+
+  const singleClips = useMemo(
+    () =>
+      clips.filter(
+        (c) =>
+          normalizeClipSegments(c.start_sec, c.end_sec, c.segments).length <= 1,
+      ),
+    [clips],
+  );
+
+  const remixedClips = useMemo(
+    () =>
+      clips.filter(
+        (c) =>
+          normalizeClipSegments(c.start_sec, c.end_sec, c.segments).length > 1,
+      ),
+    [clips],
+  );
+
+  const activeClip = useMemo(
+    () => clips.find((c) => c.id === selectedClipId) ?? clips[0] ?? null,
+    [clips, selectedClipId],
+  );
+
+  const activeSegments = useMemo(
+    () =>
+      activeClip
+        ? normalizeClipSegments(
+            activeClip.start_sec,
+            activeClip.end_sec,
+            activeClip.segments,
+          )
+        : [],
+    [activeClip],
+  );
+
+  const isActiveClipRemixed = activeSegments.length > 1;
+  const activeList = isActiveClipRemixed ? remixedClips : singleClips;
+
+  const activeClipIndex = useMemo(
+    () =>
+      activeClip ? activeList.findIndex((c) => c.id === activeClip.id) : -1,
+    [activeList, activeClip],
+  );
+
+  const effectivePlayerMode: "proxy" | "rendered" =
+    playerMode === "rendered" &&
+    activeClip?.status === "completed" &&
+    Boolean(activeClip.preview_url)
+      ? "rendered"
+      : "proxy";
+
+  const videoSrc =
+    effectivePlayerMode === "rendered" && activeClip?.preview_url
+      ? activeClip.preview_url
+      : project?.proxy_url ?? null;
+
+  const scrollTranscriptToTime = useCallback((targetSec: number) => {
+    const container = transcriptContainerRef.current;
+    if (!container) return;
+    const buttons = container.querySelectorAll<HTMLButtonElement>("[data-word-start]");
+    for (const btn of buttons) {
+      const s = Number.parseFloat(btn.dataset.wordStart || "0");
+      if (s >= targetSec - 0.15) {
+        const containerRect = container.getBoundingClientRect();
+        const btnRect = btn.getBoundingClientRect();
+        const offsetInside = btnRect.top - containerRect.top + container.scrollTop;
+        container.scrollTo({
+          top: Math.max(0, offsetInside - 44),
+          behavior: "smooth",
+        });
+        break;
+      }
+    }
+  }, []);
+
+  const seekProxyToSegment = useCallback(
+    (segIdx: number, targetTime: number, autoPlay = false) => {
+      const video = videoRef.current;
+      activeSegmentIndexRef.current = segIdx;
+      seekingTargetRef.current = {
+        segIdx,
+        targetTime,
+        startedAt: performance.now(),
+      };
+      setCurrentTime(targetTime);
+      if (!video) return;
+      video.currentTime = targetTime;
+      if (autoPlay) {
+        void video.play().catch(() => {});
+      }
+    },
+    [],
+  );
+
+  // Keep proxy video positioned inside the newly selected clip (including initial load & post-remix)
+  useEffect(() => {
+    if (!activeClip || effectivePlayerMode !== "proxy" || activeSegments.length === 0) {
+      return;
+    }
+    const isNewClip = lastSyncedClipIdRef.current !== activeClip.id;
+    if (!isNewClip) return;
+
+    lastSyncedClipIdRef.current = activeClip.id;
+    activeSegmentIndexRef.current = 0;
+    seekingTargetRef.current = null;
+    const firstStart = activeSegments[0]!.start_sec;
+    scrollTranscriptToTime(firstStart);
+
+    const video = videoRef.current;
+    if (video && video.readyState >= 1) {
+      seekProxyToSegment(0, firstStart, !video.paused);
+    } else {
+      pendingSeekRef.current = pendingSeekRef.current ?? {
+        time: firstStart,
+        autoPlay: false,
+      };
+      setCurrentTime(firstStart);
+    }
+  }, [
+    activeClip,
+    activeSegments,
+    effectivePlayerMode,
+    seekProxyToSegment,
+    scrollTranscriptToTime,
+  ]);
+
+  const syncPlaybackBounds = useCallback(() => {
+    const video = videoRef.current;
+    if (!video) return;
+
+    const t = video.currentTime;
+
+    if (seekingTargetRef.current) {
+      const target = seekingTargetRef.current;
+      const elapsedMs = performance.now() - target.startedAt;
+      if (
+        Math.abs(t - target.targetTime) <= 0.35 ||
+        (!video.seeking && elapsedMs > 250) ||
+        elapsedMs > 1500
+      ) {
+        seekingTargetRef.current = null;
+      } else {
+        return;
+      }
+    }
+
+    setCurrentTime(t);
+
+    if (
+      effectivePlayerMode !== "proxy" ||
+      !clipBoundedMode ||
+      activeSegments.length === 0
+    ) {
+      return;
+    }
+
+    let segIdx = activeSegmentIndexRef.current;
+    const tracked = activeSegments[segIdx];
+    if (!tracked || t < tracked.start_sec - 0.15 || t > tracked.end_sec + 0.35) {
+      const matchIdx = activeSegments.findIndex(
+        (s) => t >= s.start_sec - 0.12 && t < s.end_sec - 0.04,
+      );
+      if (matchIdx !== -1) {
+        segIdx = matchIdx;
+        activeSegmentIndexRef.current = segIdx;
+      } else {
+        const upcomingIdx = activeSegments.findIndex((s) => s.start_sec > t);
+        const jumpIdx = upcomingIdx !== -1 ? upcomingIdx : 0;
+        seekProxyToSegment(
+          jumpIdx,
+          activeSegments[jumpIdx]!.start_sec,
+          !video.paused,
+        );
+        return;
+      }
+    }
+
+    const currentSeg = activeSegments[segIdx]!;
+    if (t >= currentSeg.end_sec - 0.04) {
+      const nextSeg = activeSegments[segIdx + 1];
+      if (nextSeg) {
+        seekProxyToSegment(segIdx + 1, nextSeg.start_sec, !video.paused);
+        return;
+      }
+
+      if (loopClip) {
+        seekProxyToSegment(0, activeSegments[0]!.start_sec, true);
+      } else {
+        video.pause();
+        seekingTargetRef.current = null;
+        video.currentTime = currentSeg.end_sec;
+        setCurrentTime(currentSeg.end_sec);
+      }
+    }
+  }, [
+    effectivePlayerMode,
+    clipBoundedMode,
+    activeSegments,
+    loopClip,
+    seekProxyToSegment,
+  ]);
+
+  // Sync video time updates & run 60fps boundary monitor in proxy clip-bounded mode
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+
+    video.addEventListener("timeupdate", syncPlaybackBounds);
+    let rafId: number | null = null;
+
+    if (
+      isPlaying &&
+      effectivePlayerMode === "proxy" &&
+      clipBoundedMode &&
+      activeSegments.length > 0
+    ) {
+      const tick = () => {
+        syncPlaybackBounds();
+        rafId = window.requestAnimationFrame(tick);
+      };
+      rafId = window.requestAnimationFrame(tick);
+    }
+
+    return () => {
+      video.removeEventListener("timeupdate", syncPlaybackBounds);
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
+  }, [
+    videoSrc,
+    isPlaying,
+    effectivePlayerMode,
+    clipBoundedMode,
+    activeSegments,
+    syncPlaybackBounds,
+  ]);
+
+  const handlePreviewSegment = useCallback(
+    (clip: ClipItem, segmentIndex = 0, modeOverride?: "proxy" | "rendered") => {
+      lastSyncedClipIdRef.current = clip.id;
+      setSelectedClipId(clip.id);
+      const segs = normalizeClipSegments(
+        clip.start_sec,
+        clip.end_sec,
+        clip.segments,
+      );
+      const clampedIdx = Math.min(Math.max(0, segmentIndex), segs.length - 1);
+      const targetSeg = segs[clampedIdx]!;
+      activeSegmentIndexRef.current = clampedIdx;
+      seekingTargetRef.current = null;
+
+      const targetMode =
+        modeOverride ??
+        (clip.status === "completed" && clip.preview_url ? "rendered" : "proxy");
+
+      scrollTranscriptToTime(targetSeg.start_sec);
+
+      if (targetMode === "rendered" && clip.preview_url) {
+        if (
+          effectivePlayerMode === "rendered" &&
+          videoRef.current &&
+          activeClip?.id === clip.id
+        ) {
+          videoRef.current.currentTime = 0;
+          setCurrentTime(0);
+          void videoRef.current.play().catch(() => {});
+        } else {
+          pendingSeekRef.current = { time: 0, autoPlay: true };
+          setPlayerMode("rendered");
+          setCurrentTime(0);
+        }
+        return;
+      }
+
+      setClipBoundedMode(true);
+      if (
+        effectivePlayerMode === "proxy" &&
+        videoRef.current &&
+        videoRef.current.readyState >= 1
+      ) {
+        seekProxyToSegment(clampedIdx, targetSeg.start_sec, true);
+      } else {
+        pendingSeekRef.current = { time: targetSeg.start_sec, autoPlay: true };
+        setPlayerMode("proxy");
+        setCurrentTime(targetSeg.start_sec);
+      }
+    },
+    [
+      effectivePlayerMode,
+      activeClip?.id,
+      scrollTranscriptToTime,
+      seekProxyToSegment,
+    ],
+  );
+
+  const handlePreviewClip = useCallback(
+    (clip: ClipItem, modeOverride?: "proxy" | "rendered") => {
+      handlePreviewSegment(clip, 0, modeOverride);
+    },
+    [handlePreviewSegment],
+  );
+
+  const handleTogglePlayClip = useCallback(() => {
+    const video = videoRef.current;
+    if (!video || !activeClip) return;
+    if (!video.paused) {
+      video.pause();
+      return;
+    }
+    if (effectivePlayerMode === "proxy" && activeSegments.length > 0) {
+      setClipBoundedMode(true);
+      const matchIdx = activeSegments.findIndex(
+        (s) => video.currentTime >= s.start_sec - 0.05 && video.currentTime < s.end_sec - 0.08,
+      );
+      if (matchIdx === -1) {
+        seekProxyToSegment(0, activeSegments[0]!.start_sec, true);
+        return;
+      }
+      activeSegmentIndexRef.current = matchIdx;
+    }
+    void video.play().catch(() => {});
+  }, [activeClip, activeSegments, effectivePlayerMode, seekProxyToSegment]);
+
+  const patchClip = async (
+    clipId: string,
+    patch: Partial<{
+      title: string;
+      start_sec: number;
+      end_sec: number;
+      start_ms: number;
+      end_ms: number;
+      segment_index: number;
+      segments: ClipSegment[];
+      layout_mode: LayoutMode;
+      aspect_ratio: AspectRatio;
+      resolution: ExportResolution;
+      moving_subject_track: boolean;
+      crop_by_aspect: Partial<Record<AspectRatio, { x: number; y: number }>>;
+      crop_config: { xOffsetRatio: number; autoTrack?: boolean };
+      caption_preset: string;
+      style_id: string;
+    }>,
+  ) => {
+    setSavingClipId(clipId);
+    setClipActionError((prev) => {
+      const next = { ...prev };
+      delete next[clipId];
+      return next;
+    });
+    try {
+      const res = await fetch(`/api/clips/${clipId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { clip: ClipItem };
+        setClips((prev) =>
+          prev.map((c) => (c.id === clipId ? { ...c, ...data.clip } : c)),
+        );
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        if (err.error) {
+          setClipActionError((prev) => ({ ...prev, [clipId]: err.error! }));
+        }
+      }
+    } finally {
+      setSavingClipId(null);
+    }
+  };
+
+  const handleSaveWordEdit = async (idx: number, rawText: string) => {
+    if (wordEditCancelRef.current) {
+      wordEditCancelRef.current = false;
+      return;
+    }
+    setEditingWordIdx(null);
+    const trimmed = rawText.trim();
+    const existing = words[idx];
+    if (!existing) return;
+    if (trimmed === existing.w) return;
+
+    const nextWords =
+      trimmed.length === 0
+        ? words.filter((_, i) => i !== idx)
+        : words.map((token, i) =>
+            i === idx ? { ...token, w: trimmed } : token,
+          );
+
+    if (nextWords.length === 0) return;
+
+    setWords(nextWords);
+    setTranscriptSaveState("saving");
+    try {
+      const res = await fetch(`/api/projects/${projectId}/transcript`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ words: nextWords }),
+      });
+      if (res.ok) {
+        setTranscriptSaveState("saved");
+      } else {
+        setTranscriptSaveState("idle");
+      }
+    } catch {
+      setTranscriptSaveState("idle");
+    }
+  };
+
+  const handleAddCutAtTime = (rawStartSec: number) => {
+    if (!activeClip) return;
+    const maxMediaEnd =
+      project?.duration_sec ??
+      words[words.length - 1]?.e ??
+      rawStartSec + 12;
+    const startSec = Math.max(
+      0,
+      Number(Math.min(rawStartSec, Math.max(0, maxMediaEnd - 1)).toFixed(3)),
+    );
+    const desiredEnd = Math.min(maxMediaEnd, startSec + 10);
+    const snappedEndWord = words.find((w) => w.e >= desiredEnd);
+    const fallbackWord = [...words]
+      .reverse()
+      .find((w) => w.e > startSec + 1.5 && w.e <= maxMediaEnd);
+    const rawEnd = snappedEndWord?.e ?? fallbackWord?.e ?? desiredEnd;
+    const endSec = Number(
+      Math.min(maxMediaEnd, Math.max(startSec + 2.0, rawEnd)).toFixed(3),
+    );
+
+    const nextSegments = [
+      ...activeSegments,
+      { start_sec: startSec, end_sec: endSec },
+    ];
+    const newSegIdx = nextSegments.length - 1;
+    setTrimMode("seek");
+    if (nextSegments.length > 1) {
+      setRightTab("remixed");
+    }
+    void patchClip(activeClip.id, { segments: nextSegments });
+    seekProxyToSegment(newSegIdx, startSec, false);
+  };
+
+  const handleDeleteClip = async (clipId: string) => {
+    setDeletingClipId(clipId);
+    try {
+      const res = await fetch(`/api/clips/${clipId}`, { method: "DELETE" });
+      if (!res.ok) return;
+      setConfirmDeleteClipId(null);
+      setClips((prev) => {
+        const remaining = prev.filter((c) => c.id !== clipId);
+        if (selectedClipId === clipId) {
+          setSelectedClipId(remaining[0]?.id ?? null);
+        }
+        return remaining;
+      });
+    } finally {
+      setDeletingClipId(null);
+    }
+  };
+
+  const handleWordClick = (token: WordToken, idx: number) => {
+    if (trimMode === "edit_words") {
+      wordEditCancelRef.current = false;
+      setEditingWordIdx(idx);
+      setEditingWordText(token.w);
+      return;
+    }
+
+    if (trimMode === "add_cut") {
+      handleAddCutAtTime(token.s);
+      return;
+    }
+
+    const matchIdx = activeSegments.findIndex(
+      (s) => token.s >= s.start_sec - 0.05 && token.e <= s.end_sec + 0.05,
+    );
+    const withinActive = matchIdx !== -1;
+
+    if (effectivePlayerMode === "rendered") {
+      setClipBoundedMode(withinActive);
+      pendingSeekRef.current = { time: token.s, autoPlay: true };
+      setPlayerMode("proxy");
+      setCurrentTime(token.s);
+    } else if (videoRef.current) {
+      if (trimMode === "seek") {
+        setClipBoundedMode(withinActive);
+      }
+      if (withinActive) {
+        seekProxyToSegment(matchIdx, token.s, !videoRef.current.paused);
+      } else {
+        seekingTargetRef.current = null;
+        videoRef.current.currentTime = token.s;
+        setCurrentTime(token.s);
+      }
+    } else {
+      setCurrentTime(token.s);
+    }
+
+    if (!activeClip || activeSegments.length === 0) return;
+
+    const targetCutIdx = Math.min(
+      Math.max(0, activeCutIndex),
+      activeSegments.length - 1,
+    );
+    const targetSeg = activeSegments[targetCutIdx]!;
+
+    if (trimMode === "set_start") {
+      if (token.s < targetSeg.end_sec - 0.5) {
+        const nextSegs = activeSegments.map((s, sIdx) =>
+          sIdx === targetCutIdx ? { ...s, start_sec: token.s } : s,
+        );
+        void patchClip(activeClip.id, { segments: nextSegs });
+      }
+      setTrimMode("seek");
+    } else if (trimMode === "set_end") {
+      if (token.e > targetSeg.start_sec + 0.5) {
+        const nextSegs = activeSegments.map((s, sIdx) =>
+          sIdx === targetCutIdx ? { ...s, end_sec: token.e } : s,
+        );
+        void patchClip(activeClip.id, { segments: nextSegs });
+      }
+      setTrimMode("seek");
+    }
+  };
+
+  const handleDropTranscriptHandle = (token: WordToken) => {
+    const mode = dragHandleMode;
+    setDragHandleMode(null);
+    if (!mode || !activeClip || activeSegments.length === 0) return;
+
+    const targetCutIdx = Math.min(
+      Math.max(0, activeCutIndex),
+      activeSegments.length - 1,
+    );
+    const targetSeg = activeSegments[targetCutIdx]!;
+    if (mode === "start" && token.s < targetSeg.end_sec - 0.5) {
+      void patchClip(activeClip.id, {
+        start_ms: Math.round(token.s * 1000),
+        end_ms: Math.round(targetSeg.end_sec * 1000),
+        segment_index: targetCutIdx,
+      });
+    } else if (mode === "end" && token.e > targetSeg.start_sec + 0.5) {
+      void patchClip(activeClip.id, {
+        start_ms: Math.round(targetSeg.start_sec * 1000),
+        end_ms: Math.round(token.e * 1000),
+        segment_index: targetCutIdx,
+      });
+    }
+  };
+
+  const handleGeneratePackaging = async (clipId: string) => {
+    setPackagingBusyClipId(clipId);
+    setClipActionError((prev) => {
+      const next = { ...prev };
+      delete next[clipId];
+      return next;
+    });
+    try {
+      const res = await fetch(`/api/clips/${clipId}/packaging`, {
+        method: "POST",
+      });
+      const data = (await res.json()) as {
+        packaging?: ClipEditData["packaging"];
+        error?: string;
+      };
+      if (!res.ok || !data.packaging) {
+        throw new Error(data.error || "Failed to generate packaging");
+      }
+      setClips((prev) =>
+        prev.map((c) =>
+          c.id === clipId && c.edit_data
+            ? {
+                ...c,
+                edit_data: {
+                  ...c.edit_data,
+                  packaging: data.packaging!,
+                },
+              }
+            : c,
+        ),
+      );
+    } catch (err) {
+      setClipActionError((prev) => ({
+        ...prev,
+        [clipId]: err instanceof Error ? err.message : "Packaging failed",
+      }));
+    } finally {
+      setPackagingBusyClipId(null);
+    }
+  };
+
+  const handleTriggerRender = async (
+    clipId: string,
+    options?: { resolution?: ExportResolution; aspectRatio?: AspectRatio },
+  ) => {
+    setClipActionError((prev) => {
+      const next = { ...prev };
+      delete next[clipId];
+      return next;
+    });
+    setRenderProgress((prev) => ({ ...prev, [clipId]: 1 }));
+    setClips((prev) =>
+      prev.map((c) => (c.id === clipId ? { ...c, status: "queued" } : c)),
+    );
+    const res = await fetch(`/api/clips/${clipId}/render`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        resolution: options?.resolution,
+        aspect_ratio: options?.aspectRatio,
+      }),
+    });
+    if (!res.ok) {
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      setClips((prev) =>
+        prev.map((c) => (c.id === clipId ? { ...c, status: "failed" } : c)),
+      );
+      if (err.error) {
+        setClipActionError((prev) => ({ ...prev, [clipId]: err.error! }));
+      }
+    }
+  };
+
+  const handleRemixSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const prompt = remixPrompt.trim();
+    if (!prompt || isRemixing) return;
+
+    setRemixError(null);
+    knownClipIdsRef.current = new Set(clips.map((c) => c.id));
+    setIsRemixing(true);
+
+    try {
+      const res = await fetch(`/api/projects/${projectId}/remix`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt, mode: "mix" }),
+      });
+      if (!res.ok) {
+        const err = (await res.json()) as { error?: string };
+        throw new Error(err.error || "Failed to start remix");
+      }
+    } catch (err) {
+      knownClipIdsRef.current = null;
+      setIsRemixing(false);
+      setRemixError(err instanceof Error ? err.message : "Remix failed");
+    }
+  };
+
+  const activeStageIndex = project
+    ? PIPELINE_STAGES.findIndex((s) => s.key === project.status)
+    : -1;
+
+  const effectivePlanTier: PlanTier = studioAccess?.effectivePlanTier ?? "free";
+  const effectivePlanConfig = getPlanConfig(effectivePlanTier);
+  const activeAspect: AspectRatio =
+    activeClip?.edit_data?.output?.aspect ?? "9:16";
+  const activeAspectCrop =
+    activeClip?.edit_data?.reframe?.crops?.[activeAspect];
+  const xOffsetRatio =
+    activeAspectCrop?.x ?? activeClip?.crop_config?.xOffsetRatio ?? 0.5;
+  const isMovingTrack = activeClip?.edit_data?.reframe?.moving_subject_track === true;
+  const isAutoTrack =
+    isMovingTrack || activeClip?.crop_config?.autoTrack === true;
+  const effectiveXOffsetRatio =
+    isAutoTrack &&
+    project?.face_track &&
+    project.face_track.length > 0
+      ? interpolateTrackX(project.face_track, currentTime, xOffsetRatio)
+      : xOffsetRatio;
+  const sourceAspect =
+    project?.width && project?.height ? project.width / project.height : 16 / 9;
+  const targetAspectNumeric =
+    activeAspect === "1:1" ? 1 : activeAspect === "16:9" ? 16 / 9 : 9 / 16;
+  const containerAspect = 16 / 9;
+  const renderedVideoWidthPct =
+    sourceAspect < containerAspect ? (sourceAspect / containerAspect) * 100 : 100;
+  const renderedVideoLeftPct = (100 - renderedVideoWidthPct) / 2;
+  const cropWidthInsideVideoPct = Math.min(
+    100,
+    Math.max(20, (targetAspectNumeric / sourceAspect) * 100),
+  );
+  const cropLeftInsideVideoPct =
+    (100 - cropWidthInsideVideoPct) * effectiveXOffsetRatio;
+  const cropOverlayLeftPct =
+    renderedVideoLeftPct + (renderedVideoWidthPct * cropLeftInsideVideoPct) / 100;
+  const cropOverlayWidthPct =
+    (renderedVideoWidthPct * cropWidthInsideVideoPct) / 100;
+
+  const activeCutIndex = useMemo(() => {
+    if (activeSegments.length === 0) return 0;
+    const directIdx = activeSegments.findIndex(
+      (s) => currentTime >= s.start_sec - 0.15 && currentTime <= s.end_sec + 0.15,
+    );
+    if (directIdx !== -1) return directIdx;
+
+    let nearestPastIdx = -1;
+    for (let i = 0; i < activeSegments.length; i++) {
+      if (activeSegments[i]!.start_sec <= currentTime) {
+        nearestPastIdx = i;
+      }
+    }
+    return nearestPastIdx !== -1 ? nearestPastIdx : 0;
+  }, [activeSegments, currentTime]);
+
+  const activeCaptionLine = useMemo(() => {
+    if (!activeClip || activeSegments.length === 0 || words.length === 0) {
+      return [];
+    }
+    const seg = activeSegments[activeCutIndex];
+    if (!seg) return [];
+
+    const segWords = words.filter(
+      (w) => w.e > seg.start_sec && w.s < seg.end_sec,
+    );
+    if (segWords.length === 0) return [];
+
+    const lines: WordToken[][] = [];
+    for (let i = 0; i < segWords.length; i += 4) {
+      lines.push(segWords.slice(i, i + 4));
+    }
+    const matching = lines.find((line) => {
+      const first = line[0];
+      const last = line[line.length - 1];
+      return (
+        first &&
+        last &&
+        currentTime >= first.s - 0.05 &&
+        currentTime <= last.e + 0.25
+      );
+    });
+    if (matching) return matching;
+
+    const upcoming = lines.find((line) => {
+      const first = line[0];
+      return first && first.s > currentTime;
+    });
+    return upcoming ?? lines[0] ?? [];
+  }, [activeClip, activeSegments, activeCutIndex, words, currentTime]);
+
+  const activeStyleId =
+    activeClip?.edit_data?.captions?.style_id ??
+    activeClip?.caption_preset ??
+    "karaoke_lime";
+
+  const activePreset = useMemo(() => {
+    const custom = brandKit.customStyles?.find((s) => s.id === activeStyleId);
+    if (custom) {
+      return {
+        id: custom.id,
+        label: custom.label,
+        primaryHex: custom.primaryHex,
+        secondaryHex: custom.secondaryHex,
+        outlineHex: custom.outlineHex,
+        borderStyle: custom.borderStyle,
+      };
+    }
+    const key = (
+      activeStyleId in CAPTION_PRESETS ? activeStyleId : "karaoke_lime"
+    ) as CaptionPresetId;
+    return CAPTION_PRESETS[key];
+  }, [activeStyleId, brandKit.customStyles]);
+
+  const previewSpanSec = useMemo(() => {
+    if (effectivePlayerMode === "rendered") {
+      if (renderedDuration > 0) return renderedDuration;
+      if (activeSegments.length > 0) {
+        return Math.max(0.5, getSegmentsTotalDuration(activeSegments));
+      }
+      return 1;
+    }
+    if (activeSegments.length === 0) return 1;
+    return Math.max(0.5, getSegmentsTotalDuration(activeSegments));
+  }, [effectivePlayerMode, renderedDuration, activeSegments]);
+
+  const previewElapsedSec = useMemo(() => {
+    if (effectivePlayerMode === "rendered") {
+      return Math.min(previewSpanSec, Math.max(0, currentTime));
+    }
+    if (activeSegments.length === 0) return 0;
+    if (currentTime < activeSegments[0]!.start_sec - 0.15) return 0;
+
+    let elapsed = 0;
+    for (let i = 0; i < activeCutIndex; i++) {
+      const seg = activeSegments[i]!;
+      elapsed += Math.max(0, seg.end_sec - seg.start_sec);
+    }
+    const currentSeg = activeSegments[activeCutIndex];
+    if (currentSeg) {
+      const segDur = Math.max(0, currentSeg.end_sec - currentSeg.start_sec);
+      elapsed += Math.min(segDur, Math.max(0, currentTime - currentSeg.start_sec));
+    }
+    return Math.min(previewSpanSec, Math.max(0, elapsed));
+  }, [
+    effectivePlayerMode,
+    previewSpanSec,
+    currentTime,
+    activeSegments,
+    activeCutIndex,
+  ]);
+
+  const cutBoundaryMarkersPct = useMemo(() => {
+    if (effectivePlayerMode !== "proxy" || activeSegments.length <= 1) return [];
+    const total = Math.max(0.1, previewSpanSec);
+    const markers: number[] = [];
+    let acc = 0;
+    for (let i = 0; i < activeSegments.length - 1; i++) {
+      const seg = activeSegments[i]!;
+      acc += Math.max(0, seg.end_sec - seg.start_sec);
+      markers.push(Math.min(99, Math.max(1, (acc / total) * 100)));
+    }
+    return markers;
+  }, [effectivePlayerMode, activeSegments, previewSpanSec]);
+
+  const previewProgressPct = Math.min(
+    100,
+    Math.max(0, (previewElapsedSec / Math.max(0.1, previewSpanSec)) * 100),
+  );
+
+  const renderCaptionPreview = () => {
+    if (activeCaptionLine.length === 0) return null;
+    return (
+      <div className="absolute inset-x-2 bottom-12 text-center font-bold leading-snug">
+        <span
+          className={`inline-block rounded-lg px-2 py-0.5 text-xs sm:text-sm ${
+            activePreset.borderStyle === 3 ? "bg-[#0a0a0a]/90" : ""
+          }`}
+          style={{
+            textShadow:
+              activePreset.borderStyle === 1
+                ? `0 2px 0 ${activePreset.outlineHex}, 0 -2px 0 ${activePreset.outlineHex}, 2px 0 0 ${activePreset.outlineHex}, -2px 0 0 ${activePreset.outlineHex}`
+                : undefined,
+          }}
+        >
+          {activeCaptionLine.map((word, wIdx) => (
+            <span
+              key={`${wIdx}-${word.s}`}
+              style={{
+                color:
+                  currentTime >= word.s
+                    ? activePreset.primaryHex
+                    : activePreset.secondaryHex,
+              }}
+            >
+              {word.w}{" "}
+            </span>
+          ))}
+        </span>
+      </div>
+    );
+  };
+
+  return (
+    <div className="relative min-h-screen bg-[#ececea] text-[#111111]">
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-x-0 top-0 h-72 bg-gradient-to-b from-[#e3e3e1]/80 to-transparent"
+      />
+
+      <div className="relative z-10 flex min-h-screen flex-col">
+        <StudioNav />
+
+        <main className="mx-auto w-full max-w-[1600px] flex-1 px-4 py-6 sm:px-6 lg:px-8">
+          {/* Header Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-3">
+              <Link
+                href="/dashboard"
+                className="flex h-9 w-9 items-center justify-center rounded-full border border-[#deded9] bg-white text-[#6f6f6d] shadow-sm hover:bg-[#ececea] hover:text-[#111111]"
+              >
+                <Icon icon="solar:arrow-left-linear" className="h-4 w-4" />
+              </Link>
+              <div>
+                <h1 className="font-geist text-xl font-semibold tracking-tight text-[#111111] sm:text-2xl">
+                  {project?.title || "Loading studio..."}
+                </h1>
+                <p className="text-xs text-[#6f6f6d]">
+                  {project?.duration_sec
+                    ? `Duration ${formatTimecode(project.duration_sec)}`
+                    : "Preparing media metadata"}
+                  {project?.width && project?.height
+                    ? ` • ${project.width}×${project.height}`
+                    : ""}
+                </p>
+              </div>
+            </div>
+
+            {activeClip && (
+              <div className="flex items-center gap-2 rounded-full border border-[#deded9] bg-white px-4 py-1.5 text-xs shadow-sm">
+                <span className="text-[#6f6f6d]">Active Clip:</span>
+                <span className="font-geist font-semibold text-[#111111]">
+                  {activeSegments.length > 1
+                    ? `${activeSegments.length} Stitched Cuts`
+                    : `${formatTimecode(activeClip.start_sec)} → ${formatTimecode(activeClip.end_sec)}`}
+                </span>
+                <span className="text-[#9a9a98]">
+                  ({Math.round(getSegmentsTotalDuration(activeSegments))}s)
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Live Pipeline Stepper Banner */}
+          {project && project.status !== "ready" && (
+            <div className="glass-card mt-5 rounded-2xl p-5">
+              {project.status === "failed" ? (
+                <div className="flex items-center gap-3 text-red-700">
+                  <Icon
+                    icon="solar:danger-triangle-bold"
+                    className="h-6 w-6 shrink-0 text-red-600"
+                  />
+                  <div>
+                    <p className="font-geist text-sm font-semibold">
+                      Pipeline failed
+                    </p>
+                    <p className="text-xs text-red-600">
+                      {project.error_message || "An unexpected worker error occurred."}
+                    </p>
+                  </div>
+                </div>
+              ) : (
+                <div className="grid gap-3 sm:grid-cols-4">
+                  {PIPELINE_STAGES.map((stage, idx) => {
+                    const isDone =
+                      activeStageIndex > idx || project.status === "ready";
+                    const isCurrent = activeStageIndex === idx;
+                    return (
+                      <div
+                        key={stage.key}
+                        className={`flex items-center gap-3 rounded-xl border px-3.5 py-2.5 ${
+                          isCurrent
+                            ? "border-[#f2503f] bg-[#ececea] text-[#111111]"
+                            : isDone
+                              ? "border-[#deded9] bg-[#ececea] text-[#111111]"
+                              : "border-[#e3e3e1] bg-[#f5f5f3] text-[#9a9a98]"
+                        }`}
+                      >
+                        <Icon
+                          icon={stage.icon}
+                          className={`h-5 w-5 ${isCurrent ? "animate-pulse" : ""}`}
+                        />
+                        <span className="font-geist text-xs font-semibold">
+                          {stage.label}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {fetchError && (
+            <div className="mt-6 rounded-2xl border border-red-200 bg-red-50 p-5 text-sm text-red-700">
+              {fetchError}
+            </div>
+          )}
+
+          {loading ? (
+            <div className="mt-6 grid gap-6 lg:grid-cols-12">
+              <div className="glass-card-subtle h-[520px] animate-pulse rounded-2xl lg:col-span-7" />
+              <div className="glass-card-subtle h-[520px] animate-pulse rounded-2xl lg:col-span-5" />
+            </div>
+          ) : (
+            <div className="mt-6 grid gap-6 lg:grid-cols-12">
+              {/* Left 7 Columns: Video Player + 9:16 Framing Preview + Word Transcript */}
+              <div className="space-y-6 lg:col-span-7">
+                {/* Video Preview Player with Mode Switcher, 9:16 Overlay, Live Captions & Clip Bar */}
+                <div className="glass-card rounded-[24px] p-4 sm:p-5">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {activeClip?.status === "completed" &&
+                      activeClip.preview_url ? (
+                        <div className="flex items-center gap-1 rounded-full border border-[#deded9] bg-[#ececea] p-0.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              activeClip &&
+                              handlePreviewClip(activeClip, "proxy")
+                            }
+                            className={`font-geist rounded-full px-3 py-1 text-xs font-semibold transition ${
+                              effectivePlayerMode === "proxy"
+                                ? "bg-[#111111] text-white"
+                                : "text-[#6f6f6d] hover:text-[#111111]"
+                            }`}
+                          >
+                            480p Proxy Preview
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              activeClip &&
+                              handlePreviewClip(activeClip, "rendered")
+                            }
+                            className={`font-geist rounded-full px-3 py-1 text-xs font-semibold transition ${
+                              effectivePlayerMode === "rendered"
+                                ? "bg-[#111111] text-white"
+                                : "text-[#6f6f6d] hover:text-[#111111]"
+                            }`}
+                          >
+                            Exported {activeAspect} Video
+                          </button>
+                        </div>
+                      ) : (
+                        <span className="font-geist rounded-full bg-[#ececea] px-3 py-1 text-xs font-semibold text-[#111111]">
+                          480p Proxy Preview
+                        </span>
+                      )}
+
+                      {activeClip && effectivePlayerMode === "proxy" && (
+                        <span className="text-xs text-[#6f6f6d]">
+                          Framing:{" "}
+                          {activeClip.layout_mode === "fit_blur"
+                            ? `${activeAspect} Fit + Blurred BG`
+                            : isMovingTrack
+                              ? `${activeAspect} Moving-Subject Track`
+                              : isAutoTrack
+                                ? `${activeAspect} Speaker Track (${Math.round(effectiveXOffsetRatio * 100)}%)`
+                                : `${activeAspect} Crop (${Math.round(effectiveXOffsetRatio * 100)}%)`}
+                        </span>
+                      )}
+                    </div>
+
+                    {activeClip && (
+                      <button
+                        type="button"
+                        onClick={handleTogglePlayClip}
+                        className="font-geist inline-flex items-center gap-1.5 rounded-full border border-[#deded9] bg-[#ececea] px-3 py-1 text-xs font-semibold text-[#111111] hover:bg-[#ececea]"
+                      >
+                        <Icon
+                          icon={
+                            isPlaying
+                              ? "solar:pause-linear"
+                              : "solar:play-linear"
+                          }
+                          className="h-3.5 w-3.5 text-[#111111]"
+                        />
+                        {isPlaying ? "Pause Clip" : "Play Clip Window"}
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="relative overflow-hidden rounded-2xl bg-[#0a0a0a]">
+                    {videoSrc ? (
+                      <div className="relative">
+                        <video
+                          key={
+                            effectivePlayerMode === "rendered"
+                              ? `rendered-${activeClip?.id ?? "none"}`
+                              : `proxy-${project?.id ?? "none"}`
+                          }
+                          ref={videoRef}
+                          src={videoSrc}
+                          muted={isMuted}
+                          controls={effectivePlayerMode === "rendered" || !clipBoundedMode}
+                          onClick={
+                            effectivePlayerMode === "proxy" && clipBoundedMode
+                              ? handleTogglePlayClip
+                              : undefined
+                          }
+                          onLoadedMetadata={(e) => {
+                            const v = e.currentTarget;
+                            if (effectivePlayerMode === "rendered") {
+                              setRenderedDuration(v.duration || 0);
+                            }
+                            if (pendingSeekRef.current) {
+                              const pending = pendingSeekRef.current;
+                              pendingSeekRef.current = null;
+                              const segMatchIdx = Math.max(
+                                0,
+                                activeSegments.findIndex(
+                                  (s) =>
+                                    pending.time >= s.start_sec - 0.05 &&
+                                    pending.time <= s.end_sec + 0.05,
+                                ),
+                              );
+                              seekProxyToSegment(
+                                segMatchIdx,
+                                pending.time,
+                                pending.autoPlay,
+                              );
+                            } else if (
+                              effectivePlayerMode === "proxy" &&
+                              activeSegments.length > 0
+                            ) {
+                              seekProxyToSegment(
+                                0,
+                                activeSegments[0]!.start_sec,
+                                false,
+                              );
+                            }
+                          }}
+                          onPlay={() => {
+                            setIsPlaying(true);
+                            const v = videoRef.current;
+                            if (
+                              v &&
+                              effectivePlayerMode === "proxy" &&
+                              clipBoundedMode &&
+                              activeSegments.length > 0 &&
+                              !seekingTargetRef.current
+                            ) {
+                              const t = v.currentTime;
+                              const insideIdx = activeSegments.findIndex(
+                                (s) =>
+                                  t >= s.start_sec - 0.12 &&
+                                  t < s.end_sec - 0.08,
+                              );
+                              if (insideIdx === -1) {
+                                seekProxyToSegment(
+                                  0,
+                                  activeSegments[0]!.start_sec,
+                                  true,
+                                );
+                              } else {
+                                activeSegmentIndexRef.current = insideIdx;
+                              }
+                            }
+                          }}
+                          onPause={() => setIsPlaying(false)}
+                          onEnded={() => setIsPlaying(false)}
+                          className={`aspect-video w-full object-contain ${
+                            effectivePlayerMode === "proxy" && clipBoundedMode
+                              ? "cursor-pointer"
+                              : ""
+                          }`}
+                        />
+
+                        {effectivePlayerMode === "proxy" &&
+                          clipBoundedMode &&
+                          !isPlaying &&
+                          activeClip && (
+                            <button
+                              type="button"
+                              onClick={handleTogglePlayClip}
+                              aria-label="Play active clip"
+                              className="group absolute left-1/2 top-1/2 z-10 flex h-14 w-14 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-white/40 bg-[#111111]/65 text-white shadow-lg backdrop-blur-sm transition hover:scale-105 hover:bg-[#111111]/90"
+                            >
+                              <Icon
+                                icon="solar:play-bold"
+                                className="ml-0.5 h-6 w-6"
+                              />
+                            </button>
+                          )}
+
+                        {/* 9:16 Framing & Live Karaoke Caption Preview Overlay (Proxy Mode) */}
+                        {effectivePlayerMode === "proxy" &&
+                          activeClip &&
+                          activeClip.layout_mode === "crop_9_16" && (
+                            <div className="pointer-events-none absolute inset-0">
+                                <div
+                                  className="absolute inset-y-0 border-2 border-[#f2503f] shadow-[0_0_0_9999px_rgba(11,10,12,0.62)] transition-all duration-75"
+                                  style={{
+                                    left: `${cropOverlayLeftPct}%`,
+                                    width: `${cropOverlayWidthPct}%`,
+                                  }}
+                                >
+                                  <span className="font-mono-tech absolute left-2 top-2 rounded bg-[#f2503f] px-1.5 py-0.5 text-[10px] font-bold text-white">
+                                    {isMovingTrack
+                                      ? `${activeAspect} MOVING TRACK`
+                                      : isAutoTrack
+                                        ? `${activeAspect} SPEAKER TRACK`
+                                        : `${activeAspect} CROP`}
+                                  </span>
+                                  {renderCaptionPreview()}
+                                </div>
+                              </div>
+                            )}
+
+                          {effectivePlayerMode === "proxy" &&
+                            activeClip &&
+                            activeClip.layout_mode === "fit_blur" && (
+                              <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                                <div className="relative flex h-full aspect-[9/16] items-center justify-center border-2 border-dashed border-[#f2503f]/80 bg-black/20">
+                                  <span className="font-mono-tech rounded bg-[#f2503f]/90 px-2 py-0.5 text-[10px] font-bold text-white">
+                                    {activeAspect} FIT + BLUR
+                                  </span>
+                                  {renderCaptionPreview()}
+                                </div>
+                              </div>
+                            )}
+                      </div>
+                    ) : (
+                      <div className="flex aspect-video items-center justify-center px-6 text-center text-sm text-[#e8e3df]">
+                        {project?.media_purged_at
+                          ? "Original and proxy videos were automatically deleted after 30 days on the Free plan. Transcripts and already-rendered clips remain available."
+                          : "480p proxy will appear here once ingest completes..."}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Active Clip Preview Bar */}
+                  {activeClip && (
+                    <div className="mt-3 rounded-2xl border border-[#deded9] bg-[#ececea] p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span className="font-mono-tech shrink-0 rounded-full border border-[#deded9] bg-white px-2.5 py-0.5 text-[10px] font-bold text-[#111111]">
+                            {isActiveClipRemixed ? "Remix" : "Single"}{" "}
+                            {activeClipIndex + 1} of {activeList.length}
+                          </span>
+                          {effectivePlayerMode === "proxy" &&
+                            activeSegments.length > 1 &&
+                            activeSegments[activeCutIndex] && (
+                              <span className="font-geist shrink-0 rounded-full border border-[#e3d5d2] bg-white px-2 py-0.5 text-[10px] font-semibold text-[#111111]">
+                                Cut {activeCutIndex + 1}/{activeSegments.length} •{" "}
+                                {formatTimecode(
+                                  activeSegments[activeCutIndex]!.start_sec,
+                                )}
+                                –
+                                {formatTimecode(
+                                  activeSegments[activeCutIndex]!.end_sec,
+                                )}
+                              </span>
+                            )}
+                          <p className="font-geist truncate text-xs font-semibold text-[#111111]">
+                            {activeClip.title}
+                          </p>
+                        </div>
+                        <span className="font-geist shrink-0 text-[11px] font-medium text-[#6f6f6d]">
+                          {formatTimecode(previewElapsedSec)} /{" "}
+                          {formatTimecode(previewSpanSec)}
+                        </span>
+                      </div>
+
+                      {/* Clickable Clip-Only Progress Scrubber */}
+                      <div
+                        role="slider"
+                        tabIndex={0}
+                        aria-label="Clip preview progress"
+                        aria-valuemin={0}
+                        aria-valuemax={Math.round(previewSpanSec)}
+                        aria-valuenow={Math.round(previewElapsedSec)}
+                        onClick={(e) => {
+                          if (!videoRef.current) return;
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const ratio = Math.min(
+                            1,
+                            Math.max(0, (e.clientX - rect.left) / rect.width),
+                          );
+                          let targetSec = ratio * previewSpanSec;
+                          let targetSegIdx = 0;
+                          if (effectivePlayerMode === "proxy") {
+                            setClipBoundedMode(true);
+                            let remaining = ratio * previewSpanSec;
+                            for (let i = 0; i < activeSegments.length; i++) {
+                              const seg = activeSegments[i]!;
+                              const segDur = Math.max(0.01, seg.end_sec - seg.start_sec);
+                              if (remaining <= segDur || i === activeSegments.length - 1) {
+                                targetSegIdx = i;
+                                targetSec = Math.min(seg.end_sec, seg.start_sec + remaining);
+                                break;
+                              }
+                              remaining -= segDur;
+                            }
+                            seekProxyToSegment(
+                              targetSegIdx,
+                              targetSec,
+                              !videoRef.current.paused,
+                            );
+                          } else {
+                            videoRef.current.currentTime = targetSec;
+                            setCurrentTime(targetSec);
+                          }
+                        }}
+                        className="relative mt-2.5 h-2.5 w-full cursor-pointer overflow-hidden rounded-full bg-[#deded9]"
+                      >
+                        <div
+                          className="h-full rounded-full bg-[#f2503f] transition-all duration-75"
+                          style={{ width: `${previewProgressPct}%` }}
+                        />
+                        {cutBoundaryMarkersPct.map((pct, idx) => (
+                          <span
+                            key={`marker-${idx}`}
+                            aria-hidden="true"
+                            style={{ left: `${pct}%` }}
+                            className="pointer-events-none absolute inset-y-0 w-0.5 bg-white/90 shadow-sm"
+                          />
+                        ))}
+                      </div>
+
+                      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={handleTogglePlayClip}
+                            className="font-geist inline-flex items-center gap-1 rounded-full bg-[#111111] px-3 py-1 text-[11px] font-semibold text-white"
+                          >
+                            <Icon
+                              icon={
+                                isPlaying
+                                  ? "solar:pause-bold"
+                                  : "solar:play-bold"
+                              }
+                              className="h-3 w-3"
+                            />
+                            {isPlaying ? "Pause" : "Play"}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => setIsMuted((m) => !m)}
+                            title={isMuted ? "Unmute" : "Mute"}
+                            className="font-geist inline-flex items-center gap-1 rounded-full border border-[#deded9] bg-white px-2.5 py-1 text-[11px] font-medium text-[#6f6f6d] hover:text-[#111111]"
+                          >
+                            <Icon
+                              icon={
+                                isMuted
+                                  ? "solar:volume-cross-linear"
+                                  : "solar:volume-loud-linear"
+                              }
+                              className="h-3.5 w-3.5"
+                            />
+                          </button>
+
+                          {effectivePlayerMode === "proxy" && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setLoopClip((v) => !v)}
+                                className={`font-geist inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+                                  loopClip
+                                    ? "border-[#f2503f] bg-[#ececea] text-[#111111]"
+                                    : "border-[#deded9] bg-white text-[#6f6f6d] hover:text-[#111111]"
+                                }`}
+                              >
+                                <Icon
+                                  icon="solar:repeat-linear"
+                                  className="h-3 w-3"
+                                />
+                                Loop
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setClipBoundedMode((v) => !v)}
+                                title={
+                                  clipBoundedMode
+                                    ? "Switch to full source timeline controls"
+                                    : "Lock playback strictly to active clip cuts"
+                                }
+                                className={`font-geist inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+                                  clipBoundedMode
+                                    ? "border-[#f2503f] bg-[#ececea] text-[#111111]"
+                                    : "border-[#deded9] bg-white text-[#6f6f6d] hover:text-[#111111]"
+                                }`}
+                              >
+                                {clipBoundedMode ? "Clip Only" : "Full Video"}
+                              </button>
+                            </>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={activeClipIndex <= 0}
+                            onClick={() => {
+                              const prevClip = activeList[activeClipIndex - 1];
+                              if (prevClip) handlePreviewClip(prevClip);
+                            }}
+                            className="font-geist inline-flex items-center gap-1 rounded-full border border-[#deded9] bg-white px-2.5 py-1 text-[11px] font-medium text-[#6f6f6d] hover:bg-[#ececea] hover:text-[#111111] disabled:opacity-35"
+                          >
+                            <Icon
+                              icon="solar:alt-arrow-left-linear"
+                              className="h-3 w-3"
+                            />
+                            Prev
+                          </button>
+                          <button
+                            type="button"
+                            disabled={
+                              activeClipIndex < 0 ||
+                              activeClipIndex >= activeList.length - 1
+                            }
+                            onClick={() => {
+                              const nextClip = activeList[activeClipIndex + 1];
+                              if (nextClip) handlePreviewClip(nextClip);
+                            }}
+                            className="font-geist inline-flex items-center gap-1 rounded-full border border-[#deded9] bg-white px-2.5 py-1 text-[11px] font-medium text-[#6f6f6d] hover:bg-[#ececea] hover:text-[#111111] disabled:opacity-35"
+                          >
+                            Next
+                            <Icon
+                              icon="solar:alt-arrow-right-linear"
+                              className="h-3 w-3"
+                            />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Word-Synced Transcript Trimmer */}
+                <div className="glass-card rounded-[24px] p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-3 pb-4 hairline-b">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h2 className="font-geist text-base font-semibold text-[#111111]">
+                          Word-Synced Transcript Trimmer
+                        </h2>
+                        {transcriptSaveState === "saving" && (
+                          <span className="rounded-full bg-[#ececea] px-2 py-0.5 text-[10px] font-medium text-[#111111]">
+                            Saving transcript...
+                          </span>
+                        )}
+                        {transcriptSaveState === "saved" && (
+                          <span className="rounded-full bg-[#ececea] px-2 py-0.5 text-[10px] font-medium text-[#111111]">
+                            Saved
+                          </span>
+                        )}
+                        {activeClip &&
+                          activeSegments.length > 1 &&
+                          (trimMode === "set_start" ||
+                            trimMode === "set_end") && (
+                            <span className="rounded-full border border-[#e3d5d2] bg-[#ececea] px-2 py-0.5 text-[10px] font-semibold text-[#111111]">
+                              Trimming Cut {activeCutIndex + 1} of{" "}
+                              {activeSegments.length}
+                            </span>
+                          )}
+                      </div>
+                      <p className="text-xs text-[#6f6f6d]">
+                        Click words to jump playback, drag the{" "}
+                        <span className="font-semibold text-[#111111]">
+                          [ Start / End ]
+                        </span>{" "}
+                        handles to trim `start_ms`/`end_ms`, add a cut, or fix typos
+                      </p>
+                    </div>
+
+                    {activeClip && (
+                      <div className="flex flex-wrap items-center gap-1 rounded-full border border-[#deded9] bg-[#ececea] p-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingWordIdx(null);
+                            setTrimMode("seek");
+                          }}
+                          className={`font-geist rounded-full px-3 py-1 text-xs font-medium transition ${
+                            trimMode === "seek"
+                              ? "bg-[#111111] text-white"
+                              : "text-[#6f6f6d] hover:text-[#111111]"
+                          }`}
+                        >
+                          Seek
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingWordIdx(null);
+                            setTrimMode("set_start");
+                          }}
+                          className={`font-geist rounded-full px-3 py-1 text-xs font-medium transition ${
+                            trimMode === "set_start"
+                              ? "bg-[#111111] text-white"
+                              : "text-[#6f6f6d] hover:text-[#111111]"
+                          }`}
+                        >
+                          Set Start
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingWordIdx(null);
+                            setTrimMode("set_end");
+                          }}
+                          className={`font-geist rounded-full px-3 py-1 text-xs font-medium transition ${
+                            trimMode === "set_end"
+                              ? "bg-[#111111] text-white"
+                              : "text-[#6f6f6d] hover:text-[#111111]"
+                          }`}
+                        >
+                          Set End
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingWordIdx(null);
+                            setTrimMode("add_cut");
+                          }}
+                          className={`font-geist rounded-full px-3 py-1 text-xs font-medium transition ${
+                            trimMode === "add_cut"
+                              ? "bg-[#111111] text-white"
+                              : "text-[#6f6f6d] hover:text-[#111111]"
+                          }`}
+                        >
+                          + Add Cut
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingWordIdx(null);
+                            setTrimMode("edit_words");
+                          }}
+                          className={`font-geist rounded-full px-3 py-1 text-xs font-medium transition ${
+                            trimMode === "edit_words"
+                              ? "bg-[#111111] text-white"
+                              : "text-[#6f6f6d] hover:text-[#111111]"
+                          }`}
+                        >
+                          Edit Words
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {trimMode === "add_cut" && activeClip && (
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#e3d5d2] bg-[#ececea] px-3.5 py-2 text-xs text-[#111111]">
+                      <span>
+                        Click any word below to append a new ~10s cut to{" "}
+                        <strong>{activeClip.title}</strong>
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleAddCutAtTime(currentTime)}
+                          className="font-geist rounded-full bg-[#111111] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[#d93a2a]"
+                        >
+                          Add at Playhead ({formatTimecode(currentTime)})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setTrimMode("seek")}
+                          className="rounded-full border border-[#e3d5d2] bg-white px-2.5 py-1 text-[11px] font-medium text-[#6f6f6d]"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {words.length === 0 ? (
+                    <div className="py-10 text-center text-sm text-[#9a9a98]">
+                      Word-level transcript tokens will populate after Groq
+                      Whisper completes.
+                    </div>
+                  ) : (
+                    <div
+                      ref={transcriptContainerRef}
+                      className="studio-scroll mt-4 max-h-[320px] overflow-y-auto pr-2 leading-relaxed"
+                    >
+                      <div className="flex flex-wrap gap-x-1.5 gap-y-1.5">
+                        {(() => {
+                          const targetSeg = activeSegments[activeCutIndex];
+                          let cutFirstIdx = -1;
+                          let cutLastIdx = -1;
+                          if (targetSeg) {
+                            words.forEach((w, wIdx) => {
+                              if (
+                                w.e > targetSeg.start_sec + 0.02 &&
+                                w.s < targetSeg.end_sec - 0.02
+                              ) {
+                                if (cutFirstIdx === -1) cutFirstIdx = wIdx;
+                                cutLastIdx = wIdx;
+                              }
+                            });
+                          }
+
+                          return words.map((token, idx) => {
+                            const isCurrent =
+                              currentTime >= token.s && currentTime <= token.e;
+                            const inActiveClip = activeSegments.some(
+                              (s) => token.e > s.start_sec && token.s < s.end_sec,
+                            );
+
+                            if (editingWordIdx === idx) {
+                              return (
+                                <input
+                                  key={`edit-${idx}-${token.s}`}
+                                  type="text"
+                                  autoFocus
+                                  value={editingWordText}
+                                  onChange={(e) =>
+                                    setEditingWordText(e.target.value)
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") {
+                                      e.preventDefault();
+                                      void handleSaveWordEdit(
+                                        idx,
+                                        editingWordText,
+                                      );
+                                    } else if (e.key === "Escape") {
+                                      e.preventDefault();
+                                      wordEditCancelRef.current = true;
+                                      setEditingWordIdx(null);
+                                    }
+                                  }}
+                                  onBlur={() =>
+                                    void handleSaveWordEdit(idx, editingWordText)
+                                  }
+                                  style={{
+                                    width: `${Math.max(4, editingWordText.length + 2)}ch`,
+                                  }}
+                                  className="rounded-md border border-[#f2503f] bg-white px-1.5 py-0.5 text-sm font-medium text-[#111111] shadow-sm focus:outline-none"
+                                />
+                              );
+                            }
+
+                            return (
+                              <span
+                                key={`${idx}-${token.s}`}
+                                className="inline-flex items-center gap-1"
+                              >
+                                {idx === cutFirstIdx && activeClip && (
+                                  <span
+                                    draggable
+                                    onDragStart={() =>
+                                      setDragHandleMode("start")
+                                    }
+                                    onDragEnd={() => setDragHandleMode(null)}
+                                    title="Drag onto any word to set clip start_ms"
+                                    className="font-mono-tech cursor-grab select-none rounded border border-[#d93a2a] bg-[#f2503f] px-1.5 py-0.5 text-[10px] font-bold text-white active:cursor-grabbing"
+                                  >
+                                    [ Start
+                                  </span>
+                                )}
+                                <button
+                                  type="button"
+                                  data-word-start={token.s}
+                                  onClick={() => handleWordClick(token, idx)}
+                                  onDragOver={(e) => {
+                                    if (dragHandleMode) e.preventDefault();
+                                  }}
+                                  onDrop={() =>
+                                    handleDropTranscriptHandle(token)
+                                  }
+                                  title={
+                                    trimMode === "edit_words"
+                                      ? `Click to edit "${token.w}"`
+                                      : `${token.s.toFixed(2)}s - ${token.e.toFixed(2)}s`
+                                  }
+                                  className={`rounded-md px-1.5 py-0.5 text-sm transition ${
+                                    dragHandleMode
+                                      ? "ring-1 ring-dashed ring-[#f2503f]"
+                                      : ""
+                                  } ${
+                                    isCurrent
+                                      ? "bg-[#111111] font-semibold text-white shadow-sm"
+                                      : inActiveClip
+                                        ? "bg-[#fdeae7] text-[#111111] hover:bg-[#e8e3df]"
+                                        : "text-[#6f6f6d] hover:bg-[#ececea] hover:text-[#111111]"
+                                  } ${
+                                    trimMode === "edit_words"
+                                      ? "underline decoration-[#f2503f]/40 decoration-dotted underline-offset-4"
+                                      : ""
+                                  }`}
+                                >
+                                  {token.w}
+                                </button>
+                                {idx === cutLastIdx && activeClip && (
+                                  <span
+                                    draggable
+                                    onDragStart={() => setDragHandleMode("end")}
+                                    onDragEnd={() => setDragHandleMode(null)}
+                                    title="Drag onto any word to set clip end_ms"
+                                    className="font-mono-tech cursor-grab select-none rounded border border-[#d93a2a] bg-[#f2503f] px-1.5 py-0.5 text-[10px] font-bold text-white active:cursor-grabbing"
+                                  >
+                                    End ]
+                                  </span>
+                                )}
+                              </span>
+                            );
+                          });
+                        })()}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Right 5 Columns: Single Clips | Remixed Tabs */}
+              <div className="lg:col-span-5">
+                <div className="glass-card rounded-[24px] p-5">
+                  <div className="flex items-center justify-between gap-2 pb-4 hairline-b">
+                    <div className="flex flex-wrap items-center gap-1 rounded-full border border-[#deded9] bg-[#ececea] p-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRightTab("single");
+                          if (
+                            singleClips.length > 0 &&
+                            (!activeClip ||
+                              !singleClips.some((c) => c.id === activeClip.id))
+                          ) {
+                            setSelectedClipId(singleClips[0]!.id);
+                          }
+                        }}
+                        className={`font-geist inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold transition ${
+                          rightTab === "single"
+                            ? "bg-[#111111] text-white shadow-sm"
+                            : "text-[#6f6f6d] hover:text-[#111111]"
+                        }`}
+                      >
+                        <Icon icon="solar:scissors-linear" className="h-4 w-4" />
+                        Single Clips ({singleClips.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRightTab("remixed");
+                          if (
+                            remixedClips.length > 0 &&
+                            (!activeClip ||
+                              !remixedClips.some((c) => c.id === activeClip.id))
+                          ) {
+                            setSelectedClipId(remixedClips[0]!.id);
+                          }
+                        }}
+                        className={`font-geist inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold transition ${
+                          rightTab === "remixed"
+                            ? "bg-[#111111] text-white shadow-sm"
+                            : "text-[#6f6f6d] hover:text-[#111111]"
+                        }`}
+                      >
+                        <Icon
+                          icon="solar:magic-stick-3-linear"
+                          className="h-4 w-4"
+                        />
+                        Remixed ({remixedClips.length})
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="studio-scroll mt-4 max-h-[760px] space-y-4 overflow-y-auto pr-1">
+                      {rightTab === "remixed" && project?.status === "ready" && (
+                        <form
+                          onSubmit={handleRemixSubmit}
+                          className="rounded-2xl border border-[#deded9] bg-[#ececea] p-3.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div>
+                              <p className="font-geist text-xs font-semibold text-[#111111]">
+                                AI Stitched Remix
+                              </p>
+                              <p className="text-[11px] text-[#6f6f6d]">
+                                Combine multiple moments across your video into new
+                                multi-cut clips.
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="mt-2.5 flex flex-col gap-2 sm:flex-row">
+                            <div className="relative flex-1">
+                              <Icon
+                                icon="solar:magic-stick-3-linear"
+                                className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#111111]"
+                              />
+                              <input
+                                type="text"
+                                value={remixPrompt}
+                                onChange={(e) => setRemixPrompt(e.target.value)}
+                                disabled={isRemixing}
+                                placeholder="e.g. Combine the top mindset shifts into a 45s highlight"
+                                className="w-full rounded-xl border border-[#deded9] bg-white py-2 pl-8 pr-3 text-xs text-[#111111] placeholder:text-[#9a9a98] focus:border-[#f2503f] focus:outline-none disabled:opacity-60"
+                              />
+                            </div>
+                            <button
+                              type="submit"
+                              disabled={
+                                isRemixing || remixPrompt.trim().length < 2
+                              }
+                              className="font-geist btn-sea inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-45"
+                            >
+                              <Icon
+                                icon={
+                                  isRemixing
+                                    ? "solar:refresh-linear"
+                                    : "solar:stars-minimalistic-linear"
+                                }
+                                className={`h-3.5 w-3.5 ${isRemixing ? "animate-spin" : ""}`}
+                              />
+                              {isRemixing ? "Remixing..." : "Generate Remix"}
+                            </button>
+                          </div>
+
+                          {!remixPrompt.trim() && (
+                            <div className="mt-2 flex flex-wrap gap-1.5">
+                              {[
+                                "Best highlights mix",
+                                "Key takeaways recap",
+                                "Opening hook + core payoff",
+                              ].map((suggestion) => (
+                                <button
+                                  key={suggestion}
+                                  type="button"
+                                  disabled={isRemixing}
+                                  onClick={() => setRemixPrompt(suggestion)}
+                                  className="rounded-full border border-[#deded9] bg-white px-2.5 py-0.5 text-[11px] text-[#6f6f6d] hover:border-[#f2503f] hover:text-[#111111]"
+                                >
+                                  + {suggestion}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+
+                          {remixError && (
+                            <p className="mt-2 text-xs text-red-600">
+                              {remixError}
+                            </p>
+                          )}
+                        </form>
+                      )}
+
+                      {(rightTab === "remixed" ? remixedClips : singleClips)
+                        .length === 0 ? (
+                        <div className="py-12 text-center text-sm text-[#9a9a98]">
+                          {rightTab === "remixed"
+                            ? "No stitched remixes yet. Describe a highlight mix above to combine multiple moments."
+                            : "Single clips will appear here once analysis finishes."}
+                        </div>
+                      ) : (
+                        (rightTab === "remixed"
+                          ? remixedClips
+                          : singleClips
+                        ).map((clip, clipIdx) => {
+                          const isSelected = activeClip?.id === clip.id;
+                          const isActivePlaying = isSelected && isPlaying;
+                          const progress = renderProgress[clip.id] ?? 0;
+                          const clipAspect: AspectRatio =
+                            clip.edit_data?.output?.aspect ?? "9:16";
+                          const clipCropRatio =
+                            clip.edit_data?.reframe?.crops?.[clipAspect]?.x ??
+                            clip.crop_config?.xOffsetRatio ??
+                            0.5;
+                          const clipMovingTrack =
+                            clip.edit_data?.reframe?.moving_subject_track === true;
+                          const clipResolution: ExportResolution =
+                            clip.edit_data?.output?.resolution ??
+                            effectivePlanConfig.maxExportResolution;
+                          const clipStyleId =
+                            clip.edit_data?.captions?.style_id ??
+                            clip.caption_preset;
+                          const movingTrackAllowed = hasPlanFeature(
+                            effectivePlanTier,
+                            "moving_subject_tracking",
+                          );
+                          const clipSegs = normalizeClipSegments(
+                            clip.start_sec,
+                            clip.end_sec,
+                            clip.segments,
+                          );
+                          const clipTotalSec = getSegmentsTotalDuration(clipSegs);
+
+                          return (
+                            <div
+                              key={clip.id}
+                              onClick={() => handlePreviewClip(clip)}
+                              className={`cursor-pointer rounded-2xl border p-4 transition ${
+                                isSelected
+                                  ? "border-[#f2503f] bg-[#f5f5f3] shadow-sm"
+                                  : "border-[#e3e3e1] bg-[#f8f8f6] hover:border-[#f2503f] hover:bg-white"
+                              }`}
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="flex min-w-0 flex-1 items-start gap-2">
+                                  <span
+                                    className={`font-geist mt-0.5 inline-flex h-5 min-w-[20px] shrink-0 items-center justify-center rounded-full px-1.5 text-[10px] font-bold ${
+                                      isSelected
+                                        ? "bg-[#111111] text-white"
+                                        : "bg-[#ececea] text-[#111111]"
+                                    }`}
+                                  >
+                                    #{clipIdx + 1}
+                                  </span>
+                                  {editingTitleClipId === clip.id ? (
+                                    <div
+                                      className="flex min-w-0 flex-1 items-center gap-1.5"
+                                      onClick={(e) => e.stopPropagation()}
+                                    >
+                                      <input
+                                        type="text"
+                                        autoFocus
+                                        value={editingTitleText}
+                                        onChange={(e) =>
+                                          setEditingTitleText(e.target.value)
+                                        }
+                                        onKeyDown={(e) => {
+                                          if (e.key === "Enter") {
+                                            e.preventDefault();
+                                            const clean =
+                                              editingTitleText.trim();
+                                            setEditingTitleClipId(null);
+                                            if (clean && clean !== clip.title) {
+                                              void patchClip(clip.id, {
+                                                title: clean,
+                                              });
+                                            }
+                                          } else if (e.key === "Escape") {
+                                            e.preventDefault();
+                                            setEditingTitleClipId(null);
+                                          }
+                                        }}
+                                        className="min-w-0 flex-1 rounded-lg border border-[#f2503f] bg-white px-2.5 py-1 text-xs font-semibold text-[#111111] focus:outline-none"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          const clean =
+                                            editingTitleText.trim();
+                                          setEditingTitleClipId(null);
+                                          if (clean && clean !== clip.title) {
+                                            void patchClip(clip.id, {
+                                              title: clean,
+                                            });
+                                          }
+                                        }}
+                                        className="rounded-lg bg-[#111111] px-2 py-1 text-[11px] font-semibold text-white"
+                                      >
+                                        Save
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <h3 className="font-geist text-sm font-semibold text-[#111111]">
+                                      {clip.title}
+                                    </h3>
+                                  )}
+                                </div>
+                                <div
+                                  className="flex shrink-0 items-center gap-1"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  {clipSegs.length > 1 && (
+                                    <span className="font-geist rounded-full border border-[#e3d5d2] bg-[#ececea] px-2 py-0.5 text-[10px] font-semibold text-[#111111]">
+                                      {clipSegs.length} Cuts • Mix
+                                    </span>
+                                  )}
+                                  <span className="font-geist rounded-full border border-[#deded9] bg-white px-2.5 py-0.5 text-[11px] font-semibold text-[#111111]">
+                                    {Math.round(clipTotalSec)}s
+                                  </span>
+                                  <button
+                                    type="button"
+                                    title="Rename clip"
+                                    onClick={() => {
+                                      setEditingTitleClipId(clip.id);
+                                      setEditingTitleText(clip.title);
+                                    }}
+                                    className="rounded-full p-1 text-[#9a9a98] hover:bg-[#ececea] hover:text-[#111111]"
+                                  >
+                                    <Icon
+                                      icon="solar:pen-linear"
+                                      className="h-3.5 w-3.5"
+                                    />
+                                  </button>
+                                  {confirmDeleteClipId === clip.id ? (
+                                    <div className="flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        disabled={deletingClipId === clip.id}
+                                        onClick={() =>
+                                          void handleDeleteClip(clip.id)
+                                        }
+                                        className="rounded-full bg-red-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+                                      >
+                                        {deletingClipId === clip.id
+                                          ? "..."
+                                          : "Delete"}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setConfirmDeleteClipId(null)
+                                        }
+                                        className="rounded-full border border-[#deded9] bg-white px-1.5 py-0.5 text-[10px] text-[#6f6f6d]"
+                                      >
+                                        Cancel
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      title="Delete clip"
+                                      onClick={() =>
+                                        setConfirmDeleteClipId(clip.id)
+                                      }
+                                      className="rounded-full p-1 text-[#9a9a98] hover:bg-red-50 hover:text-red-600"
+                                    >
+                                      <Icon
+                                        icon="solar:trash-bin-minimalistic-linear"
+                                        className="h-3.5 w-3.5"
+                                      />
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+
+                              <p className="mt-1.5 text-xs leading-relaxed text-[#6f6f6d]">
+                                {clip.hook_reason}
+                              </p>
+
+                              {/* Section E: Virality Score Estimate (Starter & Pro) */}
+                              <div
+                                className="mt-2.5 rounded-xl border border-[#deded9] bg-white/80 p-2.5"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                {clip.score_locked ? (
+                                  <div className="flex items-center justify-between gap-2 text-[11px] text-[#9a9a98]">
+                                    <span className="inline-flex items-center gap-1.5 font-medium text-[#6f6f6d]">
+                                      <Icon
+                                        icon="solar:lock-keyhole-linear"
+                                        className="h-3.5 w-3.5 text-[#111111]"
+                                      />
+                                      Virality Score Estimate (Hook, Completeness, Payoff)
+                                    </span>
+                                    <span className="rounded-full bg-[#ececea] px-2 py-0.5 text-[10px] font-semibold text-[#111111]">
+                                      Starter / Pro
+                                    </span>
+                                  </div>
+                                ) : clip.edit_data?.score ? (
+                                  <div className="space-y-1.5">
+                                    <div className="flex items-center justify-between gap-2">
+                                      <div className="flex items-center gap-2">
+                                        <span className="font-mono-tech rounded-full bg-[#f2503f] px-2.5 py-0.5 text-[10px] font-bold text-white">
+                                          {Math.round(clip.edit_data.score.value)}/100
+                                        </span>
+                                        <span className="text-[10px] font-medium text-[#9a9a98]">
+                                          Estimate (not a prediction)
+                                        </span>
+                                      </div>
+                                      <div className="flex items-center gap-2 text-[10px] text-[#6f6f6d]">
+                                        <span>Hook {clip.edit_data.score.hook.toFixed(1)}</span>
+                                        <span>Complete {clip.edit_data.score.completeness.toFixed(1)}</span>
+                                        <span>Payoff {clip.edit_data.score.payoff.toFixed(1)}</span>
+                                      </div>
+                                    </div>
+                                    <p className="text-[11px] text-[#6f6f6d]">
+                                      {clip.edit_data.score.reason}
+                                    </p>
+                                  </div>
+                                ) : (
+                                  <span className="text-[11px] text-[#9a9a98]">
+                                    Virality score estimate unavailable for this clip.
+                                  </span>
+                                )}
+                              </div>
+
+                              <div
+                                className="mt-3 flex items-center justify-between text-[11px] text-[#9a9a98]"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <span>
+                                  {clipSegs.length > 1
+                                    ? `Spans ${formatTimecode(clipSegs[0]!.start_sec)} – ${formatTimecode(clipSegs[clipSegs.length - 1]!.end_sec)}`
+                                    : `${formatTimecode(clip.start_sec)} – ${formatTimecode(clip.end_sec)}`}
+                                </span>
+                                <div className="flex items-center gap-2">
+                                  {savingClipId === clip.id && (
+                                    <span className="font-medium text-[#111111]">
+                                      Saving...
+                                    </span>
+                                  )}
+                                  {clipSegs.length <= 1 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        lastSyncedClipIdRef.current = clip.id;
+                                        setSelectedClipId(clip.id);
+                                        setTrimMode("add_cut");
+                                      }}
+                                      className="font-geist rounded-full border border-[#deded9] bg-white px-2.5 py-0.5 text-[10px] font-semibold text-[#111111] hover:border-[#f2503f] hover:bg-[#ececea]"
+                                    >
+                                      + Add Cut
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+
+                              {clipSegs.length > 1 && (
+                                <div
+                                  className="mt-2.5 flex flex-wrap gap-1.5"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  {clipSegs.map((seg, segIdx) => {
+                                    const isActiveCut =
+                                      isSelected &&
+                                      effectivePlayerMode === "proxy" &&
+                                      activeCutIndex === segIdx;
+                                    return (
+                                      <div
+                                        key={`${clip.id}-seg-${segIdx}`}
+                                        className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] transition ${
+                                          isActiveCut
+                                            ? "border-[#f2503f] bg-[#ececea] font-semibold text-[#111111] shadow-sm"
+                                            : "border-[#deded9] bg-white text-[#3f3f3d]"
+                                        }`}
+                                      >
+                                        {segIdx > 0 && (
+                                          <button
+                                            type="button"
+                                            title="Move cut earlier"
+                                            onClick={() => {
+                                              const reordered = [...clipSegs];
+                                              [
+                                                reordered[segIdx - 1],
+                                                reordered[segIdx],
+                                              ] = [
+                                                reordered[segIdx]!,
+                                                reordered[segIdx - 1]!,
+                                              ];
+                                              void patchClip(clip.id, {
+                                                segments: reordered,
+                                              });
+                                            }}
+                                            className="text-[#9a9a98] hover:text-[#111111]"
+                                          >
+                                            ←
+                                          </button>
+                                        )}
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            handlePreviewSegment(clip, segIdx, "proxy")
+                                          }
+                                          className="hover:text-[#111111]"
+                                          title={`Jump to cut #${segIdx + 1}`}
+                                        >
+                                          Cut {segIdx + 1}: {formatTimecode(seg.start_sec)}–
+                                          {formatTimecode(seg.end_sec)}
+                                        </button>
+                                        {segIdx < clipSegs.length - 1 && (
+                                          <button
+                                            type="button"
+                                            title="Move cut later"
+                                            onClick={() => {
+                                              const reordered = [...clipSegs];
+                                              [
+                                                reordered[segIdx],
+                                                reordered[segIdx + 1],
+                                              ] = [
+                                                reordered[segIdx + 1]!,
+                                                reordered[segIdx]!,
+                                              ];
+                                              void patchClip(clip.id, {
+                                                segments: reordered,
+                                              });
+                                            }}
+                                            className="text-[#9a9a98] hover:text-[#111111]"
+                                          >
+                                            →
+                                          </button>
+                                        )}
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            const remaining = clipSegs.filter(
+                                              (_, idx) => idx !== segIdx,
+                                            );
+                                            if (remaining.length >= 1) {
+                                              void patchClip(clip.id, {
+                                                segments: remaining,
+                                              });
+                                            }
+                                          }}
+                                          className="ml-0.5 text-[#9a9a98] hover:text-red-600"
+                                          title="Remove cut"
+                                        >
+                                          ×
+                                        </button>
+                                      </div>
+                                    );
+                                  })}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      lastSyncedClipIdRef.current = clip.id;
+                                      setSelectedClipId(clip.id);
+                                      setTrimMode("add_cut");
+                                    }}
+                                    className="font-geist inline-flex items-center rounded-full border border-dashed border-[#f2503f] bg-white px-2.5 py-0.5 text-[11px] font-semibold text-[#111111] hover:border-[#f2503f] hover:bg-[#ececea]"
+                                  >
+                                    + Add Cut
+                                  </button>
+                                </div>
+                              )}
+
+                              {/* Layout & Caption Controls */}
+                              <div
+                                className="mt-4 space-y-3 border-t border-[#e3e3e1] pt-3"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-xs font-medium text-[#6f6f6d]">
+                                    Framing
+                                  </span>
+                                  <div className="flex rounded-full border border-[#deded9] bg-white p-0.5 text-[11px]">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void patchClip(clip.id, {
+                                          layout_mode: "crop_9_16",
+                                        })
+                                      }
+                                      className={`rounded-full px-2.5 py-1 font-medium transition ${
+                                        clip.layout_mode === "crop_9_16"
+                                          ? "bg-[#111111] text-white"
+                                          : "text-[#6f6f6d]"
+                                      }`}
+                                    >
+                                      Crop 9:16
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void patchClip(clip.id, {
+                                          layout_mode: "fit_blur",
+                                        })
+                                      }
+                                      className={`rounded-full px-2.5 py-1 font-medium transition ${
+                                        clip.layout_mode === "fit_blur"
+                                          ? "bg-[#111111] text-white"
+                                          : "text-[#6f6f6d]"
+                                      }`}
+                                    >
+                                      Fit + Blur
+                                    </button>
+                                  </div>
+                                </div>
+
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-xs font-medium text-[#6f6f6d]">
+                                      Aspect Ratio
+                                    </span>
+                                    <div className="flex rounded-full border border-[#deded9] bg-white p-0.5 text-[11px]">
+                                      {(["9:16", "1:1", "16:9"] as const).map((ar) => {
+                                        const allowed = canUseAspectRatio(
+                                          effectivePlanTier,
+                                          ar,
+                                        );
+                                        return (
+                                          <button
+                                            key={ar}
+                                            type="button"
+                                            disabled={!allowed}
+                                            title={
+                                              allowed
+                                                ? `Output aspect ${ar}`
+                                                : `${ar} requires Starter or Pro plan`
+                                            }
+                                            onClick={() =>
+                                              void patchClip(clip.id, {
+                                                aspect_ratio: ar,
+                                              })
+                                            }
+                                            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-medium transition ${
+                                              clipAspect === ar
+                                                ? "bg-[#111111] text-white"
+                                                : allowed
+                                                  ? "text-[#6f6f6d] hover:text-[#111111]"
+                                                  : "cursor-not-allowed text-[#b0b0ad]"
+                                            }`}
+                                          >
+                                            {!allowed && (
+                                              <Icon
+                                                icon="solar:lock-keyhole-linear"
+                                                className="h-2.5 w-2.5"
+                                              />
+                                            )}
+                                            {ar}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+
+                                  {clip.layout_mode === "crop_9_16" && (
+                                  <div className="space-y-2.5">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                      <span className="text-xs font-medium text-[#6f6f6d]">
+                                        Tracking
+                                      </span>
+                                      <div className="flex flex-wrap rounded-full border border-[#deded9] bg-white p-0.5 text-[11px]">
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            void patchClip(clip.id, {
+                                              moving_subject_track: false,
+                                              crop_config: {
+                                                xOffsetRatio: clipCropRatio,
+                                                autoTrack: true,
+                                              },
+                                            })
+                                          }
+                                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-medium transition ${
+                                            !clipMovingTrack &&
+                                            clip.crop_config?.autoTrack === true
+                                              ? "bg-[#111111] text-white"
+                                              : "text-[#6f6f6d]"
+                                          }`}
+                                        >
+                                          <Icon
+                                            icon="solar:user-speak-linear"
+                                            className="h-3 w-3"
+                                          />
+                                          Speaker Track
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={!movingTrackAllowed}
+                                          title={
+                                            movingTrackAllowed
+                                              ? "Per-frame moving subject tracking (Pro)"
+                                              : "Moving-subject tracking requires Pro plan"
+                                          }
+                                          onClick={() =>
+                                            void patchClip(clip.id, {
+                                              moving_subject_track: true,
+                                            })
+                                          }
+                                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-medium transition ${
+                                            clipMovingTrack
+                                              ? "bg-[#111111] text-white"
+                                              : movingTrackAllowed
+                                                ? "text-[#6f6f6d] hover:text-[#111111]"
+                                                : "cursor-not-allowed text-[#b0b0ad]"
+                                          }`}
+                                        >
+                                          {!movingTrackAllowed && (
+                                            <Icon
+                                              icon="solar:lock-keyhole-linear"
+                                              className="h-2.5 w-2.5"
+                                            />
+                                          )}
+                                          Moving Subject (Pro)
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            void patchClip(clip.id, {
+                                              moving_subject_track: false,
+                                              crop_config: {
+                                                xOffsetRatio: clipCropRatio,
+                                                autoTrack: false,
+                                              },
+                                            })
+                                          }
+                                          className={`rounded-full px-2.5 py-1 font-medium transition ${
+                                            !clipMovingTrack &&
+                                            clip.crop_config?.autoTrack !== true
+                                              ? "bg-[#111111] text-white"
+                                              : "text-[#6f6f6d]"
+                                          }`}
+                                        >
+                                          Manual Pan
+                                        </button>
+                                      </div>
+                                    </div>
+
+                                    {(clipMovingTrack ||
+                                      clip.crop_config?.autoTrack === true) && (
+                                      <p className="rounded-lg border border-[#e3d5d2] bg-[#ececea]/70 px-2.5 py-1.5 text-[11px] text-[#111111]">
+                                        {clipMovingTrack
+                                          ? "Per-frame moving-subject tracking enabled (Pro, 0 extra credits)."
+                                          : "Automatically centers on the active speaker during preview & export."}
+                                      </p>
+                                    )}
+
+                                    <div>
+                                      <div className="flex justify-between text-[11px] text-[#6f6f6d]">
+                                        <span>
+                                          Horizontal Crop ({clipAspect})
+                                        </span>
+                                        <span>{Math.round(clipCropRatio * 100)}%</span>
+                                      </div>
+                                      <input
+                                        type="range"
+                                        min={0}
+                                        max={1}
+                                        step={0.01}
+                                        value={clipCropRatio}
+                                        onChange={(e) => {
+                                          const val = Number.parseFloat(
+                                            e.target.value,
+                                          );
+                                          setClips((prev) =>
+                                            prev.map((c) => {
+                                              if (c.id !== clip.id) return c;
+                                              const prevCrops =
+                                                c.edit_data?.reframe?.crops;
+                                              const nextCrops = {
+                                                "9:16": prevCrops?.["9:16"] ?? { x: 0.5, y: 0.5 },
+                                                "1:1": prevCrops?.["1:1"] ?? { x: 0.5, y: 0.5 },
+                                                "16:9": prevCrops?.["16:9"] ?? { x: 0.5, y: 0.5 },
+                                                [clipAspect]: { x: val, y: 0.5 },
+                                              };
+                                              return {
+                                                ...c,
+                                                crop_config: {
+                                                  xOffsetRatio: val,
+                                                  autoTrack: false,
+                                                },
+                                                edit_data: c.edit_data
+                                                  ? {
+                                                      ...c.edit_data,
+                                                      reframe: {
+                                                        ...c.edit_data.reframe,
+                                                        crops: nextCrops,
+                                                        auto_track: false,
+                                                        moving_subject_track: false,
+                                                      },
+                                                    }
+                                                  : undefined,
+                                              };
+                                            }),
+                                          );
+                                        }}
+                                        onMouseUp={(e) => {
+                                          const val = Number.parseFloat(
+                                            (e.target as HTMLInputElement).value,
+                                          );
+                                          void patchClip(clip.id, {
+                                            moving_subject_track: false,
+                                            crop_by_aspect: {
+                                              [clipAspect]: { x: val, y: 0.5 },
+                                            },
+                                            crop_config: {
+                                              xOffsetRatio: val,
+                                              autoTrack: false,
+                                            },
+                                          });
+                                        }}
+                                        onTouchEnd={(e) => {
+                                          const val = Number.parseFloat(
+                                            (e.target as HTMLInputElement).value,
+                                          );
+                                          void patchClip(clip.id, {
+                                            moving_subject_track: false,
+                                            crop_by_aspect: {
+                                              [clipAspect]: { x: val, y: 0.5 },
+                                            },
+                                            crop_config: {
+                                              xOffsetRatio: val,
+                                              autoTrack: false,
+                                            },
+                                          });
+                                        }}
+                                        className="mt-1 h-1.5 w-full accent-[#111111]"
+                                      />
+                                    </div>
+                                  </div>
+                                )}
+
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-xs font-medium text-[#6f6f6d]">
+                                    Caption Style
+                                  </span>
+                                  <select
+                                    value={clipStyleId}
+                                    onChange={(e) =>
+                                      void patchClip(clip.id, {
+                                        style_id: e.target.value,
+                                        caption_preset: e.target.value,
+                                      })
+                                    }
+                                    className="rounded-lg border border-[#deded9] bg-white px-2.5 py-1 text-xs text-[#111111] focus:border-[#f2503f] focus:outline-none"
+                                  >
+                                    <optgroup label="Built-in Presets">
+                                      {Object.values(CAPTION_PRESETS).map((p) => (
+                                        <option key={p.id} value={p.id}>
+                                          {p.label}
+                                        </option>
+                                      ))}
+                                    </optgroup>
+                                    {(brandKit.customStyles ?? []).length > 0 && (
+                                      <optgroup label="Brand Kit Presets">
+                                        {(brandKit.customStyles ?? []).map(
+                                          (st) => (
+                                            <option key={st.id} value={st.id}>
+                                              {st.label}
+                                            </option>
+                                          ),
+                                        )}
+                                      </optgroup>
+                                    )}
+                                  </select>
+                                </div>
+
+                                {/* Section F: Packaging Tool (Starter & Pro) */}
+                                <div className="rounded-xl border border-[#deded9] bg-white/80 p-2.5">
+                                  {clip.packaging_locked ? (
+                                    <div className="flex items-center justify-between gap-2 text-[11px] text-[#9a9a98]">
+                                      <span className="inline-flex items-center gap-1.5 font-medium text-[#6f6f6d]">
+                                        <Icon
+                                          icon="solar:lock-keyhole-linear"
+                                          className="h-3.5 w-3.5 text-[#111111]"
+                                        />
+                                        Packaging Tool (Titles, Descriptions, Hashtags)
+                                      </span>
+                                      <span className="rounded-full bg-[#ececea] px-2 py-0.5 text-[10px] font-semibold text-[#111111]">
+                                        Starter / Pro
+                                      </span>
+                                    </div>
+                                  ) : (
+                                    <div className="space-y-2">
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="text-[11px] font-semibold text-[#111111]">
+                                          Social Packaging
+                                        </span>
+                                        <button
+                                          type="button"
+                                          disabled={
+                                            packagingBusyClipId === clip.id ||
+                                            (clip.edit_data?.packaging
+                                              ?.regenerations_used ?? 0) >=
+                                              getCreditsConfig()
+                                                .packagingMaxRegenerationsPerClip
+                                          }
+                                          onClick={() =>
+                                            void handleGeneratePackaging(clip.id)
+                                          }
+                                          className="font-geist rounded-full border border-[#e3d5d2] bg-[#ececea] px-2.5 py-0.5 text-[10px] font-semibold text-[#111111] hover:bg-[#e3e3e1] disabled:opacity-45"
+                                        >
+                                          {packagingBusyClipId === clip.id
+                                            ? "Generating..."
+                                            : clip.edit_data?.packaging
+                                              ? `Regenerate (${clip.edit_data.packaging.regenerations_used}/${getCreditsConfig().packagingMaxRegenerationsPerClip})`
+                                              : "Generate Copy"}
+                                        </button>
+                                      </div>
+
+                                      {clip.edit_data?.packaging && (
+                                        <div className="space-y-1 text-[11px] text-[#6f6f6d]">
+                                          <p className="font-semibold text-[#111111]">
+                                            {clip.edit_data.packaging.title}
+                                          </p>
+                                          <p>
+                                            {
+                                              clip.edit_data.packaging
+                                                .description
+                                            }
+                                          </p>
+                                          <p className="font-medium text-[#111111]">
+                                            {clip.edit_data.packaging.hashtags.join(
+                                              " ",
+                                            )}
+                                          </p>
+                                        </div>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-xs font-medium text-[#6f6f6d]">
+                                    Export Quality
+                                  </span>
+                                  <div className="flex rounded-full border border-[#deded9] bg-white p-0.5 text-[11px]">
+                                    {(["720p", "1080p", "4k"] as const).map(
+                                      (resOpt) => {
+                                        const allowed = canUseExportResolution(
+                                          effectivePlanTier,
+                                          resOpt,
+                                        );
+                                        return (
+                                          <button
+                                            key={resOpt}
+                                            type="button"
+                                            disabled={!allowed}
+                                            title={
+                                              allowed
+                                                ? `Export at ${resOpt.toUpperCase()} (0 credits)`
+                                                : `${resOpt.toUpperCase()} locked on ${effectivePlanConfig.label} plan`
+                                            }
+                                            onClick={() =>
+                                              void patchClip(clip.id, {
+                                                resolution: resOpt,
+                                              })
+                                            }
+                                            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-medium transition ${
+                                              clipResolution === resOpt
+                                                ? "bg-[#111111] text-white"
+                                                : allowed
+                                                  ? "text-[#6f6f6d] hover:text-[#111111]"
+                                                  : "cursor-not-allowed text-[#b0b0ad]"
+                                            }`}
+                                          >
+                                            {!allowed && (
+                                              <Icon
+                                                icon="solar:lock-keyhole-linear"
+                                                className="h-2.5 w-2.5"
+                                              />
+                                            )}
+                                            {resOpt.toUpperCase()}
+                                          </button>
+                                        );
+                                      },
+                                    )}
+                                  </div>
+                                </div>
+
+                                <div className="rounded-lg border border-[#deded9] bg-[#f5f5f3] px-2.5 py-1.5 text-[10px] text-[#6f6f6d]">
+                                  <span className="font-semibold text-[#111111]">
+                                    Watermark-free export
+                                  </span>{" "}
+                                  •{" "}
+                                  {effectivePlanConfig.commercialUse ? (
+                                    <span className="text-[#111111]">
+                                      Commercial use rights included (client
+                                      work &amp; monetized channels permitted).
+                                    </span>
+                                  ) : (
+                                    <span>
+                                      Personal / non-commercial use only under
+                                      Free terms — upgrade to Starter or Pro for
+                                      commercial rights.
+                                    </span>
+                                  )}
+                                </div>
+
+                                {clipActionError[clip.id] && (
+                                  <p className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] text-red-700">
+                                    {clipActionError[clip.id]}
+                                  </p>
+                                )}
+
+                                {(clip.status === "queued" ||
+                                  clip.status === "rendering") && (
+                                  <div className="rounded-xl border border-[#e3d5d2] bg-[#ececea] p-2.5">
+                                    <div className="flex justify-between text-[11px] font-medium text-[#111111]">
+                                      <span>
+                                        {clip.status === "queued"
+                                          ? "Queued for render..."
+                                          : "Burning .ass captions..."}
+                                      </span>
+                                      <span>{progress}%</span>
+                                    </div>
+                                    <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-white">
+                                      <div
+                                        className="h-full rounded-full bg-[#f2503f] transition-all"
+                                        style={{ width: `${Math.max(4, progress)}%` }}
+                                      />
+                                    </div>
+                                  </div>
+                                )}
+
+                                <div className="flex flex-wrap items-center gap-2 pt-1">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      isActivePlaying
+                                        ? handleTogglePlayClip()
+                                        : handlePreviewClip(clip, "proxy")
+                                    }
+                                    className={`font-geist inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-semibold transition ${
+                                      isActivePlaying
+                                        ? "border-[#f2503f] bg-[#ececea] text-[#111111]"
+                                        : "border-[#deded9] bg-white text-[#111111] hover:border-[#f2503f] hover:text-[#111111]"
+                                    }`}
+                                  >
+                                    <Icon
+                                      icon={
+                                        isActivePlaying
+                                          ? "solar:pause-bold"
+                                          : "solar:play-bold"
+                                      }
+                                      className="h-3.5 w-3.5"
+                                    />
+                                    {isActivePlaying ? "Playing" : "Preview"}
+                                  </button>
+
+                                  {clip.status === "completed" &&
+                                    clip.preview_url && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handlePreviewClip(clip, "rendered")
+                                        }
+                                        className="font-geist inline-flex items-center gap-1.5 rounded-full border border-[#e3d5d2] bg-[#ececea] px-3.5 py-1.5 text-xs font-semibold text-[#111111] hover:bg-[#e3e3e1]"
+                                      >
+                                        <Icon
+                                          icon="solar:videocamera-record-linear"
+                                          className="h-3.5 w-3.5"
+                                        />
+                                        Watch Export
+                                      </button>
+                                    )}
+
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      clip.status === "queued" ||
+                                      clip.status === "rendering"
+                                    }
+                                    onClick={() =>
+                                      void handleTriggerRender(clip.id, {
+                                        resolution: clipResolution,
+                                        aspectRatio: clipAspect,
+                                      })
+                                    }
+                                    className="font-geist btn-sea inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold disabled:opacity-50"
+                                  >
+                                    <Icon
+                                      icon="solar:export-linear"
+                                      className="h-3.5 w-3.5"
+                                    />
+                                    {clip.status === "completed"
+                                      ? "Re-Export Clip"
+                                      : "Export Clip"}
+                                  </button>
+
+                                  {clip.status === "completed" &&
+                                    clip.output_url && (
+                                      <a
+                                        href={clip.output_url}
+                                        download
+                                        className="font-geist inline-flex items-center gap-1 rounded-full border border-[#e3d5d2] bg-[#ececea] px-3.5 py-1.5 text-xs font-semibold text-[#111111] hover:bg-[#e3e3e1]"
+                                      >
+                                        <Icon
+                                          icon="solar:download-minimalistic-linear"
+                                          className="h-3.5 w-3.5"
+                                        />
+                                        Download MP4
+                                      </a>
+                                    )}
+
+                                  {clip.status === "completed" && clip.srt_url && (
+                                    <a
+                                      href={clip.srt_url}
+                                      download
+                                      className="font-geist inline-flex items-center gap-1 rounded-full border border-[#deded9] bg-white px-3 py-1.5 text-xs font-medium text-[#6f6f6d] hover:bg-[#ececea]"
+                                    >
+                                      Download SRT
+                                    </a>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}

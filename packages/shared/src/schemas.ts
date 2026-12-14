@@ -1,0 +1,290 @@
+import { z } from "zod";
+import { RIGHTS_CONFIRMATION_VERSION } from "./imports.js";
+import { ALLOWED_VIDEO_MIME_TYPES } from "./types.js";
+
+const hexColorRegex = /^#[0-9a-fA-F]{6}$/;
+
+export const wordTokenSchema = z.object({
+  w: z.string(),
+  s: z.number().nonnegative(),
+  e: z.number().nonnegative(),
+});
+
+export const transcriptUpdateSchema = z.object({
+  words: z.array(wordTokenSchema).min(1).max(100000),
+});
+
+export const brandCaptionStyleSchema = z.object({
+  id: z.string().trim().min(1).max(64),
+  label: z.string().trim().min(1).max(64),
+  fontName: z.string().trim().min(1).max(64).default("Inter"),
+  fontSize: z.number().int().min(28).max(120).default(64),
+  primaryHex: z.string().regex(hexColorRegex, "Must be a 6-digit hex color").default("#C8F542"),
+  secondaryHex: z.string().regex(hexColorRegex, "Must be a 6-digit hex color").default("#FFFFFF"),
+  outlineHex: z.string().regex(hexColorRegex, "Must be a 6-digit hex color").default("#000000"),
+  borderStyle: z.union([z.literal(1), z.literal(3)]).default(1),
+});
+
+export const brandKitSchema = z.object({
+  fontName: z.string().trim().min(1).max(64).default("Inter"),
+  fontSize: z.number().int().min(28).max(120).default(64),
+  primaryHex: z.string().regex(hexColorRegex, "Must be a 6-digit hex color").default("#C8F542"),
+  secondaryHex: z.string().regex(hexColorRegex, "Must be a 6-digit hex color").default("#FFFFFF"),
+  outlineHex: z.string().regex(hexColorRegex, "Must be a 6-digit hex color").default("#000000"),
+  marginV: z.number().int().min(80).max(900).default(340),
+  wordsPerLine: z.number().int().min(1).max(10).default(4),
+  voiceSamples: z.array(z.string().max(4000)).max(3).default([]),
+  logoR2Key: z.string().max(500).nullable().optional(),
+  logoPosition: z
+    .enum(["top_left", "top_right", "bottom_left", "bottom_right"])
+    .optional(),
+  logoScale: z.number().min(0.05).max(0.35).optional(),
+  logoOpacity: z.number().min(0.1).max(1).optional(),
+  customStyles: z.array(brandCaptionStyleSchema).max(12).optional(),
+});
+
+export const projectLensSchema = z.enum([
+  "actionable_tip",
+  "best_hook",
+  "contrarian_take",
+  "custom_prompt",
+]);
+
+export const uploadInitSchema = z.object({
+  filename: z.string().trim().min(1).max(255),
+  mimeType: z.enum(ALLOWED_VIDEO_MIME_TYPES),
+  sizeBytes: z.number().int().positive().max(10 * 1024 * 1024 * 1024), // 10 GiB max
+  title: z.string().trim().min(1).max(160).optional(),
+  lens: projectLensSchema.default("actionable_tip"),
+  customPrompt: z.string().trim().max(1000).optional().nullable(),
+  teamId: z.string().uuid().optional().nullable(),
+  rightsConfirmed: z.literal(true, {
+    errorMap: () => ({
+      message: "You must confirm that you own this video or have permission to use it.",
+    }),
+  }),
+  rightsTextVersion: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .default(RIGHTS_CONFIRMATION_VERSION),
+});
+
+export const linkImportSchema = z.object({
+  url: z.string().trim().url("Please enter a valid http or https URL").max(2048),
+  title: z.string().trim().min(1).max(160).optional(),
+  lens: projectLensSchema.default("actionable_tip"),
+  customPrompt: z.string().trim().max(1000).optional().nullable(),
+  teamId: z.string().uuid().optional().nullable(),
+  rightsConfirmed: z.literal(true, {
+    errorMap: () => ({
+      message: "You must confirm that you own this video or have permission to use it.",
+    }),
+  }),
+  rightsTextVersion: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .default(RIGHTS_CONFIRMATION_VERSION),
+});
+
+export const contentReportCreateSchema = z.object({
+  reporterName: z.string().trim().min(2).max(120),
+  reporterEmail: z.string().trim().email("Valid email required").max(254),
+  contentReference: z.string().trim().min(2).max(500),
+  rightsClaim: z.string().trim().min(10).max(4000),
+});
+
+export const adminProjectRemoveSchema = z.object({
+  reportId: z.string().uuid().optional(),
+  reason: z.string().trim().max(500).optional(),
+  markValidInfringement: z.boolean().default(true),
+});
+
+export const adminReportUpdateSchema = z.object({
+  status: z.enum(["dismissed", "valid_removed"]),
+  adminNotes: z.string().trim().max(1000).optional(),
+});
+
+export const adminUserSuspendSchema = z.object({
+  action: z.enum(["suspend", "unsuspend"]),
+  reason: z.string().trim().max(500).optional(),
+});
+
+export const paystackCheckoutSchema = z.object({
+  planTier: z.enum(["starter", "pro"]),
+});
+
+export const youtubeImportSchema = z.object({
+  url: z
+    .string()
+    .trim()
+    .url("Please enter a valid URL")
+    .refine(
+      (u) =>
+        /^https?:\/\/(www\.|m\.)?(youtube\.com|youtu\.be)\//i.test(u),
+      {
+        message:
+          "Please enter a valid YouTube link (youtube.com or youtu.be)",
+      },
+    ),
+  title: z.string().trim().min(1).max(160).optional(),
+  lens: projectLensSchema.default("actionable_tip"),
+  customPrompt: z.string().trim().max(1000).optional().nullable(),
+  teamId: z.string().uuid().optional().nullable(),
+});
+
+export const uploadCompleteSchema = z.object({
+  projectId: z.string().uuid(),
+  uploadId: z.string().min(1),
+  parts: z
+    .array(
+      z.object({
+        PartNumber: z.number().int().positive(),
+        ETag: z.string().min(1),
+      }),
+    )
+    .min(1),
+});
+
+export const cropConfigSchema = z.object({
+  xOffsetRatio: z.number().min(0).max(1).default(0.5),
+  autoTrack: z.boolean().optional(),
+});
+
+export const clipSegmentSchema = z
+  .object({
+    start_sec: z.number().nonnegative(),
+    end_sec: z.number().positive(),
+  })
+  .refine((s) => s.end_sec > s.start_sec, {
+    message: "segment end_sec must be greater than start_sec",
+  });
+
+export const normalizedCropBoxSchema = z.object({
+  x: z.number().min(0).max(1).default(0.5),
+  y: z.number().min(0).max(1).default(0.5),
+  scale: z.number().min(0.2).max(3).optional(),
+});
+
+export const clipUpdateSchema = z
+  .object({
+    title: z.string().trim().min(1).max(180).optional(),
+    start_sec: z.number().nonnegative().optional(),
+    end_sec: z.number().positive().optional(),
+    start_ms: z.number().int().nonnegative().optional(),
+    end_ms: z.number().int().positive().optional(),
+    segment_index: z.number().int().nonnegative().max(19).optional(),
+    segments: z.array(clipSegmentSchema).min(1).max(20).optional(),
+    layout_mode: z.enum(["crop_9_16", "fit_blur"]).optional(),
+    aspect_ratio: z.enum(["9:16", "1:1", "16:9"]).optional(),
+    resolution: z.enum(["720p", "1080p", "4k"]).optional(),
+    moving_subject_track: z.boolean().optional(),
+    crop_by_aspect: z
+      .object({
+        "9:16": normalizedCropBoxSchema.optional(),
+        "1:1": normalizedCropBoxSchema.optional(),
+        "16:9": normalizedCropBoxSchema.optional(),
+      })
+      .optional(),
+    crop_config: cropConfigSchema.optional(),
+    caption_preset: z.string().trim().min(1).max(64).optional(),
+    style_id: z.string().trim().min(1).max(64).optional(),
+  })
+  .refine(
+    (data) => {
+      if (data.start_sec !== undefined && data.end_sec !== undefined) {
+        return data.end_sec > data.start_sec;
+      }
+      if (data.start_ms !== undefined && data.end_ms !== undefined) {
+        return data.end_ms > data.start_ms;
+      }
+      return true;
+    },
+    { message: "end_sec / end_ms must be greater than start_sec / start_ms" },
+  );
+
+export const renderRequestSchema = z
+  .object({
+    resolution: z.enum(["720p", "1080p", "4k"]).optional(),
+    aspect_ratio: z.enum(["9:16", "1:1", "16:9"]).optional(),
+  })
+  .optional();
+
+export const clipViralityScoreSchema = z.object({
+  value: z.number().min(0).max(100),
+  hook: z.number().min(0).max(10),
+  completeness: z.number().min(0).max(10),
+  payoff: z.number().min(0).max(10),
+  reason: z.string().trim().min(1).max(280),
+});
+
+export const teamCreateSchema = z.object({
+  name: z.string().trim().min(2).max(80),
+});
+
+export const teamInviteSchema = z.object({
+  email: z.string().trim().email().max(254),
+  role: z.enum(["editor", "viewer"]).default("editor"),
+});
+
+export const teamMemberUpdateSchema = z.object({
+  role: z.enum(["owner", "editor", "viewer"]).optional(),
+  monthly_credit_cap: z.number().int().nonnegative().max(100000).nullable().optional(),
+});
+
+export const assetUpdateSchema = z.object({
+  content_md: z.string().max(50000),
+});
+
+export const llmAnalysisResultSchema = z.object({
+  clips: z
+    .array(
+      z.object({
+        title: z.string().trim().min(1).max(180),
+        hook_reason: z.string().trim().min(1).max(500),
+        start_sec: z.number().nonnegative(),
+        end_sec: z.number().positive(),
+        segments: z.array(clipSegmentSchema).min(1).max(20).optional(),
+        score: clipViralityScoreSchema.optional(),
+      }),
+    )
+    .min(1)
+    .max(10),
+  publish_pack: z
+    .object({
+      x_thread: z.string().min(1),
+      linkedin: z.string().min(1),
+      yt_shorts_desc: z.string().min(1),
+      newsletter: z.string().min(1),
+    })
+    .optional(),
+});
+
+export type LlmAnalysisResult = z.infer<typeof llmAnalysisResultSchema>;
+
+export const remixRequestSchema = z.object({
+  prompt: z.string().trim().min(2).max(1000),
+  mode: z.enum(["mix", "single", "both"]).default("mix"),
+  replaceExisting: z.boolean().default(false),
+});
+
+export const llmRemixResultSchema = z.object({
+  clips: z
+    .array(
+      z.object({
+        title: z.string().trim().min(1).max(180),
+        hook_reason: z.string().trim().min(1).max(500),
+        start_sec: z.number().nonnegative().optional(),
+        end_sec: z.number().positive().optional(),
+        segments: z.array(clipSegmentSchema).min(1).max(20).optional(),
+        score: clipViralityScoreSchema.optional(),
+      }),
+    )
+    .min(1)
+    .max(12),
+});
+
+export type LlmRemixResult = z.infer<typeof llmRemixResultSchema>;
