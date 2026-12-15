@@ -4,6 +4,7 @@ import { useState, type FormEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { EXTRA_SEAT_CONFIG, formatNgn, hasPlanFeature, PLAN_CONFIG } from "@clipstack/shared";
+import { ThemeToggle } from "@/components/ThemeToggle";
 
 const TESTIMONIALS = [
   {
@@ -86,9 +87,12 @@ export function LandingPageClient() {
           <a href="#pricing">Pricing</a>
           <Link href="/dashboard">Studio</Link>
         </nav>
-        <Link className="lp-btn lp-btn--dark lp-btn--sm" href="/dashboard">
-          Start Free
-        </Link>
+        <div className="flex items-center gap-2.5">
+          <ThemeToggle />
+          <Link className="lp-btn lp-btn--dark lp-btn--sm" href="/dashboard">
+            Start Free
+          </Link>
+        </div>
       </header>
 
       <main>

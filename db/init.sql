@@ -112,19 +112,6 @@ CREATE TABLE IF NOT EXISTS credit_ledger (
 CREATE INDEX IF NOT EXISTS idx_credit_ledger_user_period ON credit_ledger(user_id, period_key, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_credit_ledger_team_period ON credit_ledger(team_id, period_key, created_at DESC);
 
-CREATE TABLE IF NOT EXISTS export_events (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  team_id UUID REFERENCES teams(id) ON DELETE SET NULL,
-  project_id UUID REFERENCES projects(id) ON DELETE SET NULL,
-  clip_id UUID REFERENCES clips(id) ON DELETE SET NULL,
-  resolution TEXT NOT NULL,
-  aspect_ratio TEXT NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE INDEX IF NOT EXISTS idx_export_events_user_created ON export_events(user_id, created_at DESC);
-
 CREATE INDEX IF NOT EXISTS idx_projects_user_created ON projects(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_projects_team_created ON projects(team_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_projects_media_retention
@@ -158,6 +145,19 @@ CREATE TABLE IF NOT EXISTS clips (
 );
 
 CREATE INDEX IF NOT EXISTS idx_clips_project ON clips(project_id, start_sec ASC);
+
+CREATE TABLE IF NOT EXISTS export_events (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  team_id UUID REFERENCES teams(id) ON DELETE SET NULL,
+  project_id UUID REFERENCES projects(id) ON DELETE SET NULL,
+  clip_id UUID REFERENCES clips(id) ON DELETE SET NULL,
+  resolution TEXT NOT NULL,
+  aspect_ratio TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_export_events_user_created ON export_events(user_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS written_assets (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

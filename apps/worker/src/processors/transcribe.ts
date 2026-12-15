@@ -72,8 +72,23 @@ export async function processTranscribeJob(
       throw new Error(`Project audio missing for project ${projectId}`);
     }
 
+    const emitTranscribeProgress = async (
+      percent: number,
+      stageLabel: string,
+    ) => {
+      await publishProjectEvent({
+        type: "project.status",
+        projectId,
+        status: "transcribing",
+        percent,
+        stageLabel,
+        timestamp: new Date().toISOString(),
+      }).catch(() => {});
+    };
+
     const durationSec = Number.parseFloat(project.duration_sec ?? "0") || 0;
     await checkProjectCreditBalanceBeforeAnalysis(projectId, durationSec || 60);
+    await emitTranscribeProgress(15, "Downloading audio track...");
     let language = "en";
     let fullText = "";
     let words: WordToken[] = [];
@@ -95,6 +110,7 @@ export async function processTranscribeJob(
       const audioPath = path.join(workDir, "audio.mp3");
       await downloadObjectToFile(project.audio_r2_key, audioPath);
 
+      await emitTranscribeProgress(40, "Transcribing speech with Whisper...");
       const groq = new Groq({ apiKey });
       const whisperModel =
         process.env.GROQ_WHISPER_MODEL || "whisper-large-v3-turbo";
@@ -144,6 +160,7 @@ export async function processTranscribeJob(
       }
     }
 
+    await emitTranscribeProgress(90, "Saving word timestamps...");
     await pool.query(
       `INSERT INTO transcripts (project_id, language, full_text, words)
        VALUES ($1, $2, $3, $4::jsonb)
@@ -161,6 +178,8 @@ export async function processTranscribeJob(
       type: "project.status",
       projectId,
       status: "analyzing",
+      percent: 5,
+      stageLabel: "Preparing highlight detection...",
       timestamp: new Date().toISOString(),
     });
 

@@ -5,6 +5,7 @@ import Link from "next/link";
 import { Icon } from "@iconify/react";
 import { getImportConfig, isAdminEmail } from "@clipstack/shared";
 import { useAuth } from "@/components/AuthProvider";
+import { ThemeToggle } from "@/components/ThemeToggle";
 
 export default function ReportContentPage() {
   const { firebaseUser, profile } = useAuth();
@@ -67,6 +68,7 @@ export default function ReportContentPage() {
           ClipStack<span className="text-[#111111]">.</span>
         </Link>
         <div className="flex items-center gap-3 text-sm text-[#6f6f6d]">
+          <ThemeToggle compact />
           <Link href="/terms" className="hover:text-[#111111]">
             Terms of Use
           </Link>

@@ -49,6 +49,7 @@ export function getS3Client(): S3Client {
       endpoint: cfg.endpoint,
       region: cfg.region,
       forcePathStyle: cfg.forcePathStyle,
+      maxAttempts: 4,
       requestChecksumCalculation: "WHEN_REQUIRED",
       responseChecksumValidation: "WHEN_REQUIRED",
       credentials: {
@@ -209,21 +210,80 @@ export async function getPresignedGetUrl(
   );
 }
 
+function isTransientNetworkError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as {
+    code?: string;
+    name?: string;
+    message?: string;
+    $metadata?: { httpStatusCode?: number };
+  };
+  const code = (e.code || e.name || "").toUpperCase();
+  const msg = (e.message || "").toUpperCase();
+  if (
+    code === "ECONNRESET" ||
+    code === "ETIMEDOUT" ||
+    code === "EPIPE" ||
+    code === "ECONNABORTED" ||
+    code === "EAI_AGAIN" ||
+    code === "ENOTFOUND" ||
+    code === "TIMEOUTERROR" ||
+    code === "NETWORKINGERROR"
+  ) {
+    return true;
+  }
+  if (
+    msg.includes("ECONNRESET") ||
+    msg.includes("SOCKET HANG UP") ||
+    msg.includes("ETIMEDOUT") ||
+    msg.includes("PREMATURE CLOSE")
+  ) {
+    return true;
+  }
+  const status = e.$metadata?.httpStatusCode;
+  return typeof status === "number" && (status >= 500 || status === 429);
+}
+
+async function withS3Retry<T>(
+  operation: () => Promise<T>,
+  retries = 4,
+  baseDelayMs = 1200,
+): Promise<T> {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await operation();
+    } catch (err) {
+      attempt += 1;
+      if (attempt >= retries || !isTransientNetworkError(err)) {
+        throw err;
+      }
+      const delay = baseDelayMs * attempt;
+      console.warn(
+        `[storage] Transient S3 error (${err instanceof Error ? err.message : String(err)}); retrying attempt ${attempt + 1}/${retries} in ${delay}ms...`,
+      );
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+}
+
 export async function downloadObjectToFile(
   key: string,
   destinationPath: string,
 ): Promise<void> {
-  const client = getS3Client();
-  const res = await client.send(
-    new GetObjectCommand({
-      Bucket: getS3Bucket(),
-      Key: key,
-    }),
-  );
-  if (!res.Body) {
-    throw new Error(`Empty S3 response body for key: ${key}`);
-  }
-  await pipeline(res.Body as Readable, createWriteStream(destinationPath));
+  await withS3Retry(async () => {
+    const client = getS3Client();
+    const res = await client.send(
+      new GetObjectCommand({
+        Bucket: getS3Bucket(),
+        Key: key,
+      }),
+    );
+    if (!res.Body) {
+      throw new Error(`Empty S3 response body for key: ${key}`);
+    }
+    await pipeline(res.Body as Readable, createWriteStream(destinationPath));
+  });
 }
 
 export async function uploadFileToS3(
@@ -232,15 +292,17 @@ export async function uploadFileToS3(
   contentType: string,
 ): Promise<void> {
   await ensureBucketExists();
-  const client = getS3Client();
-  await client.send(
-    new PutObjectCommand({
-      Bucket: getS3Bucket(),
-      Key: key,
-      Body: createReadStream(filePath),
-      ContentType: contentType,
-    }),
-  );
+  await withS3Retry(async () => {
+    const client = getS3Client();
+    await client.send(
+      new PutObjectCommand({
+        Bucket: getS3Bucket(),
+        Key: key,
+        Body: createReadStream(filePath),
+        ContentType: contentType,
+      }),
+    );
+  });
 }
 
 /**

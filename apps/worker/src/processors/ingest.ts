@@ -34,16 +34,22 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
       throw new Error(`Project not found: ${projectId}`);
     }
 
+    const emitIngestProgress = async (percent: number, stageLabel: string) => {
+      await publishProjectEvent({
+        type: "project.status",
+        projectId,
+        status: "ingesting",
+        percent: Math.min(100, Math.max(0, Math.round(percent))),
+        stageLabel,
+        timestamp: new Date().toISOString(),
+      }).catch(() => {});
+    };
+
     await pool.query(
       "UPDATE projects SET status = 'ingesting', error_message = NULL WHERE id = $1",
       [projectId],
     );
-    await publishProjectEvent({
-      type: "project.status",
-      projectId,
-      status: "ingesting",
-      timestamp: new Date().toISOString(),
-    });
+    await emitIngestProgress(5, "Downloading source video...");
 
     await mkdir(workDir, { recursive: true });
     const sourcePath = path.join(workDir, "source");
@@ -52,6 +58,7 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
 
     await downloadObjectToFile(project.source_r2_key, sourcePath);
 
+    await emitIngestProgress(16, "Probing video metadata...");
     const probe = await runFfprobe(sourcePath);
     if (probe.durationSec > MAX_DURATION_SEC) {
       throw new Error(
@@ -59,7 +66,10 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
       );
     }
 
-    // Generate 480p H.264 browser proxy
+    // Generate 480p H.264 browser proxy with live progress updates
+    await emitIngestProgress(20, "Encoding 480p proxy...");
+    let lastProxyEmit = 20;
+    const totalUs = Math.max(1, probe.durationSec * 1_000_000);
     await runFfmpeg({
       args: [
         "-y",
@@ -87,12 +97,22 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
         "96k",
         "-movflags",
         "+faststart",
+        "-progress",
+        "pipe:1",
         proxyPath,
       ],
       timeoutMs: 10 * 60 * 1000,
+      onProgressUs: (outTimeUs) => {
+        const pct = Math.min(68, 20 + Math.round((outTimeUs / totalUs) * 48));
+        if (pct >= lastProxyEmit + 4) {
+          lastProxyEmit = pct;
+          void emitIngestProgress(pct, "Encoding 480p proxy...");
+        }
+      },
     });
 
     // Extract 16 kHz mono MP3 audio for Whisper transcription
+    await emitIngestProgress(72, "Extracting 16 kHz audio...");
     await runFfmpeg({
       args: [
         "-y",
@@ -113,10 +133,13 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
     const proxyKey = `proxies/${projectId}/proxy.mp4`;
     const audioKey = `audio/${projectId}/audio.mp3`;
 
+    await emitIngestProgress(82, "Uploading proxy & audio...");
     await Promise.all([
       uploadFileToS3(proxyKey, proxyPath, "video/mp4"),
       uploadFileToS3(audioKey, audioPath, "audio/mpeg"),
     ]);
+
+    await emitIngestProgress(90, "Tracking speaker framing...");
 
     let faceTrack: CropKeyframe[] = [];
     if (probe.width / Math.max(1, probe.height) > 0.62) {
@@ -180,6 +203,8 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
       type: "project.status",
       projectId,
       status: "transcribing",
+      percent: 5,
+      stageLabel: "Starting Whisper transcription...",
       timestamp: new Date().toISOString(),
     });
 

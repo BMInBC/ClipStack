@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { Caveat, JetBrains_Mono, Urbanist } from "next/font/google";
 import { AuthProvider } from "@/components/AuthProvider";
+import { ThemeProvider } from "@/components/ThemeProvider";
 import "./globals.css";
 
 const urbanist = Urbanist({
@@ -27,6 +28,8 @@ export const metadata: Metadata = {
     "Turn uploads and YouTube links into clean-boundary single clips and stitched remixes with speaker tracking, draggable transcript handles, and watermark-free exports up to 4K.",
 };
 
+const THEME_INIT_SCRIPT = `(function(){try{var t=localStorage.getItem('clipstack-theme');if(t==='dark'){document.documentElement.dataset.theme='dark';document.documentElement.classList.add('dark');}}catch(e){}})();`;
+
 export default function RootLayout({
   children,
 }: Readonly<{
@@ -35,10 +38,16 @@ export default function RootLayout({
   return (
     <html
       lang="en"
+      suppressHydrationWarning
       className={`${urbanist.variable} ${caveat.variable} ${jetbrainsMono.variable}`}
     >
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
+      </head>
       <body className="antialiased selection:bg-[#f2503f] selection:text-white">
-        <AuthProvider>{children}</AuthProvider>
+        <ThemeProvider>
+          <AuthProvider>{children}</AuthProvider>
+        </ThemeProvider>
       </body>
     </html>
   );

@@ -77,20 +77,33 @@ interface StudioAccessInfo {
 const PIPELINE_STAGES: Array<{
   key: ProjectStatus;
   label: string;
+  defaultHint: string;
   icon: string;
 }> = [
-  { key: "ingesting", label: "Ingesting", icon: "solar:video-frame-linear" },
+  {
+    key: "ingesting",
+    label: "Ingesting",
+    defaultHint: "Preparing proxy & audio...",
+    icon: "solar:video-frame-linear",
+  },
   {
     key: "transcribing",
     label: "Transcribing",
+    defaultHint: "Running Whisper speech-to-text...",
     icon: "solar:soundwave-linear",
   },
   {
     key: "analyzing",
     label: "Finding Clips",
+    defaultHint: "Detecting hooks & clean cuts...",
     icon: "solar:magic-stick-3-linear",
   },
-  { key: "ready", label: "Ready", icon: "solar:check-circle-linear" },
+  {
+    key: "ready",
+    label: "Ready",
+    defaultHint: "Clips ready to edit",
+    icon: "solar:check-circle-linear",
+  },
 ];
 
 export default function ProjectStudioPage() {
@@ -118,6 +131,9 @@ export default function ProjectStudioPage() {
   >({});
   const [loading, setLoading] = useState(true);
   const [fetchError, setFetchError] = useState<string | null>(null);
+  const [stageProgress, setStageProgress] = useState<
+    Record<string, { percent: number; label?: string }>
+  >({});
 
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [playerMode, setPlayerMode] = useState<"proxy" | "rendered">("proxy");
@@ -252,11 +268,28 @@ export default function ProjectStudioPage() {
           status?: string;
           clipId?: string;
           percent?: number;
+          stageLabel?: string;
           errorMessage?: string | null;
         };
 
         if (msg.type === "project.status" && msg.status) {
           const nextStatus = msg.status as ProjectStatus;
+          if (typeof msg.percent === "number" || msg.stageLabel) {
+            setStageProgress((prev) => {
+              const existing = prev[nextStatus];
+              const incomingPct =
+                typeof msg.percent === "number"
+                  ? Math.min(100, Math.max(0, Math.round(msg.percent)))
+                  : existing?.percent ?? 10;
+              return {
+                ...prev,
+                [nextStatus]: {
+                  percent: Math.max(existing?.percent ?? 0, incomingPct),
+                  label: msg.stageLabel ?? existing?.label,
+                },
+              };
+            });
+          }
           setProject((prev) =>
             prev
               ? {
@@ -307,6 +340,43 @@ export default function ProjectStudioPage() {
 
     return () => es.close();
   }, [projectId, loadProject]);
+
+  // Smooth trickle progress while a stage is actively running between worker SSE milestones
+  useEffect(() => {
+    const activeStatus = project?.status;
+    if (
+      activeStatus !== "ingesting" &&
+      activeStatus !== "transcribing" &&
+      activeStatus !== "analyzing"
+    ) {
+      return;
+    }
+
+    setStageProgress((prev) => {
+      if (prev[activeStatus]) return prev;
+      return {
+        ...prev,
+        [activeStatus]: { percent: 12 },
+      };
+    });
+
+    const timer = setInterval(() => {
+      setStageProgress((prev) => {
+        const current = prev[activeStatus]?.percent ?? 12;
+        if (current >= 92) return prev;
+        const step = Math.max(1, Math.round((92 - current) * 0.1));
+        return {
+          ...prev,
+          [activeStatus]: {
+            percent: Math.min(92, current + step),
+            label: prev[activeStatus]?.label,
+          },
+        };
+      });
+    }, 2200);
+
+    return () => clearInterval(timer);
+  }, [project?.status]);
 
   const hasActiveWork =
     project !== null &&
@@ -1246,32 +1316,125 @@ export default function ProjectStudioPage() {
                   </div>
                 </div>
               ) : (
-                <div className="grid gap-3 sm:grid-cols-4">
-                  {PIPELINE_STAGES.map((stage, idx) => {
-                    const isDone =
-                      activeStageIndex > idx || project.status === "ready";
-                    const isCurrent = activeStageIndex === idx;
-                    return (
-                      <div
-                        key={stage.key}
-                        className={`flex items-center gap-3 rounded-xl border px-3.5 py-2.5 ${
-                          isCurrent
-                            ? "border-[#f2503f] bg-[#ececea] text-[#111111]"
-                            : isDone
-                              ? "border-[#deded9] bg-[#ececea] text-[#111111]"
-                              : "border-[#e3e3e1] bg-[#f5f5f3] text-[#9a9a98]"
-                        }`}
-                      >
-                        <Icon
-                          icon={stage.icon}
-                          className={`h-5 w-5 ${isCurrent ? "animate-pulse" : ""}`}
-                        />
-                        <span className="font-geist text-xs font-semibold">
-                          {stage.label}
-                        </span>
-                      </div>
+                <div>
+                  {(() => {
+                    const activeStage = PIPELINE_STAGES[activeStageIndex];
+                    const activePct =
+                      activeStage && activeStage.key !== "ready"
+                        ? stageProgress[activeStage.key]?.percent ?? 12
+                        : 100;
+                    const completedStages = Math.max(0, Math.min(3, activeStageIndex));
+                    const overallPercent = Math.min(
+                      99,
+                      Math.round(
+                        ((completedStages + activePct / 100) / 3) * 100,
+                      ),
                     );
-                  })}
+                    const activeLabel =
+                      (activeStage && stageProgress[activeStage.key]?.label) ||
+                      activeStage?.defaultHint ||
+                      "Processing video...";
+
+                    return (
+                      <>
+                        <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 text-xs">
+                            <span className="h-2 w-2 animate-pulse rounded-full bg-[#f2503f]" />
+                            <span className="font-semibold text-[#111111]">
+                              {activeStage?.label ?? "Processing"}
+                            </span>
+                            <span className="text-[#6f6f6d]">
+                              — {activeLabel}
+                            </span>
+                          </div>
+                          <span className="font-mono-tech text-xs font-bold text-[#f2503f]">
+                            {overallPercent}% overall
+                          </span>
+                        </div>
+
+                        <div className="grid gap-3 sm:grid-cols-4">
+                          {PIPELINE_STAGES.map((stage, idx) => {
+                            const isDone = activeStageIndex > idx;
+                            const isCurrent = activeStageIndex === idx;
+                            const stagePct = isDone
+                              ? 100
+                              : isCurrent
+                                ? stageProgress[stage.key]?.percent ?? 12
+                                : 0;
+                            const stageSubtext = isDone
+                              ? "Completed"
+                              : isCurrent
+                                ? stageProgress[stage.key]?.label ||
+                                  stage.defaultHint
+                                : "Waiting";
+
+                            return (
+                              <div
+                                key={stage.key}
+                                className={`flex flex-col gap-2 rounded-xl border px-3.5 py-3 transition-colors ${
+                                  isCurrent
+                                    ? "border-[#f2503f]/60 bg-[#ececea] text-[#111111]"
+                                    : isDone
+                                      ? "border-black/10 bg-[#ececea]/60 text-[#111111]"
+                                      : "border-black/10 bg-[#ececea]/40 text-[#9a9a98]"
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <div className="flex items-center gap-2">
+                                    <Icon
+                                      icon={
+                                        isDone
+                                          ? "solar:check-circle-bold"
+                                          : stage.icon
+                                      }
+                                      className={`h-4 w-4 shrink-0 ${
+                                        isDone
+                                          ? "text-emerald-600"
+                                          : isCurrent
+                                            ? "animate-pulse text-[#f2503f]"
+                                            : ""
+                                      }`}
+                                    />
+                                    <span className="font-geist text-xs font-semibold">
+                                      {stage.label}
+                                    </span>
+                                  </div>
+                                  <span
+                                    className={`font-mono-tech text-[10px] font-bold ${
+                                      isDone
+                                        ? "text-emerald-600"
+                                        : isCurrent
+                                          ? "text-[#f2503f]"
+                                          : "text-[#9a9a98]"
+                                    }`}
+                                  >
+                                    {isDone || isCurrent ? `${stagePct}%` : "—"}
+                                  </span>
+                                </div>
+
+                                <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/10">
+                                  <div
+                                    className={`h-full rounded-full transition-all duration-500 ${
+                                      isDone
+                                        ? "bg-emerald-500"
+                                        : isCurrent
+                                          ? "bg-[#f2503f]"
+                                          : "bg-transparent"
+                                    }`}
+                                    style={{ width: `${stagePct}%` }}
+                                  />
+                                </div>
+
+                                <p className="truncate text-[10px] text-[#6f6f6d]">
+                                  {stageSubtext}
+                                </p>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </>
+                    );
+                  })()}
                 </div>
               )}
             </div>

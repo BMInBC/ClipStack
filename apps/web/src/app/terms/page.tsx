@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { getImportConfig, PLAN_CONFIG } from "@clipstack/shared";
+import { ThemeToggle } from "@/components/ThemeToggle";
 
 export default function TermsPage() {
   const cfg = getImportConfig();
@@ -14,6 +15,7 @@ export default function TermsPage() {
           ClipStack<span className="text-[#111111]">.</span>
         </Link>
         <div className="flex items-center gap-4 text-sm text-[#6f6f6d]">
+          <ThemeToggle compact />
           <Link href="/report" className="hover:text-[#111111]">
             Report Content
           </Link>

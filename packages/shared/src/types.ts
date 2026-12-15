@@ -317,6 +317,8 @@ export type ProjectSseEvent =
       type: "project.status";
       projectId: string;
       status: ProjectStatus;
+      percent?: number;
+      stageLabel?: string;
       errorMessage?: string | null;
       timestamp: string;
     }

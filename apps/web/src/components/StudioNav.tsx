@@ -6,6 +6,7 @@ import { Icon } from "@iconify/react";
 import { getPlanConfig, isAdminEmail } from "@clipstack/shared";
 import { useAuth } from "./AuthProvider";
 import { LogoMark } from "./LogoMark";
+import { ThemeToggle } from "./ThemeToggle";
 
 const NAV_ITEMS = [
   { href: "/dashboard", label: "Dashboard", icon: "solar:widget-4-linear" },
@@ -64,6 +65,7 @@ export function StudioNav() {
         </div>
 
         <div className="flex items-center gap-2.5">
+          <ThemeToggle />
           {firebaseUser ? (
             <>
               {planSummary && (

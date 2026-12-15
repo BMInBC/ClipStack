@@ -1,5 +1,4 @@
-import dotenv from "dotenv";
-dotenv.config({ override: true });
+import "./env.js";
 import { Worker } from "bullmq";
 import {
   type AnalyzeJobPayload,

@@ -976,10 +976,26 @@ export async function processAnalyzeJob(
       throw new Error(`Transcript not found for project ${projectId}`);
     }
 
+    const emitAnalyzeProgress = async (
+      percent: number,
+      stageLabel: string,
+    ) => {
+      await publishProjectEvent({
+        type: "project.status",
+        projectId,
+        status: "analyzing",
+        percent,
+        stageLabel,
+        timestamp: new Date().toISOString(),
+      }).catch(() => {});
+    };
+
     const durationSec = Number.parseFloat(project.duration_sec ?? "0") || 60;
+    await emitAnalyzeProgress(15, "Verifying credits & transcript...");
     // Check balance and charge once per project BEFORE starting AI analysis
     await checkAndChargeProjectAnalysisCredits(projectId, durationSec);
 
+    await emitAnalyzeProgress(35, "Finding best clips & hooks...");
     const words = Array.isArray(transcript.words) ? transcript.words : [];
 
     let result: LlmAnalysisResult;
@@ -1397,6 +1413,7 @@ ${momentsListText}`;
       );
     }
 
+    await emitAnalyzeProgress(88, "Finalizing clips & edit timeline...");
     await syncProjectEditTimeline(projectId);
 
     await pool.query(
@@ -1408,6 +1425,8 @@ ${momentsListText}`;
       type: "project.status",
       projectId,
       status: "ready",
+      percent: 100,
+      stageLabel: "All clips ready",
       timestamp: new Date().toISOString(),
     });
   } catch (err) {

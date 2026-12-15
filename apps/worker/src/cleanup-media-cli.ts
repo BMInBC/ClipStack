@@ -1,5 +1,4 @@
-import dotenv from "dotenv";
-dotenv.config({ override: true });
+import "./env.js";
 import { pool } from "./db.js";
 import { processCleanupExpiredMediaJob } from "./processors/cleanup-media.js";
 

@@ -8,6 +8,14 @@ export const pool = new Pool({
     process.env.DATABASE_URL ||
     "postgresql://clipstack:clipstack@localhost:5432/clipstack",
   max: 10,
+  idleTimeoutMillis: 20_000,
+  connectionTimeoutMillis: 15_000,
+  keepAlive: true,
+  keepAliveInitialDelayMillis: 10_000,
+});
+
+pool.on("error", (err) => {
+  console.error("[worker:db] Idle Postgres client error:", err.message);
 });
 
 let workerSchemaPromise: Promise<void> | null = null;

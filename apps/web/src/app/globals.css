@@ -1450,3 +1450,186 @@ h4,
     scroll-behavior: auto;
   }
 }
+
+/* ---------- Dark Mode Theme Layer ---------- */
+html[data-theme="dark"] {
+  --bg: #0c0c0e;
+  --bg-2: #141417;
+  --ink: #f4f4f2;
+  --mute: #8e8e93;
+  --body: #a8a8ad;
+  --white: #16161a;
+  color-scheme: dark;
+}
+
+body {
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+html[data-theme="dark"] .glass-card {
+  background: #16161a;
+  border-color: rgba(255, 255, 255, 0.1);
+  box-shadow: 0 20px 40px rgba(0, 0, 0, 0.38);
+}
+
+html[data-theme="dark"] .glass-card-subtle {
+  background: rgba(22, 22, 26, 0.72);
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+html[data-theme="dark"] .btn-sea,
+html[data-theme="dark"] .btn-dark {
+  background: #f4f4f2;
+  color: #111111;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.42);
+}
+
+html[data-theme="dark"] .btn-sea:hover,
+html[data-theme="dark"] .btn-dark:hover {
+  background: #ffffff;
+}
+
+html[data-theme="dark"] .hairline-t {
+  border-top-color: rgba(255, 255, 255, 0.1);
+}
+
+html[data-theme="dark"] .hairline-b {
+  border-bottom-color: rgba(255, 255, 255, 0.1);
+}
+
+html[data-theme="dark"] .studio-scroll::-webkit-scrollbar-track {
+  background: #141417;
+}
+
+html[data-theme="dark"] .studio-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+/* Landing page dark overrides */
+html[data-theme="dark"] .lp-btn--dark {
+  background: #f4f4f2;
+  color: #111111;
+}
+
+html[data-theme="dark"] .lp-btn--light {
+  background: rgba(255, 255, 255, 0.1);
+  color: #f4f4f2;
+}
+
+html[data-theme="dark"] .lp-plan--dark .lp-btn--light {
+  background: #ffffff;
+  color: #111111;
+}
+
+html[data-theme="dark"] .lp-chip {
+  background: #1c1c22;
+  color: #f4f4f2;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+html[data-theme="dark"] .lp-plan--light {
+  background: #16161a;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: 0 20px 40px rgba(0, 0, 0, 0.4);
+}
+
+html[data-theme="dark"] .lp-plan--light .lp-plan__icon {
+  background: #f4f4f2;
+  color: #111111;
+}
+
+html[data-theme="dark"] .lp-plan--light .lp-plan__foot {
+  border-top-color: rgba(255, 255, 255, 0.1);
+}
+
+html[data-theme="dark"] .lp-wf-tabs,
+html[data-theme="dark"] .lp-steps li,
+html[data-theme="dark"] .lp-rows li,
+html[data-theme="dark"] .lp-rows li:last-child {
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+html[data-theme="dark"] .lp-loop__ghost {
+  color: rgba(255, 255, 255, 0.05);
+}
+
+html[data-theme="dark"] .lp-ticks li.is-off::before {
+  border-color: rgba(255, 255, 255, 0.28);
+  color: rgba(255, 255, 255, 0.55);
+}
+
+/* Studio Tailwind utility dark mappings */
+html[data-theme="dark"] .bg-\[\#ececea\] {
+  background-color: #0c0c0e !important;
+}
+
+html[data-theme="dark"] .bg-\[\#ececea\]\/90 {
+  background-color: rgba(12, 12, 14, 0.88) !important;
+}
+
+html[data-theme="dark"] .bg-\[\#ececea\]\/70,
+html[data-theme="dark"] .bg-\[\#ececea\]\/65,
+html[data-theme="dark"] .bg-\[\#ececea\]\/60,
+html[data-theme="dark"] .bg-\[\#ececea\]\/55,
+html[data-theme="dark"] .bg-\[\#ececea\]\/50,
+html[data-theme="dark"] .bg-\[\#ececea\]\/45,
+html[data-theme="dark"] .bg-\[\#ececea\]\/40 {
+  background-color: #1b1b21 !important;
+}
+
+html[data-theme="dark"] .bg-white {
+  background-color: #16161a !important;
+}
+
+html[data-theme="dark"] .bg-white\/80,
+html[data-theme="dark"] .bg-white\/75 {
+  background-color: rgba(22, 22, 26, 0.88) !important;
+}
+
+html[data-theme="dark"] .text-\[\#111111\] {
+  color: #f4f4f2 !important;
+}
+
+html[data-theme="dark"] .text-\[\#3a3a38\] {
+  color: #d4d4d8 !important;
+}
+
+html[data-theme="dark"] .text-\[\#6f6f6d\] {
+  color: #a1a1aa !important;
+}
+
+html[data-theme="dark"] .border-black\/10,
+html[data-theme="dark"] .border-black\/15,
+html[data-theme="dark"] .border-black\/8 {
+  border-color: rgba(255, 255, 255, 0.12) !important;
+}
+
+html[data-theme="dark"] .divide-black\/10 > :not([hidden]) ~ :not([hidden]) {
+  border-color: rgba(255, 255, 255, 0.1) !important;
+}
+
+html[data-theme="dark"] .hover\:bg-white:hover {
+  background-color: #202027 !important;
+}
+
+html[data-theme="dark"] .hover\:text-\[\#111111\]:hover {
+  color: #ffffff !important;
+}
+
+html[data-theme="dark"] .hover\:bg-black\/5:hover {
+  background-color: rgba(255, 255, 255, 0.08) !important;
+}
+
+html[data-theme="dark"] .hover\:bg-\[\#ececea\]\/40:hover {
+  background-color: rgba(255, 255, 255, 0.05) !important;
+}
+
+html[data-theme="dark"] .focus\:bg-white:focus {
+  background-color: #1f1f26 !important;
+}
+
+html[data-theme="dark"] input,
+html[data-theme="dark"] select,
+html[data-theme="dark"] textarea {
+  color: #f4f4f2;
+}
