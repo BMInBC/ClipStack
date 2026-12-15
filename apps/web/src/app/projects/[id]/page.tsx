@@ -30,6 +30,7 @@ import {
   type TeamRole,
   type WordToken,
 } from "@clipstack/shared";
+import { useAuth } from "@/components/AuthProvider";
 import { StudioNav } from "@/components/StudioNav";
 import { formatTimecode } from "@/lib/format";
 
@@ -179,13 +180,22 @@ export default function ProjectStudioPage() {
   } | null>(null);
   const lastSyncedClipIdRef = useRef<string | null>(null);
 
+  const { refreshSession } = useAuth();
+
   const loadProject = useCallback(async () => {
     try {
-      const res = await fetch(`/api/projects/${projectId}`, {
+      let res = await fetch(`/api/projects/${projectId}`, {
         cache: "no-store",
       });
+      if (res.status === 401) {
+        // Session cookie may have expired while the tab was open; refresh Firebase token and retry once.
+        await refreshSession();
+        res = await fetch(`/api/projects/${projectId}`, {
+          cache: "no-store",
+        });
+      }
       if (!res.ok) {
-        const err = (await res.json()) as { error?: string };
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(err.error || "Failed to load project");
       }
       const data = (await res.json()) as {
@@ -252,7 +262,7 @@ export default function ProjectStudioPage() {
     } finally {
       setLoading(false);
     }
-  }, [projectId]);
+  }, [projectId, refreshSession]);
 
   useEffect(() => {
     void loadProject();
@@ -1318,22 +1328,32 @@ export default function ProjectStudioPage() {
               ) : (
                 <div>
                   {(() => {
-                    const activeStage = PIPELINE_STAGES[activeStageIndex];
-                    const activePct =
-                      activeStage && activeStage.key !== "ready"
+                    const isPreIngest = activeStageIndex < 0;
+                    const activeStage = !isPreIngest
+                      ? PIPELINE_STAGES[activeStageIndex]
+                      : undefined;
+                    const activePct = isPreIngest
+                      ? 0
+                      : activeStage && activeStage.key !== "ready"
                         ? stageProgress[activeStage.key]?.percent ?? 12
                         : 100;
-                    const completedStages = Math.max(0, Math.min(3, activeStageIndex));
-                    const overallPercent = Math.min(
-                      99,
-                      Math.round(
-                        ((completedStages + activePct / 100) / 3) * 100,
-                      ),
+                    const completedStages = Math.max(
+                      0,
+                      Math.min(3, activeStageIndex),
                     );
-                    const activeLabel =
-                      (activeStage && stageProgress[activeStage.key]?.label) ||
-                      activeStage?.defaultHint ||
-                      "Processing video...";
+                    const overallPercent = isPreIngest
+                      ? 0
+                      : Math.min(
+                          99,
+                          Math.round(
+                            ((completedStages + activePct / 100) / 3) * 100,
+                          ),
+                        );
+                    const activeLabel = isPreIngest
+                      ? "Uploading source video..."
+                      : (activeStage && stageProgress[activeStage.key]?.label) ||
+                        activeStage?.defaultHint ||
+                        "Processing video...";
 
                     return (
                       <>

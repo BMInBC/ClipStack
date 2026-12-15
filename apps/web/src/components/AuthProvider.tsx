@@ -69,11 +69,14 @@ function isProtectedPath(pathname: string): boolean {
   );
 }
 
-async function syncServerSession(user: User): Promise<{
+async function syncServerSession(
+  user: User,
+  forceRefresh = false,
+): Promise<{
   user: ClipStackUserProfile | null;
   planSummary: ClientPlanSummary | null;
 }> {
-  const idToken = await user.getIdToken();
+  const idToken = await user.getIdToken(forceRefresh);
   const res = await fetch("/api/auth/session", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -103,6 +106,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(true);
 
   const refreshSession = useCallback(async () => {
+    const auth = getFirebaseAuth();
+    const current = auth.currentUser;
+    if (current) {
+      try {
+        const synced = await syncServerSession(current, true);
+        if (synced.user) setProfile(synced.user);
+        if (synced.planSummary) setPlanSummary(synced.planSummary);
+        return;
+      } catch (err) {
+        console.error("[AuthProvider] forced session refresh failed:", err);
+      }
+    }
     const res = await fetch("/api/auth/session", { cache: "no-store" });
     if (res.ok) {
       const data = (await res.json()) as {
@@ -128,7 +143,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (user) {
         setFirebaseUser(user);
         try {
-          const synced = await syncServerSession(user);
+          let synced: {
+            user: ClipStackUserProfile | null;
+            planSummary: ClientPlanSummary | null;
+          };
+          try {
+            synced = await syncServerSession(user, false);
+          } catch {
+            // Cached ID token may have just expired while the tab was idle; force-refresh once.
+            synced = await syncServerSession(user, true);
+          }
           if (active) {
             setProfile(synced.user);
             setPlanSummary(synced.planSummary);
@@ -147,18 +171,33 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
     });
 
-    // Proactively refresh the Firebase ID token every 50 minutes so long studio sessions don't expire.
-    const refreshInterval = setInterval(() => {
+    // Proactively refresh the Firebase ID token + server cookie every 45 minutes
+    // and whenever the user returns to a backgrounded tab.
+    const refreshCookie = () => {
       const current = auth.currentUser;
-      if (current) {
-        void current.getIdToken(true).catch(() => {});
+      if (!current) return;
+      void syncServerSession(current, true)
+        .then((synced) => {
+          if (!active) return;
+          if (synced.user) setProfile(synced.user);
+          if (synced.planSummary) setPlanSummary(synced.planSummary);
+        })
+        .catch(() => {});
+    };
+
+    const refreshInterval = setInterval(refreshCookie, 45 * 60 * 1000);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        refreshCookie();
       }
-    }, 50 * 60 * 1000);
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
 
     return () => {
       active = false;
       unsubscribe();
       clearInterval(refreshInterval);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, []);
 
