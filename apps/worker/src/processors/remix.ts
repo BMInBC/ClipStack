@@ -109,7 +109,8 @@ export async function processRemixJob(payload: RemixJobPayload): Promise<void> {
       const sharedClipRules = `Rules:
 - ${buildModeInstructions(mode)}
 - For individual-topic mixes and standalone clips, cut off spoken point/step/list numbers (e.g., "Here's the first one", "The second point is", "Now here's number three", "Number five is", "Step 4", "That's number one"). Start start_sec immediately after the numbering phrase on the substantive point itself (e.g., "Get serious", "Get smart", "You've got to get going", "Get away").
-- No micro-cuts or overlapping cuts: every segment in segments MUST be a complete thought of at least 4 seconds (avoid 1-2 second fragments like "Get serious." alone; include its immediate follow-up explanation), MUST NOT overlap any other segment in the same clip, and MUST end on a completed sentence (never on a dangling word like "you've" or "One").
+- IDEA COMPLETENESS & UNPUNCTUATED TRANSCRIPT WARNING: The transcript may have missing periods and arbitrary line breaks. Read the actual spoken words across line breaks — NEVER start or end a clip or cut mid-sentence, mid-clause, mid-story, or mid-list (if a speaker introduces 3 points or an analogy, include the complete explanation and payoff, or pick one complete point from start to finish).
+- No micro-cuts or overlapping cuts: every segment in segments MUST be a complete thought of at least 5 seconds (typically 6 to 28 seconds), MUST NOT overlap any other segment in the same clip, and MUST end on a completed sentence/thought (never on a dangling word like "not", "you've", or "had").
 - Every start_sec and end_sec MUST come strictly from the provided transcript timestamps. Never invent timestamps beyond the transcript.
 - Keep segments in chronological or intentional narrative order without duplicating the exact same lines.`;
 
@@ -177,7 +178,7 @@ Return ONLY valid JSON matching this exact shape:
 Rules:
 - Find 3 to 6 standout non-overlapping moments in THIS section relevant to the creator's remix prompt (or fewer if this section has less relevant material).
 - Exclude spoken point/step/list numbers from start_sec so each moment opens cleanly on the substantive idea.
-- Each moment MUST be a complete thought of at least 4 seconds, ending on a complete sentence without dangling words.
+- Each moment MUST be a complete, self-contained thought of 6 to 28 seconds with its full payoff — read across missing periods and line breaks so you NEVER cut off mid-sentence, mid-clause, or mid-analogy.
 - Every start_sec and end_sec MUST come strictly from the provided transcript timestamps.`;
 
         const allMoments: Array<{

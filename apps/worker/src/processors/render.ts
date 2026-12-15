@@ -386,14 +386,29 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
         );
       }
 
-      args.push(
-        "-filter_complex",
-        filterParts.join(";"),
-        "-map",
-        "[vout]",
-        "-map",
-        "0:a?",
-      );
+      if (segDur > 0.15) {
+        const fadeOutStart = Math.max(0.03, segDur - 0.06).toFixed(3);
+        filterParts.push(
+          `[0:a]afade=t=in:st=0:d=0.03,afade=t=out:st=${fadeOutStart}:d=0.06[aout]`,
+        );
+        args.push(
+          "-filter_complex",
+          filterParts.join(";"),
+          "-map",
+          "[vout]",
+          "-map",
+          "[aout]",
+        );
+      } else {
+        args.push(
+          "-filter_complex",
+          filterParts.join(";"),
+          "-map",
+          "[vout]",
+          "-map",
+          "0:a?",
+        );
+      }
     } else {
       args.push("-i", sourcePath);
       if (hasLogoOverlay) {
@@ -410,10 +425,10 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
         filterParts.push(
           `[0:v]trim=start=${s}:end=${e},setpts=PTS-STARTPTS[v${idx}]`,
         );
-        if (segDur > 0.1) {
-          const fadeOutStart = Math.max(0.02, segDur - 0.02).toFixed(3);
+        if (segDur > 0.15) {
+          const fadeOutStart = Math.max(0.03, segDur - 0.055).toFixed(3);
           filterParts.push(
-            `[0:a]atrim=start=${s}:end=${e},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.02,afade=t=out:st=${fadeOutStart}:d=0.02[a${idx}]`,
+            `[0:a]atrim=start=${s}:end=${e},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.03,afade=t=out:st=${fadeOutStart}:d=0.055[a${idx}]`,
           );
         } else {
           filterParts.push(

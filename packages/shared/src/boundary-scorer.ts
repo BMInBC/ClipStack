@@ -33,6 +33,28 @@ const UNBOUND_PRONOUN_STARTERS = new Set([
   "hers",
 ]);
 
+const MID_CLAUSE_PARTICLE_STARTERS = new Set([
+  "out",
+  "up",
+  "down",
+  "off",
+  "in",
+  "on",
+  "at",
+  "to",
+  "of",
+  "for",
+  "with",
+  "from",
+  "by",
+  "as",
+  "than",
+  "which",
+  "who",
+  "whom",
+  "whose",
+]);
+
 const INCOMPLETE_ENDINGS = new Set([
   "and",
   "or",
@@ -63,6 +85,45 @@ const INCOMPLETE_ENDINGS = new Set([
   "into",
   "about",
   "like",
+  "not",
+  "no",
+  "never",
+  "very",
+  "really",
+  "just",
+  "still",
+  "already",
+  "even",
+  "every",
+  "each",
+  "any",
+  "some",
+  "my",
+  "your",
+  "his",
+  "her",
+  "our",
+  "their",
+  "this",
+  "these",
+  "those",
+  "what",
+  "where",
+  "why",
+  "how",
+  "than",
+  "then",
+  "put",
+  "get",
+  "make",
+  "take",
+  "give",
+  "say",
+  "said",
+  "tell",
+  "told",
+  "think",
+  "know",
   "is",
   "are",
   "was",
@@ -132,7 +193,9 @@ export function scoreBoundaryCandidate(
     if (prevTerminal) {
       startScore += 30;
     } else if (gapBefore >= 0.45) {
-      startScore += 20;
+      startScore += 22;
+    } else if (gapBefore >= 0.28) {
+      startScore += 10;
     } else {
       startScore -= 25;
       penalties.push("start_mid_sentence");
@@ -142,6 +205,9 @@ export function scoreBoundaryCandidate(
       if (MID_THOUGHT_STARTERS.has(firstNorm)) {
         startScore -= 35;
         penalties.push(`start_mid_thought_connector:${firstNorm}`);
+      } else if (MID_CLAUSE_PARTICLE_STARTERS.has(firstNorm)) {
+        startScore -= 36;
+        penalties.push(`start_mid_clause_particle:${firstNorm}`);
       } else if (UNBOUND_PRONOUN_STARTERS.has(firstNorm)) {
         startScore -= 28;
         penalties.push(`start_unbound_pronoun:${firstNorm}`);
@@ -151,8 +217,13 @@ export function scoreBoundaryCandidate(
     startScore += 25;
   }
 
-  // Even after a terminal punctuation mark, avoid weak connector/pronoun openings when better start nearby
-  if (MID_THOUGHT_STARTERS.has(firstNorm)) {
+  // Even after a terminal punctuation mark, avoid weak connector/particle/pronoun openings when better start nearby
+  if (MID_CLAUSE_PARTICLE_STARTERS.has(firstNorm)) {
+    startScore -= 24;
+    if (!penalties.some((p) => p.startsWith("start_mid_clause_particle"))) {
+      penalties.push(`start_mid_clause_particle:${firstNorm}`);
+    }
+  } else if (MID_THOUGHT_STARTERS.has(firstNorm)) {
     startScore -= 12;
     if (!penalties.some((p) => p.startsWith("start_mid_thought"))) {
       penalties.push(`start_weak_connector:${firstNorm}`);
@@ -174,8 +245,10 @@ export function scoreBoundaryCandidate(
     endScore += 35;
   } else if (nextWord) {
     const gapAfter = nextWord.s - lastWord.e;
-    if (gapAfter >= 0.5) {
-      endScore += 20;
+    if (gapAfter >= 0.48) {
+      endScore += 22;
+    } else if (gapAfter >= 0.28) {
+      endScore += 10;
     } else {
       endScore -= 25;
       penalties.push("end_before_thought_finished");
@@ -212,7 +285,12 @@ export function refineClipBoundaries(
   words: WordToken[],
   rawStartIdx: number,
   rawEndIdx: number,
-  options?: { searchRadiusWords?: number; minDurationSec?: number },
+  options?: {
+    searchRadiusWords?: number;
+    minDurationSec?: number;
+    leadPadSec?: number;
+    tailPadSec?: number;
+  },
 ): RefinedBoundaryResult {
   if (words.length === 0) {
     return {
@@ -261,8 +339,29 @@ export function refineClipBoundaries(
     }
   }
 
-  const startSec = Number(words[bestStart]!.s.toFixed(3));
-  const endSec = Number(Math.max(startSec + 0.5, words[bestEnd]!.e).toFixed(3));
+  const leadPadSec = Math.max(0, options?.leadPadSec ?? 0);
+  const tailPadSec = Math.max(0, options?.tailPadSec ?? 0);
+
+  let rawStartSec = words[bestStart]!.s;
+  if (leadPadSec > 0) {
+    const prevWord = bestStart > 0 ? words[bestStart - 1]! : null;
+    const minAllowedStart = prevWord
+      ? Math.min(rawStartSec, prevWord.e + 0.02)
+      : 0;
+    rawStartSec = Math.max(minAllowedStart, rawStartSec - leadPadSec);
+  }
+
+  let rawEndSec = words[bestEnd]!.e;
+  if (tailPadSec > 0) {
+    const nextWord = bestEnd < words.length - 1 ? words[bestEnd + 1]! : null;
+    const maxAllowedEnd = nextWord
+      ? Math.max(rawEndSec, nextWord.s - 0.04)
+      : rawEndSec + tailPadSec;
+    rawEndSec = Math.min(maxAllowedEnd, rawEndSec + tailPadSec);
+  }
+
+  const startSec = Number(Math.max(0, rawStartSec).toFixed(3));
+  const endSec = Number(Math.max(startSec + 0.5, rawEndSec).toFixed(3));
 
   return {
     startIdx: bestStart,

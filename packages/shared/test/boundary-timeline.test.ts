@@ -54,6 +54,35 @@ describe("Clean Clip Boundary Scorer", () => {
     assert.equal(refined.startMs, 2000);
     assert.equal(refined.endMs, 4100);
   });
+
+  it("penalizes mid-clause particle starts ('out') and 'not' endings, and applies clamped acoustic padding", () => {
+    const unpunctuated: WordToken[] = [
+      { w: "used", s: 0.6, e: 0.8 },
+      { w: "to", s: 0.82, e: 0.98 },
+      { w: "put", s: 1.0, e: 1.2 },
+      { w: "out", s: 1.22, e: 1.4 },
+      { w: "Always", s: 2.0, e: 2.4 },
+      { w: "act", s: 2.42, e: 2.7 },
+      { w: "not", s: 2.72, e: 2.95 },
+      { w: "desperate", s: 2.97, e: 3.45 },
+      { w: "Next", s: 4.1, e: 4.4 },
+    ];
+
+    const bad = scoreBoundaryCandidate(unpunctuated, 3, 6); // starts "out", ends "not"
+    assert.ok(bad.penalties.some((p) => p.includes("start_mid_clause_particle")));
+    assert.ok(bad.penalties.some((p) => p.includes("end_dangling_word:not")));
+
+    const refined = refineClipBoundaries(unpunctuated, 3, 6, {
+      searchRadiusWords: 2,
+      minDurationSec: 0.8,
+      leadPadSec: 0.06,
+      tailPadSec: 0.22,
+    });
+    assert.equal(refined.startIdx, 4); // snapped past "out" to "Always"
+    assert.equal(refined.endIdx, 7); // snapped past "not" to "desperate"
+    assert.equal(refined.startSec, 1.94); // 2.0 - 0.06
+    assert.equal(refined.endSec, 3.67); // 3.45 + 0.22 (well before "Next" at 4.1)
+  });
 });
 
 describe("Unified EditTimeline JSON & Brand Kit Style Resolution", () => {

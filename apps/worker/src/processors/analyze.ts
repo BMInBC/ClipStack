@@ -646,7 +646,7 @@ export function snapToWordBoundaries(
   words: WordToken[],
   rawStart: number,
   rawEnd: number,
-  options?: { stripListNumbers?: boolean },
+  options?: { stripListNumbers?: boolean; searchRadiusWords?: number },
 ): { startSec: number; endSec: number } {
   if (words.length === 0) {
     return {
@@ -662,8 +662,10 @@ export function snapToWordBoundaries(
   endIdx = trimDanglingTrailingWords(words, startIdx, endIdx);
 
   const refined = refineClipBoundaries(words, startIdx, endIdx, {
-    searchRadiusWords: 5,
+    searchRadiusWords: options?.searchRadiusWords ?? 12,
     minDurationSec: 1.5,
+    leadPadSec: 0.06,
+    tailPadSec: 0.22,
   });
 
   return {
@@ -1040,7 +1042,9 @@ Analyze the timestamped transcript and return ONLY valid JSON matching this exac
 }
 
 Rules:
-- Propose 5 to 8 self-contained clips (or fewer if the video is shorter than 2 minutes) targeting 25 to 75 seconds each.
+- Propose 5 to 8 self-contained clips (or fewer if the video is shorter than 2 minutes) targeting 30 to 90 seconds each (extend up to 120 seconds when needed to finish a complete explanation).
+- IDEA COMPLETENESS IS MANDATORY: NEVER cut off mid-story, mid-analogy, or mid-list. If the speaker introduces a multi-point framework (e.g., "3 things", "2 steps") or starts an example/story (e.g., "do you know what X said..."), the clip MUST include the FULL explanation and payoff of EVERY mentioned point. If a full multi-point list is too long for one clip, focus on ONE complete point from start to payoff instead of naming all 3 and cutting off the last one.
+- UNPUNCTUATED TRANSCRIPT WARNING: The transcript may have missing periods and arbitrary line breaks. Read the actual spoken words across line breaks — NEVER start or end a clip in the middle of a sentence or clause (for example, never start on a preposition/particle like "out so much..." and never end on an unfinished clause like "not", "because every idea he had", or "to maximize").
 - Exclude spoken list/outline number lead-ins (e.g., "Here's the first one", "The second point is", "Now here's number three", "Number five is", "That's number one") so every standalone clip opens cleanly on the actual insight/advice.
 - Start and end every clip on complete spoken sentences without mid-thought openers ("and", "so", "but", unbound pronouns) or dangling trailing words.
 - Every start_sec and end_sec MUST come from the provided transcript timestamps. Never invent timestamps beyond the transcript.
@@ -1081,9 +1085,11 @@ Return ONLY valid JSON matching this exact shape:
 
 Rules:
 - Generate 2 to 4 stitched multi-segment highlight clips under the creator's editorial lens.
-- EVERY clip MUST combine 2 to 5 separate non-contiguous timestamp entries in "segments" pulled from across the transcript into one cohesive 25 to 75 second highlight. Never return a 1-segment clip.
+- EVERY clip MUST combine 2 to 5 separate non-contiguous timestamp entries in "segments" pulled from across the transcript into one cohesive 30 to 90 second highlight. Never return a 1-segment clip.
+- COMPLETE THOUGHT PER CUT: Every individual segment MUST be a complete, grammatically finished thought (typically 6 to 28 seconds) with its full payoff — NEVER cut off mid-sentence, mid-analogy, or right before the speaker finishes explaining a point.
+- UNPUNCTUATED TRANSCRIPT WARNING: Read the actual spoken words across line breaks (periods may be missing). Never start a cut mid-phrase (e.g. "out so much...") and never end mid-clause (e.g. "not", "because every idea he had").
 - Exclude spoken point/step/list numbers from the start of segments so each cut opens cleanly on the core point.
-- Every segment MUST be at least 4 seconds, end on a completed sentence, and NOT overlap any other segment in the same clip.
+- Every segment MUST be at least 5 seconds, end on a completed sentence/thought, and NOT overlap any other segment in the same clip.
 - Every start_sec and end_sec MUST come strictly from the provided transcript timestamps.`;
 
           const autoRemixUserPrompt = `Project Title: ${project.title}
@@ -1154,8 +1160,10 @@ Analyze this transcript section and return ONLY valid JSON matching this exact s
 }
 
 Rules:
-- clips: Propose 2 to 4 best self-contained clips from THIS section targeting 25 to 75 seconds each.
-- remix_moments: Extract 3 to 5 punchy non-overlapping 4 to 18 second moments from THIS section suitable for stitching into multi-cut highlight remixes.
+- clips: Propose 2 to 4 best self-contained clips from THIS section targeting 30 to 90 seconds each (extend up to 120 seconds if needed to finish explaining every point mentioned in the clip).
+- remix_moments: Extract 3 to 5 punchy non-overlapping 6 to 28 second moments from THIS section suitable for stitching into multi-cut highlight remixes. Each moment MUST be a complete, self-contained spoken thought with its full payoff — never a half-sentence or unfinished analogy.
+- IDEA COMPLETENESS IS MANDATORY: Never name 3 points and cut off before explaining the 3rd, and never start an analogy/story and cut off before the punchline. Either include the complete explanation of all mentioned points OR pick one complete point from start to payoff.
+- UNPUNCTUATED TRANSCRIPT WARNING: The transcript may have missing periods and arbitrary line breaks. Read the actual spoken words across line breaks — NEVER start or end mid-sentence or mid-clause.
 - Exclude spoken list/outline number lead-ins (e.g., "Here's the first one", "The second point is", "Now here's number three", "Number five is", "That's number one") so every clip and moment opens cleanly on the actual insight.
 - Start and end every clip and moment on complete spoken sentences without dangling trailing words.
 - Every start_sec and end_sec MUST come strictly from the provided transcript timestamps.`;
@@ -1280,8 +1288,8 @@ Return ONLY valid JSON matching this exact shape:
 }
 
 Rules:
-- Assemble 3 to 4 cohesive 25 to 75 second stitched remix clips under the creator's editorial lens.
-- EVERY clip MUST combine 2 to 5 separate non-contiguous entries in "segments" from different parts of the video. Never return a 1-segment clip.
+- Assemble 3 to 4 cohesive 30 to 90 second stitched remix clips under the creator's editorial lens.
+- EVERY clip MUST combine 2 to 5 separate non-contiguous entries in "segments" from different parts of the video that flow smoothly as complete thoughts from hook to payoff. Never return a 1-segment clip.
 - You MUST use exact start_sec and end_sec ranges from the Extracted Moments list below.`;
 
             const momentsListText = allRemixMoments
