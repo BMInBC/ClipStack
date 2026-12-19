@@ -14,6 +14,7 @@ import { pool } from "../db.js";
 import { publishProjectEvent } from "../redis.js";
 import {
   buildClipViralityScore,
+  buildSnappedMomentExcerpt,
   createGroqCompletionWithRetry,
   extractJsonObject,
   snapSegmentsToWordBoundaries,
@@ -52,11 +53,11 @@ function buildModeInstructions(mode: RemixMode): string {
       return `Generate 3 to 6 contiguous single-range clips matching the creator's prompt.
 Each clip should have a single item in "segments": [{ "start_sec": ..., "end_sec": ... }] lasting 20 to 75 seconds.`;
     case "both":
-      return `Generate 3 to 5 clips matching the creator's prompt: include both stitched multi-segment compilation clips (2 to 5 non-contiguous moments combined) AND standout single-moment clips.`;
+      return `Generate 3 to 5 clips matching the creator's prompt: include both stitched multi-segment compilation clips (2 to 4 non-contiguous moments combined) AND standout single-moment clips.`;
     case "mix":
     default:
       return `Generate 3 to 5 stitched multi-segment highlight/compilation clips matching the creator's prompt.
-EVERY clip MUST have at least 2 (and up to 5) separate non-contiguous entries in "segments" ("segments": [{ "start_sec": ..., "end_sec": ... }, ...]) pulled from across the transcript into one cohesive 25 to 75 second story or summary. Never return a 1-segment clip in mix mode.`;
+EVERY clip MUST have 2 to 4 separate non-contiguous entries in "segments" ("segments": [{ "start_sec": ..., "end_sec": ... }, ...]) pulled from across the transcript into one cohesive 35 to 95 second story or summary. Never return a 1-segment clip in mix mode.`;
   }
 }
 
@@ -109,10 +110,11 @@ export async function processRemixJob(payload: RemixJobPayload): Promise<void> {
       const sharedClipRules = `Rules:
 - ${buildModeInstructions(mode)}
 - For individual-topic mixes and standalone clips, cut off spoken point/step/list numbers (e.g., "Here's the first one", "The second point is", "Now here's number three", "Number five is", "Step 4", "That's number one"). Start start_sec immediately after the numbering phrase on the substantive point itself (e.g., "Get serious", "Get smart", "You've got to get going", "Get away").
-- IDEA COMPLETENESS & UNPUNCTUATED TRANSCRIPT WARNING: The transcript may have missing periods and arbitrary line breaks. Read the actual spoken words across line breaks — NEVER start or end a clip or cut mid-sentence, mid-clause, mid-story, or mid-list (if a speaker introduces 3 points or an analogy, include the complete explanation and payoff, or pick one complete point from start to finish).
-- No micro-cuts or overlapping cuts: every segment in segments MUST be a complete thought of at least 5 seconds (typically 6 to 28 seconds), MUST NOT overlap any other segment in the same clip, and MUST end on a completed sentence/thought (never on a dangling word like "not", "you've", or "had").
-- Every start_sec and end_sec MUST come strictly from the provided transcript timestamps. Never invent timestamps beyond the transcript.
-- Keep segments in chronological or intentional narrative order without duplicating the exact same lines.`;
+- COMPLETE CONTEXT & SOLID POINT PER CUT: Every individual segment MUST be a self-contained thought (10 to 40 seconds) with enough context to stand on its own AND finish a solid point BEFORE moving to the next cut. Never jump to the next cut while an explanation is unfinished, and ensure the FINAL segment ends on a decisive, satisfying conclusion.
+- UNPUNCTUATED TRANSCRIPT WARNING: The transcript may have missing periods and arbitrary line breaks. Read the actual spoken words across line breaks — NEVER start or end a clip or cut mid-sentence or mid-clause (never end on "not", "as a result", "you've", or "had").
+- No micro-cuts or overlapping cuts: every segment in segments MUST be at least 8 seconds, MUST NOT overlap any other segment in the same clip, and MUST end on a completed sentence/thought.
+- Every start_sec and end_sec MUST come strictly from the provided transcript timestamps, and every segment MUST include exact verbatim "start_phrase" (first 4-6 words) and "end_phrase" (last 4-6 words) copied from the transcript so cuts snap to the exact spoken word. Never invent timestamps beyond the transcript.
+- Keep segments in logical/chronological narrative progression without abrupt backwards jumps or duplicating the exact same lines.`;
 
       if (chunks.length <= 1) {
         const timestampedTranscript = chunks[0] ?? "";
@@ -157,6 +159,8 @@ ${timestampedTranscript}`;
                 quote_summary: z.string().trim().min(1).max(320),
                 start_sec: z.number().nonnegative(),
                 end_sec: z.number().positive(),
+                start_phrase: z.string().trim().max(200).optional(),
+                end_phrase: z.string().trim().max(200).optional(),
               }),
             )
             .default([]),
@@ -170,22 +174,27 @@ Return ONLY valid JSON matching this exact shape:
       "label": "Short topic label",
       "quote_summary": "Concise summary of what is said in this moment",
       "start_sec": 12.4,
-      "end_sec": 28.6
+      "end_sec": 28.6,
+      "start_phrase": "exact first 4 to 6 words",
+      "end_phrase": "exact last 4 to 6 words"
     }
   ]
 }
 
 Rules:
-- Find 3 to 6 standout non-overlapping moments in THIS section relevant to the creator's remix prompt (or fewer if this section has less relevant material).
+- Find 3 to 5 complete-idea, non-overlapping moments in THIS section relevant to the creator's remix prompt (or fewer if this section has less relevant material).
 - Exclude spoken point/step/list numbers from start_sec so each moment opens cleanly on the substantive idea.
-- Each moment MUST be a complete, self-contained thought of 6 to 28 seconds with its full payoff — read across missing periods and line breaks so you NEVER cut off mid-sentence, mid-clause, or mid-analogy.
-- Every start_sec and end_sec MUST come strictly from the provided transcript timestamps.`;
+- Each moment MUST be a self-contained thought of 10 to 40 seconds with both its setup context AND a solid finished point/payoff — read across missing periods and line breaks so you NEVER cut off mid-sentence, mid-clause, or mid-analogy.
+- Every start_sec and end_sec MUST come strictly from the provided transcript timestamps, and every moment MUST include verbatim "start_phrase" and "end_phrase".`;
 
         const allMoments: Array<{
           label: string;
           quote_summary: string;
           start_sec: number;
           end_sec: number;
+          start_phrase?: string;
+          end_phrase?: string;
+          excerpt?: string;
         }> = [];
 
         for (let idx = 0; idx < chunks.length; idx++) {
@@ -206,8 +215,25 @@ ${chunks[idx]!}`;
             extractJsonObject(chunkContent),
           );
           for (const m of parsedChunk.moments) {
-            if (m.end_sec - m.start_sec >= 3.5) {
-              allMoments.push(m);
+            if (m.end_sec - m.start_sec >= 6.0) {
+              const snappedMoment = buildSnappedMomentExcerpt(
+                words,
+                m.start_sec,
+                m.end_sec,
+                {
+                  stripListNumbers: true,
+                  startPhrase: m.start_phrase,
+                  endPhrase: m.end_phrase,
+                },
+              );
+              if (snappedMoment.endSec - snappedMoment.startSec >= 6.0) {
+                allMoments.push({
+                  ...m,
+                  start_sec: snappedMoment.startSec,
+                  end_sec: snappedMoment.endSec,
+                  excerpt: snappedMoment.excerpt,
+                });
+              }
             }
           }
         }
@@ -234,12 +260,13 @@ Return ONLY valid JSON matching this exact shape:
 }
 
 ${sharedClipRules}
+- Read the verbatim "Excerpt" of each candidate below carefully before choosing. Only stitch moments whose context is clear on its own, whose idea finishes completely before the next cut, and whose FINAL segment delivers a solid concluding point.
 - You MUST use exact start_sec and end_sec ranges from the Extracted Moments list below (do not invent or modify timestamps).`;
 
         const momentsListText = allMoments
           .map(
             (m, i) =>
-              `[${i + 1}] (${m.start_sec.toFixed(2)} - ${m.end_sec.toFixed(2)}) ${m.label}: ${m.quote_summary}`,
+              `[${i + 1}] (${m.start_sec.toFixed(2)} - ${m.end_sec.toFixed(2)}) ${m.label}: ${m.quote_summary}${m.excerpt ? `\n    Excerpt: "${m.excerpt}"` : ""}`,
           )
           .join("\n");
 
@@ -255,7 +282,28 @@ ${momentsListText}`;
           systemPrompt: reduceSystemPrompt,
           userPrompt: reduceUserPrompt,
         });
-        result = llmRemixResultSchema.parse(extractJsonObject(reduceContent));
+        const parsedReduce = llmRemixResultSchema.parse(
+          extractJsonObject(reduceContent),
+        );
+        result = {
+          clips: parsedReduce.clips.map((rc) => ({
+            ...rc,
+            segments: rc.segments?.map((seg) => {
+              const match = allMoments.find(
+                (m) =>
+                  Math.abs(m.start_sec - seg.start_sec) <= 1.5 &&
+                  Math.abs(m.end_sec - seg.end_sec) <= 1.5,
+              );
+              return match
+                ? {
+                    ...seg,
+                    start_phrase: seg.start_phrase ?? match.start_phrase,
+                    end_phrase: seg.end_phrase ?? match.end_phrase,
+                  }
+                : seg;
+            }),
+          })),
+        };
       }
     }
 

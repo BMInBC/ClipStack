@@ -6,11 +6,14 @@ import {
   type ClipEditData,
   type ClipSegment,
   type ClipViralityScore,
+  computePaddedTimesFromIndices,
+  expandToCompleteSentenceBounds,
   type LayoutMode,
   type LlmAnalysisResult,
   llmAnalysisResultSchema,
   type LlmRemixResult,
   llmRemixResultSchema,
+  locatePhraseInWords,
   normalizeClipEditData,
   type ProjectLens,
   refineClipBoundaries,
@@ -411,17 +414,17 @@ export function groupWordsIntoTimestampedSentences(words: WordToken[]): string {
     const endsSentence = /[.!?]$/.test(token.w);
     const pauseGap = nextToken ? nextToken.s - token.e : 0;
     const hasMajorPause = pauseGap >= 0.7;
-    const hasPause = pauseGap >= 0.35;
+    const hasPause = pauseGap >= 0.5;
     const hasClausePunct = /[,;:]$/.test(token.w);
     const isHangingStarter = HANGING_STARTER_WORDS.has(normalizeToken(token.w));
 
     const shouldBreak =
-      endsSentence && (current.length >= 10 || pauseGap >= 0.6) ||
+      (endsSentence && (current.length >= 10 || pauseGap >= 0.5)) ||
       hasMajorPause ||
-      (hasPause && current.length >= 8) ||
-      (hasClausePunct && current.length >= 14) ||
-      (current.length >= 22 && !isHangingStarter) ||
-      current.length >= 26;
+      (hasPause && current.length >= 12) ||
+      (hasClausePunct && current.length >= 24) ||
+      (current.length >= 44 && !isHangingStarter) ||
+      current.length >= 50;
 
     if (shouldBreak && current.length > 0) {
       const first = current[0]!;
@@ -642,11 +645,91 @@ function findBestWordRange(
   return { startIdx: bestStartIdx, endIdx: bestEndIdx };
 }
 
+export interface SnapSegmentInput extends ClipSegment {
+  start_phrase?: string;
+  end_phrase?: string;
+}
+
+export function snapToWordIndices(
+  words: WordToken[],
+  rawStart: number,
+  rawEnd: number,
+  options?: {
+    stripListNumbers?: boolean;
+    searchRadiusWords?: number;
+    startPhrase?: string;
+    endPhrase?: string;
+  },
+): { startIdx: number; endIdx: number } {
+  if (words.length === 0) {
+    return { startIdx: 0, endIdx: 0 };
+  }
+
+  let { startIdx, endIdx } = findBestWordRange(words, rawStart, rawEnd);
+
+  const matchedStart = locatePhraseInWords(
+    words,
+    options?.startPhrase,
+    rawStart,
+    "start",
+    35,
+  );
+  const matchedEnd = locatePhraseInWords(
+    words,
+    options?.endPhrase,
+    rawEnd,
+    "end",
+    35,
+  );
+
+  if (matchedStart !== null) {
+    startIdx = matchedStart;
+  }
+  if (matchedEnd !== null && matchedEnd >= startIdx) {
+    endIdx = matchedEnd;
+  }
+
+  if (options?.stripListNumbers) {
+    startIdx = stripLeadingListNumber(words, startIdx, endIdx);
+  }
+  endIdx = trimDanglingTrailingWords(words, startIdx, endIdx);
+
+  // When both start_phrase and end_phrase matched verbatim in words[], preserve the
+  // anchor window unless expandToCompleteSentenceBounds detects a mid-clause cut.
+  const bothPhrasesMatched =
+    matchedStart !== null && matchedEnd !== null && matchedEnd >= matchedStart;
+  const refined = refineClipBoundaries(words, startIdx, endIdx, {
+    searchRadiusWords: bothPhrasesMatched
+      ? 0
+      : (options?.searchRadiusWords ?? 12),
+    minDurationSec: 1.5,
+  });
+
+  const expanded = expandToCompleteSentenceBounds(
+    words,
+    refined.startIdx,
+    refined.endIdx,
+    { maxBackWords: 26, maxForwardWords: 32 },
+  );
+
+  return {
+    startIdx: expanded.startIdx,
+    endIdx: trimDanglingTrailingWords(words, expanded.startIdx, expanded.endIdx),
+  };
+}
+
 export function snapToWordBoundaries(
   words: WordToken[],
   rawStart: number,
   rawEnd: number,
-  options?: { stripListNumbers?: boolean; searchRadiusWords?: number },
+  options?: {
+    stripListNumbers?: boolean;
+    searchRadiusWords?: number;
+    startPhrase?: string;
+    endPhrase?: string;
+    leadPadSec?: number;
+    tailPadSec?: number;
+  },
 ): { startSec: number; endSec: number } {
   if (words.length === 0) {
     return {
@@ -655,40 +738,103 @@ export function snapToWordBoundaries(
     };
   }
 
-  let { startIdx, endIdx } = findBestWordRange(words, rawStart, rawEnd);
-  if (options?.stripListNumbers) {
-    startIdx = stripLeadingListNumber(words, startIdx, endIdx);
-  }
-  endIdx = trimDanglingTrailingWords(words, startIdx, endIdx);
-
-  const refined = refineClipBoundaries(words, startIdx, endIdx, {
-    searchRadiusWords: options?.searchRadiusWords ?? 12,
-    minDurationSec: 1.5,
-    leadPadSec: 0.06,
-    tailPadSec: 0.22,
+  const { startIdx, endIdx } = snapToWordIndices(
+    words,
+    rawStart,
+    rawEnd,
+    options,
+  );
+  const times = computePaddedTimesFromIndices(words, startIdx, endIdx, {
+    leadPadSec: options?.leadPadSec ?? 0.05,
+    tailPadSec: options?.tailPadSec ?? 0.14,
   });
 
   return {
-    startSec: refined.startSec,
-    endSec: refined.endSec,
+    startSec: times.startSec,
+    endSec: times.endSec,
+  };
+}
+
+export function buildSnappedMomentExcerpt(
+  words: WordToken[],
+  rawStart: number,
+  rawEnd: number,
+  options?: { startPhrase?: string; endPhrase?: string; stripListNumbers?: boolean },
+): { startSec: number; endSec: number; excerpt: string } {
+  if (words.length === 0) {
+    return { startSec: rawStart, endSec: rawEnd, excerpt: "" };
+  }
+  const { startIdx, endIdx } = snapToWordIndices(words, rawStart, rawEnd, {
+    stripListNumbers: options?.stripListNumbers ?? true,
+    startPhrase: options?.startPhrase,
+    endPhrase: options?.endPhrase,
+  });
+  const times = computePaddedTimesFromIndices(words, startIdx, endIdx, {
+    leadPadSec: 0.04,
+    tailPadSec: 0.06,
+  });
+  const spoken = words
+    .slice(startIdx, endIdx + 1)
+    .map((w) => w.w)
+    .join(" ")
+    .trim();
+  const excerpt =
+    spoken.length <= 420
+      ? spoken
+      : `${spoken.slice(0, 200).trim()} ... ${spoken.slice(-200).trim()}`;
+  return {
+    startSec: times.startSec,
+    endSec: times.endSec,
+    excerpt,
   };
 }
 
 export function snapSegmentsToWordBoundaries(
   words: WordToken[],
-  rawSegments?: ClipSegment[] | null,
+  rawSegments?: SnapSegmentInput[] | null,
   fallbackStart?: number,
   fallbackEnd?: number,
-  options?: { stripListNumbers?: boolean },
+  options?: {
+    stripListNumbers?: boolean;
+    startPhrase?: string;
+    endPhrase?: string;
+  },
 ): ClipSegment[] {
-  const candidates: ClipSegment[] =
+  const candidates: SnapSegmentInput[] =
     Array.isArray(rawSegments) && rawSegments.length > 0
       ? rawSegments
       : fallbackStart !== undefined && fallbackEnd !== undefined
-        ? [{ start_sec: fallbackStart, end_sec: fallbackEnd }]
+        ? [
+            {
+              start_sec: fallbackStart,
+              end_sec: fallbackEnd,
+              start_phrase: options?.startPhrase,
+              end_phrase: options?.endPhrase,
+            },
+          ]
         : [];
 
-  const snapped: ClipSegment[] = [];
+  if (words.length === 0) {
+    return candidates
+      .filter(
+        (s) =>
+          Number.isFinite(s.start_sec) &&
+          Number.isFinite(s.end_sec) &&
+          s.end_sec > s.start_sec,
+      )
+      .map((s) => ({
+        start_sec: Math.max(0, Number(s.start_sec.toFixed(3))),
+        end_sec: Math.max(s.start_sec + 1, Number(s.end_sec.toFixed(3))),
+      }));
+  }
+
+  const snappedEntries: Array<{
+    startIdx: number;
+    endIdx: number;
+    startSec: number;
+    endSec: number;
+  }> = [];
+
   for (const seg of candidates) {
     if (
       !Number.isFinite(seg.start_sec) ||
@@ -697,57 +843,86 @@ export function snapSegmentsToWordBoundaries(
     ) {
       continue;
     }
-    const { startSec, endSec } = snapToWordBoundaries(
+    const { startIdx, endIdx } = snapToWordIndices(
       words,
       seg.start_sec,
       seg.end_sec,
-      options,
+      {
+        stripListNumbers: options?.stripListNumbers,
+        startPhrase: seg.start_phrase ?? options?.startPhrase,
+        endPhrase: seg.end_phrase ?? options?.endPhrase,
+      },
     );
+    const baseTimes = computePaddedTimesFromIndices(words, startIdx, endIdx, {
+      leadPadSec: 0.04,
+      tailPadSec: 0.08,
+    });
+    const startSec = baseTimes.startSec;
+    const endSec = baseTimes.endSec;
     if (endSec <= startSec) continue;
 
     // Skip if any already-accepted segment completely contains this range
-    const containedInExisting = snapped.some(
+    const containedInExisting = snappedEntries.some(
       (existing) =>
-        startSec >= existing.start_sec - 0.3 &&
-        endSec <= existing.end_sec + 0.3,
+        startSec >= existing.startSec - 0.3 &&
+        endSec <= existing.endSec + 0.3,
     );
     if (containedInExisting) {
       continue;
     }
 
-    // Merge if overlapping or nearly touching the immediately previous segment
-    const prev = snapped[snapped.length - 1];
-    if (
-      prev &&
-      startSec <= prev.end_sec + 0.35 &&
-      endSec >= prev.start_sec - 0.35
-    ) {
-      prev.start_sec = Number(Math.min(prev.start_sec, startSec).toFixed(3));
-      prev.end_sec = Number(Math.max(prev.end_sec, endSec).toFixed(3));
-      continue;
-    }
-
-    // Skip if overlapping any earlier non-adjacent segment to avoid repeating lines
-    const overlapsEarlier = snapped
-      .slice(0, -1)
-      .some(
-        (existing) =>
-          startSec < existing.end_sec - 0.1 && endSec > existing.start_sec + 0.1,
+    // Merge if overlapping or nearly touching any existing segment
+    const overlapIdx = snappedEntries.findIndex(
+      (existing) =>
+        startSec <= existing.endSec + 0.35 &&
+        endSec >= existing.startSec - 0.35,
+    );
+    if (overlapIdx !== -1) {
+      const existing = snappedEntries[overlapIdx]!;
+      existing.startIdx = Math.min(existing.startIdx, startIdx);
+      existing.endIdx = Math.max(existing.endIdx, endIdx);
+      const mergedTimes = computePaddedTimesFromIndices(
+        words,
+        existing.startIdx,
+        existing.endIdx,
+        { leadPadSec: 0.04, tailPadSec: 0.08 },
       );
-    if (overlapsEarlier) {
+      existing.startSec = mergedTimes.startSec;
+      existing.endSec = mergedTimes.endSec;
       continue;
     }
 
-    snapped.push({ start_sec: startSec, end_sec: endSec });
+    snappedEntries.push({ startIdx, endIdx, startSec, endSec });
   }
 
-  if (snapped.length === 0 && words.length > 0) {
+  if (snappedEntries.length === 0) {
     const first = words[0]!;
     const last = words[Math.min(words.length - 1, 60)]!;
-    snapped.push({ start_sec: first.s, end_sec: Math.max(first.s + 0.5, last.e) });
+    return [
+      { start_sec: first.s, end_sec: Math.max(first.s + 0.5, last.e) },
+    ];
   }
 
-  return snapped;
+  // Apply stitch-tight padding between internal remix cuts so transitions have
+  // no awkward silent gap while the outer start/end retain clean breathing room.
+  const total = snappedEntries.length;
+  return snappedEntries.map((entry, idx) => {
+    const isFirst = idx === 0;
+    const isLast = idx === total - 1;
+    const times = computePaddedTimesFromIndices(
+      words,
+      entry.startIdx,
+      entry.endIdx,
+      {
+        leadPadSec: isFirst ? 0.05 : 0.02,
+        tailPadSec: isLast ? 0.14 : 0.04,
+      },
+    );
+    return {
+      start_sec: times.startSec,
+      end_sec: times.endSec,
+    };
+  });
 }
 
 function describeLens(lens: ProjectLens, customPrompt: string | null): string {
@@ -1030,6 +1205,8 @@ Analyze the timestamped transcript and return ONLY valid JSON matching this exac
       "hook_reason": "1-2 sentences explaining why this segment works under the chosen lens",
       "start_sec": 12.4,
       "end_sec": 54.8,
+      "start_phrase": "exact first 4 to 6 words",
+      "end_phrase": "exact last 4 to 6 words",
       "score": {
         "value": 82,
         "hook": 8.4,
@@ -1044,10 +1221,12 @@ Analyze the timestamped transcript and return ONLY valid JSON matching this exac
 Rules:
 - Propose 5 to 8 self-contained clips (or fewer if the video is shorter than 2 minutes) targeting 30 to 90 seconds each (extend up to 120 seconds when needed to finish a complete explanation).
 - IDEA COMPLETENESS IS MANDATORY: NEVER cut off mid-story, mid-analogy, or mid-list. If the speaker introduces a multi-point framework (e.g., "3 things", "2 steps") or starts an example/story (e.g., "do you know what X said..."), the clip MUST include the FULL explanation and payoff of EVERY mentioned point. If a full multi-point list is too long for one clip, focus on ONE complete point from start to payoff instead of naming all 3 and cutting off the last one.
-- UNPUNCTUATED TRANSCRIPT WARNING: The transcript may have missing periods and arbitrary line breaks. Read the actual spoken words across line breaks — NEVER start or end a clip in the middle of a sentence or clause (for example, never start on a preposition/particle like "out so much..." and never end on an unfinished clause like "not", "because every idea he had", or "to maximize").
+- UNPUNCTUATED TRANSCRIPT WARNING: The transcript may have missing periods and arbitrary line breaks. Read the actual spoken words across line breaks — NEVER start or end a clip in the middle of a sentence or clause (for example, never start on a preposition/particle like "out so much..." and never end on an unfinished clause like "not", "because every idea he had", or "to maximize"). Timestamp line breaks are NOT sentence boundaries.
+- CONTEXT-DEPENDENT OPENINGS: If the opening sentence refers back to something said just before ("it", "that number", "the deal", "he", "you'd assume..."), start the clip one sentence earlier so the clip makes complete sense with zero prior context.
 - Exclude spoken list/outline number lead-ins (e.g., "Here's the first one", "The second point is", "Now here's number three", "Number five is", "That's number one") so every standalone clip opens cleanly on the actual insight/advice.
 - Start and end every clip on complete spoken sentences without mid-thought openers ("and", "so", "but", unbound pronouns) or dangling trailing words.
 - Every start_sec and end_sec MUST come from the provided transcript timestamps. Never invent timestamps beyond the transcript.
+- ALWAYS include "start_phrase" (exact verbatim first 4-6 words of the clip) and "end_phrase" (exact verbatim last 4-6 words of the clip) copied directly from the transcript so we snap to the exact spoken word even if the sentence starts/ends mid-line.
 - score is a structured quality estimate: value (0-100), hook (0-10), completeness (0-10), payoff (0-10), and a concise 1-line reason.`;
 
         const userPrompt = `Project Title: ${project.title}
@@ -1076,8 +1255,8 @@ Return ONLY valid JSON matching this exact shape:
       "title": "Concise punchy remix title",
       "hook_reason": "1-2 sentences explaining why these combined moments work together",
       "segments": [
-        { "start_sec": 12.4, "end_sec": 24.8 },
-        { "start_sec": 134.2, "end_sec": 152.0 }
+        { "start_sec": 12.4, "end_sec": 24.8, "start_phrase": "exact first 4-6 words", "end_phrase": "exact last 4-6 words" },
+        { "start_sec": 134.2, "end_sec": 152.0, "start_phrase": "exact first 4-6 words", "end_phrase": "exact last 4-6 words" }
       ]
     }
   ]
@@ -1085,12 +1264,15 @@ Return ONLY valid JSON matching this exact shape:
 
 Rules:
 - Generate 2 to 4 stitched multi-segment highlight clips under the creator's editorial lens.
-- EVERY clip MUST combine 2 to 5 separate non-contiguous timestamp entries in "segments" pulled from across the transcript into one cohesive 30 to 90 second highlight. Never return a 1-segment clip.
-- COMPLETE THOUGHT PER CUT: Every individual segment MUST be a complete, grammatically finished thought (typically 6 to 28 seconds) with its full payoff — NEVER cut off mid-sentence, mid-analogy, or right before the speaker finishes explaining a point.
-- UNPUNCTUATED TRANSCRIPT WARNING: Read the actual spoken words across line breaks (periods may be missing). Never start a cut mid-phrase (e.g. "out so much...") and never end mid-clause (e.g. "not", "because every idea he had").
+- EVERY clip MUST combine 2 to 4 separate non-contiguous entries in "segments" pulled from across the transcript into one cohesive 35 to 95 second highlight. Never return a 1-segment clip.
+- COMPLETE CONTEXT & SOLID POINT PER CUT: Every individual segment MUST be a self-contained thought (10 to 40 seconds) that includes enough setup context to make sense on its own AND finishes a solid point/takeaway BEFORE moving to the next cut. NEVER transition mid-idea, mid-analogy, or on a cliffhanger.
+- STRONG CONCLUSION ON FINAL CUT: The last segment in every clip MUST land on a clear, decisive concluding thought or punchline — never end abruptly mid-explanation.
+- NARRATIVE ORDER: Order segments logically (generally chronological, or opening hook followed by supporting points and closing takeaway) so each cut builds naturally onto the previous one.
+- UNPUNCTUATED TRANSCRIPT WARNING: Read the actual spoken words across line breaks (periods may be missing, and line breaks are NOT sentence boundaries). Never start a cut mid-phrase (e.g. "out so much...") and never end mid-clause (e.g. "not", "as a result", "because every idea he had").
+- CONTEXT-DEPENDENT OPENINGS: If a segment opens with a reference to something said earlier ("it", "that number", "he"), extend it back one sentence to include the setup context.
 - Exclude spoken point/step/list numbers from the start of segments so each cut opens cleanly on the core point.
-- Every segment MUST be at least 5 seconds, end on a completed sentence/thought, and NOT overlap any other segment in the same clip.
-- Every start_sec and end_sec MUST come strictly from the provided transcript timestamps.`;
+- Every segment MUST be at least 8 seconds, end on a completed sentence/thought, and NOT overlap any other segment in the same clip.
+- Every start_sec and end_sec MUST come strictly from the provided transcript timestamps, and every segment MUST include exact verbatim "start_phrase" (first 4-6 words) and "end_phrase" (last 4-6 words) copied from the transcript.`;
 
           const autoRemixUserPrompt = `Project Title: ${project.title}
 Editorial Lens: ${describeLens(project.lens, project.custom_prompt)}
@@ -1123,6 +1305,8 @@ ${timestampedTranscript}`;
                 hook_reason: z.string().trim().min(1).max(500),
                 start_sec: z.number().nonnegative(),
                 end_sec: z.number().positive(),
+                start_phrase: z.string().trim().max(200).optional(),
+                end_phrase: z.string().trim().max(200).optional(),
               }),
             )
             .default([]),
@@ -1133,6 +1317,8 @@ ${timestampedTranscript}`;
                 quote_summary: z.string().trim().min(1).max(320),
                 start_sec: z.number().nonnegative(),
                 end_sec: z.number().positive(),
+                start_phrase: z.string().trim().max(200).optional(),
+                end_phrase: z.string().trim().max(200).optional(),
               }),
             )
             .default([]),
@@ -1146,7 +1332,9 @@ Analyze this transcript section and return ONLY valid JSON matching this exact s
       "title": "Concise punchy title",
       "hook_reason": "1-2 sentences explaining why this segment works under the chosen lens",
       "start_sec": 12.4,
-      "end_sec": 54.8
+      "end_sec": 54.8,
+      "start_phrase": "exact first 4 to 6 words",
+      "end_phrase": "exact last 4 to 6 words"
     }
   ],
   "remix_moments": [
@@ -1154,31 +1342,39 @@ Analyze this transcript section and return ONLY valid JSON matching this exact s
       "label": "Short topic label",
       "quote_summary": "Concise summary of what is said in this moment",
       "start_sec": 12.4,
-      "end_sec": 26.8
+      "end_sec": 26.8,
+      "start_phrase": "exact first 4 to 6 words",
+      "end_phrase": "exact last 4 to 6 words"
     }
   ]
 }
 
 Rules:
 - clips: Propose 2 to 4 best self-contained clips from THIS section targeting 30 to 90 seconds each (extend up to 120 seconds if needed to finish explaining every point mentioned in the clip).
-- remix_moments: Extract 3 to 5 punchy non-overlapping 6 to 28 second moments from THIS section suitable for stitching into multi-cut highlight remixes. Each moment MUST be a complete, self-contained spoken thought with its full payoff — never a half-sentence or unfinished analogy.
+- remix_moments: Extract 3 to 4 complete-thought, non-overlapping 10 to 40 second moments from THIS section suitable for stitching into multi-cut highlight remixes. Each moment MUST contain both its setup context AND a solid, finished point/payoff — NEVER move on while an idea is half-explained or cut off on a cliffhanger/connector.
 - IDEA COMPLETENESS IS MANDATORY: Never name 3 points and cut off before explaining the 3rd, and never start an analogy/story and cut off before the punchline. Either include the complete explanation of all mentioned points OR pick one complete point from start to payoff.
-- UNPUNCTUATED TRANSCRIPT WARNING: The transcript may have missing periods and arbitrary line breaks. Read the actual spoken words across line breaks — NEVER start or end mid-sentence or mid-clause.
+- UNPUNCTUATED TRANSCRIPT WARNING: The transcript may have missing periods and arbitrary line breaks. Read the actual spoken words across line breaks — NEVER start or end mid-sentence or mid-clause. Timestamp line breaks are NOT sentence boundaries.
+- CONTEXT-DEPENDENT OPENINGS: If the opening sentence refers back to something said just before ("it", "that number", "the deal", "he"), start one sentence earlier so both clips and moments make complete sense with zero prior context.
 - Exclude spoken list/outline number lead-ins (e.g., "Here's the first one", "The second point is", "Now here's number three", "Number five is", "That's number one") so every clip and moment opens cleanly on the actual insight.
 - Start and end every clip and moment on complete spoken sentences without dangling trailing words.
-- Every start_sec and end_sec MUST come strictly from the provided transcript timestamps.`;
+- Every start_sec and end_sec MUST come strictly from the provided transcript timestamps, and every segment MUST include exact verbatim "start_phrase" (first 4-6 words) and "end_phrase" (last 4-6 words) copied from the transcript.`;
 
         const allCandidates: Array<{
           title: string;
           hook_reason: string;
           start_sec: number;
           end_sec: number;
+          start_phrase?: string;
+          end_phrase?: string;
         }> = [];
         const allRemixMoments: Array<{
           label: string;
           quote_summary: string;
           start_sec: number;
           end_sec: number;
+          start_phrase?: string;
+          end_phrase?: string;
+          excerpt?: string;
         }> = [];
 
         for (let idx = 0; idx < chunks.length; idx++) {
@@ -1200,8 +1396,25 @@ ${chunks[idx]!}`;
           );
           allCandidates.push(...parsedChunk.clips);
           for (const m of parsedChunk.remix_moments) {
-            if (m.end_sec - m.start_sec >= 3.5) {
-              allRemixMoments.push(m);
+            if (m.end_sec - m.start_sec >= 6.0) {
+              const snappedMoment = buildSnappedMomentExcerpt(
+                words,
+                m.start_sec,
+                m.end_sec,
+                {
+                  stripListNumbers: true,
+                  startPhrase: m.start_phrase,
+                  endPhrase: m.end_phrase,
+                },
+              );
+              if (snappedMoment.endSec - snappedMoment.startSec >= 6.0) {
+                allRemixMoments.push({
+                  ...m,
+                  start_sec: snappedMoment.startSec,
+                  end_sec: snappedMoment.endSec,
+                  excerpt: snappedMoment.excerpt,
+                });
+              }
             }
           }
         }
@@ -1280,22 +1493,24 @@ Return ONLY valid JSON matching this exact shape:
       "title": "Concise punchy remix title",
       "hook_reason": "1-2 sentences explaining why these combined moments work together",
       "segments": [
-        { "start_sec": 12.4, "end_sec": 24.8 },
-        { "start_sec": 134.2, "end_sec": 152.0 }
+        { "start_sec": 12.4, "end_sec": 24.8, "start_phrase": "exact first 4-6 words", "end_phrase": "exact last 4-6 words" },
+        { "start_sec": 134.2, "end_sec": 152.0, "start_phrase": "exact first 4-6 words", "end_phrase": "exact last 4-6 words" }
       ]
     }
   ]
 }
 
 Rules:
-- Assemble 3 to 4 cohesive 30 to 90 second stitched remix clips under the creator's editorial lens.
-- EVERY clip MUST combine 2 to 5 separate non-contiguous entries in "segments" from different parts of the video that flow smoothly as complete thoughts from hook to payoff. Never return a 1-segment clip.
+- Assemble 3 to 4 cohesive 35 to 95 second stitched remix clips under the creator's editorial lens.
+- EVERY clip MUST combine 2 to 4 separate non-contiguous entries in "segments" that flow smoothly from context setup into a solid, resolved final point. Never return a 1-segment clip.
+- VERIFY EXCERPTS BEFORE STITCHING: Read the verbatim "Excerpt" of each candidate below. Only combine moments whose openings make complete sense on their own and whose endings close cleanly on a finished point — NEVER cut away before an idea is resolved, and ensure the FINAL segment ends on a strong concluding takeaway.
+- Keep segments in logical/chronological narrative progression without abrupt backwards jumps or repeated topics.
 - You MUST use exact start_sec and end_sec ranges from the Extracted Moments list below.`;
 
             const momentsListText = allRemixMoments
               .map(
                 (m, i) =>
-                  `[${i + 1}] (${m.start_sec.toFixed(2)} - ${m.end_sec.toFixed(2)}) ${m.label}: ${m.quote_summary}`,
+                  `[${i + 1}] (${m.start_sec.toFixed(2)} - ${m.end_sec.toFixed(2)}) ${m.label}: ${m.quote_summary}${m.excerpt ? `\n    Excerpt: "${m.excerpt}"` : ""}`,
               )
               .join("\n");
 
@@ -1314,7 +1529,24 @@ ${momentsListText}`;
             const parsedRemix = llmRemixResultSchema.parse(
               extractJsonObject(remixContent),
             );
-            autoRemixes = parsedRemix.clips;
+            // Attach exact start_phrase / end_phrase from allRemixMoments back onto matched segments
+            autoRemixes = parsedRemix.clips.map((rc) => ({
+              ...rc,
+              segments: rc.segments?.map((seg) => {
+                const match = allRemixMoments.find(
+                  (m) =>
+                    Math.abs(m.start_sec - seg.start_sec) <= 1.5 &&
+                    Math.abs(m.end_sec - seg.end_sec) <= 1.5,
+                );
+                return match
+                  ? {
+                      ...seg,
+                      start_phrase: seg.start_phrase ?? match.start_phrase,
+                      end_phrase: seg.end_phrase ?? match.end_phrase,
+                    }
+                  : seg;
+              }),
+            }));
           } catch (err) {
             console.warn(
               `[worker:analyze] Multi-chunk auto-remix failed for project ${projectId}:`,
@@ -1338,7 +1570,11 @@ ${momentsListText}`;
         clip.segments,
         clip.start_sec,
         clip.end_sec,
-        { stripListNumbers: true },
+        {
+          stripListNumbers: true,
+          startPhrase: clip.start_phrase,
+          endPhrase: clip.end_phrase,
+        },
       );
       if (snappedSegments.length === 0) continue;
       const firstSeg = snappedSegments[0]!;

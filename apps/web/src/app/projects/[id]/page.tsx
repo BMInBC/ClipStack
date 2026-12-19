@@ -582,8 +582,10 @@ export default function ProjectStudioPage() {
     }
 
     const currentSeg = activeSegments[segIdx]!;
-    if (t >= currentSeg.end_sec - 0.04) {
-      const nextSeg = activeSegments[segIdx + 1];
+    const nextSeg = activeSegments[segIdx + 1];
+    // Jump immediately once reaching the end of an internal cut so proxy preview transitions stay tight.
+    const cutTriggerOffset = nextSeg ? 0.02 : 0.035;
+    if (t >= currentSeg.end_sec - cutTriggerOffset) {
       if (nextSeg) {
         seekProxyToSegment(segIdx + 1, nextSeg.start_sec, !video.paused);
         return;

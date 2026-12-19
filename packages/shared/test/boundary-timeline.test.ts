@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { generateAssCaptions } from "../src/ass-generator.js";
 import {
+  computePaddedTimesFromIndices,
+  expandToCompleteSentenceBounds,
+  locatePhraseInWords,
   refineClipBoundaries,
   scoreBoundaryCandidate,
 } from "../src/boundary-scorer.js";
@@ -82,6 +85,92 @@ describe("Clean Clip Boundary Scorer", () => {
     assert.equal(refined.endIdx, 7); // snapped past "not" to "desperate"
     assert.equal(refined.startSec, 1.94); // 2.0 - 0.06
     assert.equal(refined.endSec, 3.67); // 3.45 + 0.22 (well before "Next" at 4.1)
+  });
+
+  it("penalizes ending before lowercase 'and' or on 'as a result', and locates verbatim phrases", () => {
+    const runOn: WordToken[] = [
+      { w: "let", s: 10.0, e: 10.2 },
+      { w: "me", s: 10.22, e: 10.35 },
+      { w: "remind", s: 10.37, e: 10.7 },
+      { w: "you", s: 10.72, e: 10.9 },
+      { w: "wake", s: 14.0, e: 14.3 },
+      { w: "up", s: 14.32, e: 14.5 },
+      { w: "and", s: 14.55, e: 14.7 },
+      { w: "as", s: 14.72, e: 14.85 },
+      { w: "a", s: 14.87, e: 14.95 },
+      { w: "result", s: 14.97, e: 15.3 },
+      { w: "life", s: 15.35, e: 15.6 },
+      { w: "is", s: 15.62, e: 15.75 },
+      { w: "ahead", s: 15.77, e: 16.05 },
+      { w: "right?", s: 16.07, e: 16.4 },
+    ];
+
+    const cutBeforeAnd = scoreBoundaryCandidate(runOn, 0, 5); // "...wake up | and"
+    assert.ok(cutBeforeAnd.penalties.some((p) => p.includes("end_continues_into_next_clause:and")));
+
+    const cutOnAsAResult = scoreBoundaryCandidate(runOn, 0, 9); // "...as a result | life"
+    assert.ok(cutOnAsAResult.penalties.some((p) => p.includes("end_dangling_phrase:as_a_result")));
+
+    const startIdx = locatePhraseInWords(runOn, "let me remind you", 11.5, "start");
+    const endIdx = locatePhraseInWords(runOn, "life is ahead right?", 14.5, "end");
+    assert.equal(startIdx, 0);
+    assert.equal(endIdx, 13);
+  });
+
+  it("pulls back to include setup context when unpunctuated speech has no pause before a mid-clause cut", () => {
+    const lead =
+      "earlier in the conversation we were talking about discipline and habits and how the little daily choices compound over time into something much bigger than most people expect when they first start out on their own journey";
+    const script = `${lead} hustle paying off so when a major bank slid a 13 billion dollar credit line across the table you'd assume he took it but i remember when he told me this story he didn't and he told me why he goes um my nine-year-old daughter she will never see me again if i go back to doing that i already missed my 31 and my 26 year old rolling up because i was so busy working why would i do that no so he turned down 13 billion because he'd he'd already done the math on what it would actually cost him and the cost you know wasn't money it was his life i don't think most people ever do this they spend years optimizing for a number in the bank account. and they've never thought about why that number`;
+    const tokens = script.split(" ");
+    const words: WordToken[] = tokens.map((w, i) => ({
+      w,
+      s: Number((i * 0.24).toFixed(2)),
+      e: Number((i * 0.24 + 0.2).toFixed(2)),
+    }));
+
+    const startIdx = tokens.indexOf("you'd");
+    const endIdx = tokens.indexOf("account.");
+    assert.ok(startIdx > 0 && endIdx > startIdx);
+
+    // The cut at "you'd assume" has no punctuation or pause before it, but it
+    // depends on the preceding "so when a major bank ..." setup.
+    const expanded = expandToCompleteSentenceBounds(words, startIdx, endIdx, {
+      maxBackWords: 26,
+      maxForwardWords: 32,
+    });
+    assert.equal(expanded.startIdx, tokens.indexOf("so"));
+    assert.equal(expanded.endIdx, endIdx);
+  });
+
+  it("expands mid-clause cuts forward to complete the spoken thought and applies tight internal stitch padding", () => {
+    const story: WordToken[] = [
+      { w: "Most", s: 10.0, e: 10.3 },
+      { w: "founders", s: 10.32, e: 10.75 },
+      { w: "waste", s: 10.77, e: 11.05 },
+      { w: "time", s: 11.07, e: 11.35 },
+      { w: "and", s: 11.37, e: 11.52 },
+      { w: "as", s: 11.54, e: 11.68 },
+      { w: "a", s: 11.7, e: 11.78 },
+      { w: "result", s: 11.8, e: 12.15 },
+      { w: "they", s: 12.17, e: 12.38 },
+      { w: "lose", s: 12.4, e: 12.68 },
+      { w: "key", s: 12.7, e: 12.92 },
+      { w: "opportunities.", s: 12.94, e: 13.65 },
+      { w: "Next", s: 14.2, e: 14.5 },
+    ];
+
+    // Ends abruptly on "they" (index 8) after "and as a result"
+    const expanded = expandToCompleteSentenceBounds(story, 0, 8);
+    assert.equal(expanded.startIdx, 0);
+    assert.equal(expanded.endIdx, 11); // finishes on "opportunities."
+
+    // Internal remix cut gets snappy 40ms tail instead of 220ms silence
+    const internalCut = computePaddedTimesFromIndices(story, expanded.startIdx, expanded.endIdx, {
+      leadPadSec: 0.02,
+      tailPadSec: 0.04,
+    });
+    assert.equal(internalCut.startSec, 9.98);
+    assert.equal(internalCut.endSec, 13.69);
   });
 });
 

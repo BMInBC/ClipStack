@@ -155,6 +155,215 @@ const INCOMPLETE_ENDINGS = new Set([
   "aren't",
 ]);
 
+const CONTINUATION_NEXT_WORDS = new Set([
+  "and",
+  "or",
+  "but",
+  "that",
+  "which",
+  "who",
+  "because",
+  "so",
+  "to",
+  "of",
+  "in",
+  "for",
+  "with",
+  "as",
+  "when",
+  "if",
+  "while",
+  "until",
+  "before",
+  "after",
+  "than",
+]);
+
+const DANGLING_TRAILING_PHRASES = [
+  "as a result",
+  "in fact",
+  "for example",
+  "for instance",
+  "in other words",
+  "at the same time",
+  "on the other hand",
+];
+
+// Spoken transcripts from Whisper often have no punctuation or capitalization,
+// so sentence starts cannot rely on periods. These cues infer where a new
+// sentence/clause likely begins from discourse markers, contractions, and
+// filled pauses.
+const FILLER_WORDS = new Set(["um", "uh", "erm", "uhh", "umm", "er", "ah"]);
+
+const CONNECTOR_SENTENCE_OPENERS = new Set([
+  "so",
+  "and",
+  "but",
+  "because",
+  "when",
+  "if",
+  "while",
+  "though",
+  "although",
+  "since",
+  "then",
+  "now",
+  "actually",
+  "basically",
+  "honestly",
+  "look",
+  "listen",
+  "okay",
+  "alright",
+  "well",
+  "plus",
+  "also",
+  "however",
+  "instead",
+  "meanwhile",
+  "finally",
+  "imagine",
+  "remember",
+  "here's",
+  "there's",
+  "you'd",
+  "you're",
+  "you've",
+  "you'll",
+  "i'm",
+  "i'd",
+  "i've",
+  "we're",
+  "we'd",
+  "we'll",
+  "they're",
+  "they'd",
+  "they've",
+  "he's",
+  "she's",
+  "it's",
+  "that's",
+  "don't",
+]);
+
+const SUBJECT_SENTENCE_OPENERS = new Set([
+  "i",
+  "you",
+  "we",
+  "they",
+  "he",
+  "she",
+  "it",
+  "there",
+  "here",
+  "people",
+  "everyone",
+  "everybody",
+  "nobody",
+  "someone",
+  "somebody",
+  "never",
+  "always",
+  "what",
+  "why",
+  "how",
+]);
+
+const DETERMINER_LIKE_OPENERS = new Set([
+  "the",
+  "a",
+  "an",
+  "this",
+  "that",
+  "these",
+  "those",
+  "my",
+  "your",
+  "his",
+  "her",
+  "our",
+  "their",
+  "every",
+  "all",
+  "most",
+  "some",
+  "many",
+  "one",
+]);
+
+const MID_PHRASE_PREDECESSORS = new Set([
+  "of",
+  "in",
+  "on",
+  "at",
+  "to",
+  "for",
+  "with",
+  "from",
+  "by",
+  "as",
+  "about",
+  "into",
+  "onto",
+  "over",
+  "under",
+  "between",
+  "through",
+  "across",
+  "against",
+  "during",
+  "without",
+  "within",
+  "like",
+  "than",
+  "is",
+  "are",
+  "was",
+  "were",
+  "be",
+  "been",
+  "being",
+  "have",
+  "has",
+  "had",
+  "will",
+  "would",
+  "can",
+  "could",
+  "should",
+  "and",
+  "or",
+  "but",
+  "not",
+  "very",
+  "really",
+  "just",
+]);
+
+function isPlausibleSentenceStart(
+  words: WordToken[],
+  idx: number,
+  options?: { allowDeterminer?: boolean },
+): boolean {
+  if (idx <= 0) return true;
+  const cur = words[idx]!;
+  const prev = words[idx - 1]!;
+  const curNorm = normalizeToken(cur.w);
+  const prevNorm = normalizeToken(prev.w);
+
+  if (FILLER_WORDS.has(curNorm)) return false;
+  if (endsWithTerminalPunct(prev.w)) return true;
+  if (cur.s - prev.e >= 0.45) return true;
+  if (FILLER_WORDS.has(prevNorm)) return true;
+
+  if (CONNECTOR_SENTENCE_OPENERS.has(curNorm)) return true;
+  if (SUBJECT_SENTENCE_OPENERS.has(curNorm)) return true;
+  if (options?.allowDeterminer && DETERMINER_LIKE_OPENERS.has(curNorm)) {
+    return !MID_PHRASE_PREDECESSORS.has(prevNorm);
+  }
+  return false;
+}
+
 function normalizeToken(raw: string): string {
   return raw.replace(/^[^a-zA-Z0-9']+|[^a-zA-Z0-9']+$/g, "").toLowerCase();
 }
@@ -262,6 +471,32 @@ export function scoreBoundaryCandidate(
     penalties.push(`end_dangling_word:${lastNorm}`);
   }
 
+  // Penalize stopping right before a lowercase continuation word (e.g. "...wake up | and you still...")
+  if (!lastTerminal && nextWord) {
+    const gapAfter = nextWord.s - lastWord.e;
+    const nextNorm = normalizeToken(nextWord.w);
+    const nextIsLower = /^[a-z]/.test(nextWord.w.trim());
+    if (gapAfter < 0.4 && nextIsLower && CONTINUATION_NEXT_WORDS.has(nextNorm)) {
+      endScore -= 35;
+      penalties.push(`end_continues_into_next_clause:${nextNorm}`);
+    }
+  }
+
+  // Penalize ending on a transitional connector phrase like "as a result", "for example", etc.
+  if (!lastTerminal && endIdx >= 1) {
+    const tailWords = words
+      .slice(Math.max(0, endIdx - 3), endIdx + 1)
+      .map((w) => normalizeToken(w.w))
+      .join(" ");
+    for (const phrase of DANGLING_TRAILING_PHRASES) {
+      if (tailWords.endsWith(phrase)) {
+        endScore -= 45;
+        penalties.push(`end_dangling_phrase:${phrase.replace(/\s+/g, "_")}`);
+        break;
+      }
+    }
+  }
+
   return {
     score: startScore + endScore,
     startScore,
@@ -342,20 +577,50 @@ export function refineClipBoundaries(
   const leadPadSec = Math.max(0, options?.leadPadSec ?? 0);
   const tailPadSec = Math.max(0, options?.tailPadSec ?? 0);
 
-  let rawStartSec = words[bestStart]!.s;
+  return {
+    startIdx: bestStart,
+    endIdx: bestEnd,
+    ...computePaddedTimesFromIndices(words, bestStart, bestEnd, {
+      leadPadSec,
+      tailPadSec,
+    }),
+    boundaryScore: Number(bestScore.toFixed(2)),
+    penalties: bestPenalties,
+  };
+}
+
+/**
+ * Computes clamped startSec/endSec from word indices without bleeding into
+ * neighboring spoken words.
+ */
+export function computePaddedTimesFromIndices(
+  words: WordToken[],
+  startIdx: number,
+  endIdx: number,
+  options?: { leadPadSec?: number; tailPadSec?: number },
+): { startSec: number; endSec: number; startMs: number; endMs: number } {
+  if (words.length === 0) {
+    return { startSec: 0, endSec: 0.5, startMs: 0, endMs: 500 };
+  }
+  const sIdx = Math.max(0, Math.min(words.length - 1, startIdx));
+  const eIdx = Math.max(sIdx, Math.min(words.length - 1, endIdx));
+  const leadPadSec = Math.max(0, options?.leadPadSec ?? 0);
+  const tailPadSec = Math.max(0, options?.tailPadSec ?? 0);
+
+  let rawStartSec = words[sIdx]!.s;
   if (leadPadSec > 0) {
-    const prevWord = bestStart > 0 ? words[bestStart - 1]! : null;
+    const prevWord = sIdx > 0 ? words[sIdx - 1]! : null;
     const minAllowedStart = prevWord
-      ? Math.min(rawStartSec, prevWord.e + 0.02)
+      ? Math.min(rawStartSec, prevWord.e + 0.015)
       : 0;
     rawStartSec = Math.max(minAllowedStart, rawStartSec - leadPadSec);
   }
 
-  let rawEndSec = words[bestEnd]!.e;
+  let rawEndSec = words[eIdx]!.e;
   if (tailPadSec > 0) {
-    const nextWord = bestEnd < words.length - 1 ? words[bestEnd + 1]! : null;
+    const nextWord = eIdx < words.length - 1 ? words[eIdx + 1]! : null;
     const maxAllowedEnd = nextWord
-      ? Math.max(rawEndSec, nextWord.s - 0.04)
+      ? Math.max(rawEndSec, nextWord.s - 0.025)
       : rawEndSec + tailPadSec;
     rawEndSec = Math.min(maxAllowedEnd, rawEndSec + tailPadSec);
   }
@@ -364,13 +629,193 @@ export function refineClipBoundaries(
   const endSec = Number(Math.max(startSec + 0.5, rawEndSec).toFixed(3));
 
   return {
-    startIdx: bestStart,
-    endIdx: bestEnd,
     startSec,
     endSec,
     startMs: Math.round(startSec * 1000),
     endMs: Math.round(endSec * 1000),
-    boundaryScore: Number(bestScore.toFixed(2)),
-    penalties: bestPenalties,
   };
+}
+
+/**
+ * If a word-index boundary still sits mid-sentence or mid-clause (missing period
+ * or trailing connector like "as a result" / "If"), expands outward to the nearest
+ * genuine sentence boundary or speech pause so ideas finish cleanly.
+ */
+export function expandToCompleteSentenceBounds(
+  words: WordToken[],
+  startIdx: number,
+  endIdx: number,
+  options?: { maxBackWords?: number; maxForwardWords?: number },
+): { startIdx: number; endIdx: number } {
+  if (words.length === 0) return { startIdx: 0, endIdx: 0 };
+
+  let s = Math.max(0, Math.min(words.length - 1, startIdx));
+  let e = Math.max(s, Math.min(words.length - 1, endIdx));
+  const maxBack = options?.maxBackWords ?? 18;
+  const maxFwd = options?.maxForwardWords ?? 26;
+
+  const startCheck = scoreBoundaryCandidate(words, s, e);
+  const hasStartIssue = startCheck.penalties.some(
+    (p) =>
+      p.startsWith("start_mid_sentence") ||
+      p.startsWith("start_mid_thought") ||
+      p.startsWith("start_mid_clause_particle") ||
+      p.startsWith("start_unbound_pronoun"),
+  );
+
+  if (hasStartIssue && s > 0) {
+    // Prefer stepping backward up to maxBack words to capture full setup/context
+    let foundCleanStart: number | null = null;
+    for (let step = 1; step <= maxBack && s - step >= 0; step++) {
+      const cand = s - step;
+      const candEval = scoreBoundaryCandidate(words, cand, e);
+      const prev = cand > 0 ? words[cand - 1]! : null;
+      const gap = prev ? words[cand]!.s - prev.e : 1;
+      const cleanBreak = !prev || endsWithTerminalPunct(prev.w) || gap >= 0.45;
+      const badOpen = candEval.penalties.some(
+        (p) =>
+          p.startsWith("start_mid_") ||
+          p.startsWith("start_unbound_pronoun") ||
+          p.startsWith("start_weak_connector"),
+      );
+      if (cleanBreak && !badOpen) {
+        foundCleanStart = cand;
+        break;
+      }
+    }
+    if (foundCleanStart !== null) {
+      s = foundCleanStart;
+    } else {
+      // Continuous unpunctuated speech fallback: no acoustic gap or period
+      // exists, so step back to the nearest plausible sentence/clause opener
+      // to recover the setup context the opening phrase depends on.
+      for (let step = 1; step <= maxBack && s - step >= 0; step++) {
+        const cand = s - step;
+        if (!isPlausibleSentenceStart(words, cand)) continue;
+        let openerIdx = cand;
+        if (CONNECTOR_SENTENCE_OPENERS.has(normalizeToken(words[cand]!.w))) {
+          while (
+            openerIdx - 1 >= 0 &&
+            s - (openerIdx - 1) <= maxBack &&
+            CONNECTOR_SENTENCE_OPENERS.has(
+              normalizeToken(words[openerIdx - 1]!.w),
+            )
+          ) {
+            openerIdx -= 1;
+          }
+        }
+        s = openerIdx;
+        break;
+      }
+    }
+  }
+
+  const endCheck = scoreBoundaryCandidate(words, s, e);
+  const hasEndIssue = endCheck.penalties.some(
+    (p) =>
+      p.startsWith("end_before_thought_finished") ||
+      p.startsWith("end_dangling_") ||
+      p.startsWith("end_continues_into_next_clause"),
+  );
+
+  if (hasEndIssue && e < words.length - 1) {
+    // Prefer scanning forward up to maxFwd words so the speaker completes their point
+    let foundCleanEnd: number | null = null;
+    for (let step = 1; step <= maxFwd && e + step < words.length; step++) {
+      const cand = e + step;
+      const candEval = scoreBoundaryCandidate(words, s, cand);
+      const last = words[cand]!;
+      const next = cand < words.length - 1 ? words[cand + 1]! : null;
+      // Don't let the final word of the transcript masquerade as a clean end
+      // in unpunctuated speech; otherwise dangling cuts stretch to video end.
+      const gap = next ? next.s - last.e : 0;
+      const cleanEnd = endsWithTerminalPunct(last.w) || gap >= 0.45;
+      const badClose = candEval.penalties.some(
+        (p) =>
+          p.startsWith("end_dangling_") ||
+          p.startsWith("end_continues_into_next_clause") ||
+          p.startsWith("end_before_thought_finished"),
+      );
+      if (cleanEnd && !badClose) {
+        foundCleanEnd = cand;
+        break;
+      }
+    }
+    if (foundCleanEnd !== null) {
+      e = foundCleanEnd;
+    } else {
+      // Continuous unpunctuated speech fallback: finish the clause before the
+      // next plausible sentence opener so the point isn't left hanging.
+      for (let step = 1; step <= maxFwd && e + step < words.length; step++) {
+        const cand = e + step;
+        const nextIdx = cand + 1;
+        if (nextIdx >= words.length) break;
+        const candEval = scoreBoundaryCandidate(words, s, cand);
+        const badClose = candEval.penalties.some(
+          (p) =>
+            p.startsWith("end_dangling_") ||
+            p.startsWith("end_continues_into_next_clause"),
+        );
+        if (badClose) continue;
+        if (isPlausibleSentenceStart(words, nextIdx, { allowDeterminer: true })) {
+          e = cand;
+          break;
+        }
+      }
+    }
+  }
+
+  return { startIdx: s, endIdx: e };
+}
+
+/**
+ * Locates a short verbatim phrase (e.g. 3–7 words from the LLM) inside `words[]`
+ * near `anchorSec` so clip boundaries snap to the exact spoken word even when
+ * the transcript lacks punctuation or spans arbitrary line breaks.
+ */
+export function locatePhraseInWords(
+  words: WordToken[],
+  phrase: string | undefined | null,
+  anchorSec: number,
+  mode: "start" | "end",
+  searchWindowSec = 30,
+): number | null {
+  if (!phrase || words.length === 0) return null;
+  const tokens = phrase
+    .split(/\s+/)
+    .map((t) => normalizeToken(t))
+    .filter(Boolean);
+  if (tokens.length < 2) return null;
+
+  const len = tokens.length;
+  let bestIdx: number | null = null;
+  let bestScore = -1;
+  let bestDist = Number.POSITIVE_INFINITY;
+
+  for (let i = 0; i <= words.length - len; i++) {
+    const candIdx = mode === "start" ? i : i + len - 1;
+    const candTime = mode === "start" ? words[candIdx]!.s : words[candIdx]!.e;
+    const dist = Math.abs(candTime - anchorSec);
+    if (dist > searchWindowSec) continue;
+
+    let matches = 0;
+    for (let j = 0; j < len; j++) {
+      if (normalizeToken(words[i + j]!.w) === tokens[j]) {
+        matches += 1;
+      }
+    }
+    const ratio = matches / len;
+    if (ratio < 0.75) continue;
+
+    if (
+      ratio > bestScore ||
+      (ratio === bestScore && dist < bestDist)
+    ) {
+      bestScore = ratio;
+      bestDist = dist;
+      bestIdx = candIdx;
+    }
+  }
+
+  return bestIdx;
 }

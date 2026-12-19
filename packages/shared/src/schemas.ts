@@ -158,6 +158,8 @@ export const clipSegmentSchema = z
   .object({
     start_sec: z.number().nonnegative(),
     end_sec: z.number().positive(),
+    start_phrase: z.string().trim().max(200).optional(),
+    end_phrase: z.string().trim().max(200).optional(),
   })
   .refine((s) => s.end_sec > s.start_sec, {
     message: "segment end_sec must be greater than start_sec",
@@ -247,6 +249,8 @@ export const llmAnalysisResultSchema = z.object({
         hook_reason: z.string().trim().min(1).max(500),
         start_sec: z.number().nonnegative(),
         end_sec: z.number().positive(),
+        start_phrase: z.string().trim().max(200).optional(),
+        end_phrase: z.string().trim().max(200).optional(),
         segments: z.array(clipSegmentSchema).min(1).max(20).optional(),
         score: clipViralityScoreSchema.optional(),
       }),

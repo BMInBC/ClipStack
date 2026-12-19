@@ -422,13 +422,19 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
         const s = seg.start_sec.toFixed(3);
         const e = seg.end_sec.toFixed(3);
         const segDur = seg.end_sec - seg.start_sec;
+        const isFirst = idx === 0;
+        const isLast = idx === segments.length - 1;
         filterParts.push(
           `[0:v]trim=start=${s}:end=${e},setpts=PTS-STARTPTS[v${idx}]`,
         );
         if (segDur > 0.15) {
-          const fadeOutStart = Math.max(0.03, segDur - 0.055).toFixed(3);
+          // Keep internal stitch fades ultra-short (10ms de-click) so voices snap cleanly
+          // from one point to the next without an audible volume dip or pause.
+          const fadeInDur = isFirst ? 0.025 : 0.01;
+          const fadeOutDur = isLast ? 0.05 : 0.01;
+          const fadeOutStart = Math.max(fadeInDur, segDur - fadeOutDur).toFixed(3);
           filterParts.push(
-            `[0:a]atrim=start=${s}:end=${e},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.03,afade=t=out:st=${fadeOutStart}:d=0.055[a${idx}]`,
+            `[0:a]atrim=start=${s}:end=${e},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=${fadeInDur.toFixed(3)},afade=t=out:st=${fadeOutStart}:d=${fadeOutDur.toFixed(3)}[a${idx}]`,
           );
         } else {
           filterParts.push(

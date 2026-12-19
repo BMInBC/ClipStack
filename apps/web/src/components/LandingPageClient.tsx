@@ -89,9 +89,6 @@ export function LandingPageClient() {
         </nav>
         <div className="flex items-center gap-2.5">
           <ThemeToggle />
-          <Link className="lp-btn lp-btn--dark lp-btn--sm" href="/dashboard">
-            Start Free
-          </Link>
         </div>
       </header>
 
@@ -113,24 +110,21 @@ export function LandingPageClient() {
 
           <h1 className="lp-hero__title">
             <span className="lp-row">
-              <span className="lp-ink">AI</span>
-              <span className="lp-pill">9:16 · 4K</span>
-              <span className="lp-coral">Video Clips</span>
+              <span className="lp-ink">Turn one long video</span>
             </span>
             <span className="lp-row">
-              <span className="lp-mute">from</span>
-              <span className="lp-ink">Long Videos</span>
+              <span className="lp-mute">into</span>
+              <span className="lp-coral">clips ready</span>
             </span>
             <span className="lp-row">
-              <span className="lp-mute">ready to</span>
-              <span className="lp-ink">Publish</span>
+              <span className="lp-mute">to</span>
+              <span className="lp-ink">post.</span>
             </span>
           </h1>
 
           <p className="lp-hero__sub">
-            ClipStack turns video uploads and direct Drive/Dropbox links into
-            clean-boundary single clips and stitched remixes with speaker
-            tracking, draggable transcript handles, and watermark-free exports.
+            Stop scrubbing through hours of footage. ClipStack finds and cuts
+            the moments worth sharing
           </p>
 
           <div className="lp-hero__cta">
@@ -801,14 +795,11 @@ export function LandingPageClient() {
                         )}
                         <p className="lp-plan__desc">{card.desc}</p>
                         <ul className="lp-ticks">
-                          {card.features.map((feat) => (
-                            <li
-                              key={feat.label}
-                              className={feat.included ? "" : "is-off"}
-                            >
-                              {feat.label}
-                            </li>
-                          ))}
+                          {card.features
+                            .filter((feat) => feat.included)
+                            .map((feat) => (
+                              <li key={feat.label}>{feat.label}</li>
+                            ))}
                         </ul>
                       </div>
                       <div className="lp-plan__foot">

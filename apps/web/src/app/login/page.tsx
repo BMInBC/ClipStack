@@ -22,6 +22,8 @@ function formatFirebaseError(err: unknown): string {
       return "Please enter a valid email address.";
     case "auth/popup-closed-by-user":
       return "Google sign-in popup was closed before completing.";
+    case "auth/popup-blocked":
+      return "Your browser blocked the Google sign-in popup. Allow popups for this site and try again.";
     case "auth/operation-not-allowed":
       return "This sign-in method is not enabled yet in your Firebase Console (Authentication → Sign-in method).";
     default:
@@ -78,8 +80,10 @@ function LoginForm() {
     setErrorMsg(null);
     setSubmitting(true);
     try {
-      await signInWithGoogle();
-      router.replace(nextPath.startsWith("/") ? nextPath : "/dashboard");
+      const signedIn = await signInWithGoogle();
+      if (signedIn) {
+        router.replace(nextPath.startsWith("/") ? nextPath : "/dashboard");
+      }
     } catch (err) {
       setErrorMsg(formatFirebaseError(err));
     } finally {

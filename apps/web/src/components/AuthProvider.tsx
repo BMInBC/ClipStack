@@ -12,9 +12,11 @@ import {
 import { usePathname, useRouter } from "next/navigation";
 import {
   createUserWithEmailAndPassword,
+  getRedirectResult,
   onIdTokenChanged,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut as firebaseSignOut,
   type User,
 } from "firebase/auth";
@@ -53,7 +55,7 @@ interface AuthContextValue {
   planSummary: ClientPlanSummary | null;
   refreshSession: () => Promise<void>;
   loading: boolean;
-  signInWithGoogle: () => Promise<void>;
+  signInWithGoogle: () => Promise<boolean>;
   signInWithEmail: (email: string, password: string) => Promise<void>;
   signUpWithEmail: (email: string, password: string) => Promise<void>;
   signOut: () => Promise<void>;
@@ -131,6 +133,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     void initFirebaseAnalytics();
+    void getRedirectResult(getFirebaseAuth()).catch((err) => {
+      console.error("[AuthProvider] redirect sign-in failed:", err);
+    });
   }, []);
 
   useEffect(() => {
@@ -210,13 +215,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [loading, protectedRoute, firebaseUser, pathname, router]);
 
-  const signInWithGoogle = useCallback(async () => {
+  const signInWithGoogle = useCallback(async (): Promise<boolean> => {
     const auth = getFirebaseAuth();
-    const cred = await signInWithPopup(auth, googleAuthProvider);
-    const synced = await syncServerSession(cred.user);
-    setFirebaseUser(cred.user);
+    let user: User;
+    try {
+      const cred = await signInWithPopup(auth, googleAuthProvider);
+      user = cred.user;
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (
+        code === "auth/popup-blocked" ||
+        code === "auth/operation-not-supported-in-this-environment"
+      ) {
+        await signInWithRedirect(auth, googleAuthProvider);
+        return false;
+      }
+      throw err;
+    }
+    const synced = await syncServerSession(user);
+    setFirebaseUser(user);
     setProfile(synced.user);
     setPlanSummary(synced.planSummary);
+    return true;
   }, []);
 
   const signInWithEmail = useCallback(async (email: string, password: string) => {
