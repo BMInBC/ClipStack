@@ -31,8 +31,14 @@ import {
   type WordToken,
 } from "@clipstack/shared";
 import { useAuth } from "@/components/AuthProvider";
+import {
+  ClipGridShowcase,
+  type ClipsViewMode,
+} from "@/components/ClipShowcaseViews";
 import { StudioNav } from "@/components/StudioNav";
 import { formatTimecode } from "@/lib/format";
+
+const CAPTION_PREVIEW_LEAD_SEC = 0.12;
 
 interface ProjectDetail {
   id: string;
@@ -75,6 +81,144 @@ interface StudioAccessInfo {
   planConfig: PlanDefinition;
 }
 
+interface ClipPatch {
+  title?: string;
+  start_sec?: number;
+  end_sec?: number;
+  start_ms?: number;
+  end_ms?: number;
+  segment_index?: number;
+  segments?: ClipSegment[];
+  layout_mode?: LayoutMode;
+  aspect_ratio?: AspectRatio;
+  resolution?: ExportResolution;
+  moving_subject_track?: boolean;
+  crop_by_aspect?: Partial<Record<AspectRatio, { x: number; y: number }>>;
+  crop_config?: { xOffsetRatio: number; autoTrack?: boolean };
+  caption_preset?: string;
+  style_id?: string;
+}
+
+function applyOptimisticClipPatch(clip: ClipItem, patch: ClipPatch): ClipItem {
+  let startSec = clip.start_sec;
+  let endSec = clip.end_sec;
+  let segments = normalizeClipSegments(startSec, endSec, clip.segments).map(
+    (s) => ({ ...s }),
+  );
+
+  if (patch.segments) {
+    segments = patch.segments.map((s) => ({ ...s }));
+    startSec = patch.start_sec ?? Math.min(...segments.map((s) => s.start_sec));
+    endSec = patch.end_sec ?? Math.max(...segments.map((s) => s.end_sec));
+  } else if (patch.start_sec !== undefined || patch.end_sec !== undefined) {
+    startSec = patch.start_sec ?? startSec;
+    endSec = patch.end_sec ?? endSec;
+    if (endSec > startSec) {
+      segments = [{ start_sec: startSec, end_sec: endSec }];
+    }
+  } else if (patch.start_ms !== undefined || patch.end_ms !== undefined) {
+    const idx = Math.min(
+      Math.max(0, patch.segment_index ?? 0),
+      segments.length - 1,
+    );
+    const target = segments[idx];
+    if (target) {
+      const s = (patch.start_ms ?? Math.round(target.start_sec * 1000)) / 1000;
+      const e = (patch.end_ms ?? Math.round(target.end_sec * 1000)) / 1000;
+      if (e > s) {
+        segments[idx] = {
+          start_sec: Number(s.toFixed(3)),
+          end_sec: Number(e.toFixed(3)),
+        };
+        startSec = Math.min(...segments.map((x) => x.start_sec));
+        endSec = Math.max(...segments.map((x) => x.end_sec));
+      }
+    }
+  }
+
+  const layoutMode = patch.layout_mode ?? clip.layout_mode;
+  const edit = clip.edit_data;
+  const nextAspect: AspectRatio = patch.aspect_ratio ?? edit?.output.aspect ?? "9:16";
+  const crops = edit ? { ...edit.reframe.crops } : null;
+  if (crops) {
+    if (patch.crop_by_aspect) {
+      for (const ar of ["9:16", "1:1", "16:9"] as const) {
+        const box = patch.crop_by_aspect[ar];
+        if (box) {
+          crops[ar] = { ...crops[ar], x: box.x, y: box.y };
+        }
+      }
+    }
+    if (patch.crop_config?.xOffsetRatio !== undefined) {
+      crops[nextAspect] = {
+        ...crops[nextAspect],
+        x: patch.crop_config.xOffsetRatio,
+      };
+    }
+  }
+
+  const nextAutoTrack =
+    patch.crop_config?.autoTrack ??
+    edit?.reframe.auto_track ??
+    clip.crop_config.autoTrack ??
+    true;
+  const nextMovingTrack =
+    patch.moving_subject_track ?? edit?.reframe.moving_subject_track ?? false;
+  const nextXOffset =
+    crops && crops[nextAspect]
+      ? crops[nextAspect].x
+      : (patch.crop_config?.xOffsetRatio ??
+        clip.crop_config.xOffsetRatio ??
+        0.5);
+  const nextCaptionPreset =
+    patch.style_id ?? patch.caption_preset ?? clip.caption_preset;
+
+  const nextEdit: ClipEditData | undefined = edit
+    ? {
+        ...edit,
+        source_range: {
+          start_ms: Math.round(startSec * 1000),
+          end_ms: Math.round(endSec * 1000),
+        },
+        segments: segments.map((s) => ({
+          start_ms: Math.round(s.start_sec * 1000),
+          end_ms: Math.round(s.end_sec * 1000),
+        })),
+        output: {
+          ...edit.output,
+          aspect: nextAspect,
+          ...(patch.resolution ? { resolution: patch.resolution } : {}),
+          layout_mode: layoutMode,
+        },
+        reframe: {
+          ...edit.reframe,
+          crops: crops ?? edit.reframe.crops,
+          auto_track: nextMovingTrack ? false : nextAutoTrack,
+          moving_subject_track: nextMovingTrack,
+        },
+        captions: {
+          ...edit.captions,
+          style_id: nextCaptionPreset,
+        },
+      }
+    : edit;
+
+  return {
+    ...clip,
+    title: patch.title ?? clip.title,
+    start_sec: startSec,
+    end_sec: endSec,
+    segments,
+    layout_mode: layoutMode,
+    crop_config: {
+      xOffsetRatio: nextXOffset,
+      autoTrack: nextMovingTrack ? false : nextAutoTrack,
+    },
+    caption_preset: nextCaptionPreset,
+    edit_data: nextEdit,
+  };
+}
+
 const PIPELINE_STAGES: Array<{
   key: ProjectStatus;
   label: string;
@@ -110,7 +254,12 @@ const PIPELINE_STAGES: Array<{
 export default function ProjectStudioPage() {
   const params = useParams<{ id: string }>();
   const projectId = params.id;
-  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const primaryVideoRef = useRef<HTMLVideoElement | null>(null);
+  const standbyVideoRef = useRef<HTMLVideoElement | null>(null);
+  const activeDeckRef = useRef<0 | 1>(0);
+  const [activeDeck, setActiveDeck] = useState<0 | 1>(0);
+  const [primaryReady, setPrimaryReady] = useState(false);
+  const standbyTargetRef = useRef<number | null>(null);
   const pendingSeekRef = useRef<{ time: number; autoPlay: boolean } | null>(
     null,
   );
@@ -137,6 +286,7 @@ export default function ProjectStudioPage() {
   >({});
 
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
+  const [clipsViewMode, setClipsViewMode] = useState<ClipsViewMode>("list");
   const [playerMode, setPlayerMode] = useState<"proxy" | "rendered">("proxy");
   const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
@@ -172,6 +322,8 @@ export default function ProjectStudioPage() {
   const [isRemixing, setIsRemixing] = useState(false);
   const [remixError, setRemixError] = useState<string | null>(null);
   const knownClipIdsRef = useRef<Set<string> | null>(null);
+  const clipsRef = useRef<ClipItem[]>([]);
+  const patchVersionsRef = useRef<Record<string, number>>({});
   const activeSegmentIndexRef = useRef<number>(0);
   const seekingTargetRef = useRef<{
     segIdx: number;
@@ -460,6 +612,65 @@ export default function ProjectStudioPage() {
       ? activeClip.preview_url
       : project?.proxy_url ?? null;
 
+  const getActiveVideo = useCallback(() => {
+    if (effectivePlayerMode === "rendered") return primaryVideoRef.current;
+    return activeDeckRef.current === 0
+      ? primaryVideoRef.current
+      : standbyVideoRef.current;
+  }, [effectivePlayerMode]);
+
+  const getStandbyVideo = useCallback(() => {
+    if (effectivePlayerMode !== "proxy") return null;
+    return activeDeckRef.current === 0
+      ? standbyVideoRef.current
+      : primaryVideoRef.current;
+  }, [effectivePlayerMode]);
+
+  const getNextPreloadTime = useCallback(
+    (segIdx: number): number | null => {
+      if (effectivePlayerMode !== "proxy") return null;
+      const nextSeg = activeSegments[segIdx + 1];
+      if (nextSeg) return nextSeg.start_sec;
+      if (loopClip && activeSegments.length > 0) {
+        return activeSegments[0]!.start_sec;
+      }
+      const nextClip = activeList[activeClipIndex + 1];
+      if (nextClip) {
+        const nextClipSegs = normalizeClipSegments(
+          nextClip.start_sec,
+          nextClip.end_sec,
+          nextClip.segments,
+        );
+        if (nextClipSegs[0]) return nextClipSegs[0].start_sec;
+      }
+      return null;
+    },
+    [effectivePlayerMode, activeSegments, loopClip, activeList, activeClipIndex],
+  );
+
+  const preloadStandbyAt = useCallback(
+    (targetTime: number | null) => {
+      if (targetTime === null || effectivePlayerMode !== "proxy") {
+        standbyTargetRef.current = null;
+        return;
+      }
+      standbyTargetRef.current = targetTime;
+      const standby = getStandbyVideo();
+      if (!standby || standby.readyState < 1) return;
+      if (
+        standby.paused &&
+        !standby.seeking &&
+        Math.abs(standby.currentTime - targetTime) <= 0.08
+      ) {
+        return;
+      }
+      standby.pause();
+      standby.muted = true;
+      standby.currentTime = targetTime;
+    },
+    [effectivePlayerMode, getStandbyVideo],
+  );
+
   const scrollTranscriptToTime = useCallback((targetSec: number) => {
     const container = transcriptContainerRef.current;
     if (!container) return;
@@ -481,7 +692,45 @@ export default function ProjectStudioPage() {
 
   const seekProxyToSegment = useCallback(
     (segIdx: number, targetTime: number, autoPlay = false) => {
-      const video = videoRef.current;
+      const standby = getStandbyVideo();
+      const canInstantSwap =
+        effectivePlayerMode === "proxy" &&
+        Boolean(standby) &&
+        standby!.readyState >= 2 &&
+        !standby!.seeking &&
+        Math.abs(standby!.currentTime - targetTime) <= 0.18;
+
+      if (canInstantSwap && standby) {
+        const outgoing = getActiveVideo();
+        standby.muted = isMuted;
+        if (autoPlay) {
+          void standby.play().catch(() => {});
+        }
+        if (outgoing && outgoing !== standby) {
+          outgoing.pause();
+          outgoing.muted = true;
+        }
+        const nextDeck: 0 | 1 = activeDeckRef.current === 0 ? 1 : 0;
+        activeDeckRef.current = nextDeck;
+        setActiveDeck(nextDeck);
+        activeSegmentIndexRef.current = segIdx;
+        seekingTargetRef.current = null;
+        setCurrentTime(standby.currentTime);
+
+        const nextPreload = getNextPreloadTime(segIdx);
+        if (outgoing && outgoing !== standby && nextPreload !== null) {
+          standbyTargetRef.current = nextPreload;
+          if (
+            outgoing.readyState >= 1 &&
+            Math.abs(outgoing.currentTime - nextPreload) > 0.08
+          ) {
+            outgoing.currentTime = nextPreload;
+          }
+        }
+        return;
+      }
+
+      const video = getActiveVideo();
       activeSegmentIndexRef.current = segIdx;
       seekingTargetRef.current = {
         segIdx,
@@ -494,9 +743,51 @@ export default function ProjectStudioPage() {
       if (autoPlay) {
         void video.play().catch(() => {});
       }
+      preloadStandbyAt(getNextPreloadTime(segIdx));
     },
-    [],
+    [
+      effectivePlayerMode,
+      getActiveVideo,
+      getStandbyVideo,
+      getNextPreloadTime,
+      preloadStandbyAt,
+      isMuted,
+    ],
   );
+
+  // Reset primaryReady when videoSrc changes so standby never contends on initial load
+  useEffect(() => {
+    setPrimaryReady(false);
+  }, [videoSrc]);
+
+  // Reset to primary deck whenever switching to rendered playback
+  useEffect(() => {
+    if (effectivePlayerMode !== "rendered") return;
+    standbyTargetRef.current = null;
+    if (activeDeckRef.current !== 0) {
+      activeDeckRef.current = 0;
+      setActiveDeck(0);
+    }
+    if (standbyVideoRef.current) {
+      standbyVideoRef.current.pause();
+      standbyVideoRef.current.muted = true;
+    }
+  }, [effectivePlayerMode]);
+
+  // Keep standby deck pre-cued on the upcoming cut or next clip for instant swaps
+  useEffect(() => {
+    if (effectivePlayerMode !== "proxy" || activeSegments.length === 0) return;
+    const nextPreload = getNextPreloadTime(activeSegmentIndexRef.current);
+    preloadStandbyAt(nextPreload);
+  }, [
+    effectivePlayerMode,
+    activeClip?.id,
+    activeSegments,
+    loopClip,
+    activeDeck,
+    getNextPreloadTime,
+    preloadStandbyAt,
+  ]);
 
   // Keep proxy video positioned inside the newly selected clip (including initial load & post-remix)
   useEffect(() => {
@@ -512,7 +803,7 @@ export default function ProjectStudioPage() {
     const firstStart = activeSegments[0]!.start_sec;
     scrollTranscriptToTime(firstStart);
 
-    const video = videoRef.current;
+    const video = getActiveVideo();
     if (video && video.readyState >= 1) {
       seekProxyToSegment(0, firstStart, !video.paused);
     } else {
@@ -526,12 +817,13 @@ export default function ProjectStudioPage() {
     activeClip,
     activeSegments,
     effectivePlayerMode,
+    getActiveVideo,
     seekProxyToSegment,
     scrollTranscriptToTime,
   ]);
 
   const syncPlaybackBounds = useCallback(() => {
-    const video = videoRef.current;
+    const video = getActiveVideo();
     if (!video) return;
 
     const t = video.currentTime;
@@ -569,6 +861,7 @@ export default function ProjectStudioPage() {
       if (matchIdx !== -1) {
         segIdx = matchIdx;
         activeSegmentIndexRef.current = segIdx;
+        preloadStandbyAt(getNextPreloadTime(segIdx));
       } else {
         const upcomingIdx = activeSegments.findIndex((s) => s.start_sec > t);
         const jumpIdx = upcomingIdx !== -1 ? upcomingIdx : 0;
@@ -583,8 +876,8 @@ export default function ProjectStudioPage() {
 
     const currentSeg = activeSegments[segIdx]!;
     const nextSeg = activeSegments[segIdx + 1];
-    // Jump immediately once reaching the end of an internal cut so proxy preview transitions stay tight.
-    const cutTriggerOffset = nextSeg ? 0.02 : 0.035;
+    // Trigger immediately before segment end so pre-cued dual-deck swap is razor-sharp.
+    const cutTriggerOffset = nextSeg ? 0.015 : 0.03;
     if (t >= currentSeg.end_sec - cutTriggerOffset) {
       if (nextSeg) {
         seekProxyToSegment(segIdx + 1, nextSeg.start_sec, !video.paused);
@@ -605,23 +898,21 @@ export default function ProjectStudioPage() {
     clipBoundedMode,
     activeSegments,
     loopClip,
+    getActiveVideo,
+    getNextPreloadTime,
+    preloadStandbyAt,
     seekProxyToSegment,
   ]);
 
   // Sync video time updates & run 60fps boundary monitor in proxy clip-bounded mode
   useEffect(() => {
-    const video = videoRef.current;
+    const video = getActiveVideo();
     if (!video) return;
 
     video.addEventListener("timeupdate", syncPlaybackBounds);
     let rafId: number | null = null;
 
-    if (
-      isPlaying &&
-      effectivePlayerMode === "proxy" &&
-      clipBoundedMode &&
-      activeSegments.length > 0
-    ) {
+    if (isPlaying && effectivePlayerMode === "proxy") {
       const tick = () => {
         syncPlaybackBounds();
         rafId = window.requestAnimationFrame(tick);
@@ -637,10 +928,12 @@ export default function ProjectStudioPage() {
     };
   }, [
     videoSrc,
+    activeDeck,
     isPlaying,
     effectivePlayerMode,
     clipBoundedMode,
     activeSegments,
+    getActiveVideo,
     syncPlaybackBounds,
   ]);
 
@@ -665,14 +958,15 @@ export default function ProjectStudioPage() {
       scrollTranscriptToTime(targetSeg.start_sec);
 
       if (targetMode === "rendered" && clip.preview_url) {
+        const renderedVideo = primaryVideoRef.current;
         if (
           effectivePlayerMode === "rendered" &&
-          videoRef.current &&
+          renderedVideo &&
           activeClip?.id === clip.id
         ) {
-          videoRef.current.currentTime = 0;
+          renderedVideo.currentTime = 0;
           setCurrentTime(0);
-          void videoRef.current.play().catch(() => {});
+          void renderedVideo.play().catch(() => {});
         } else {
           pendingSeekRef.current = { time: 0, autoPlay: true };
           setPlayerMode("rendered");
@@ -682,10 +976,12 @@ export default function ProjectStudioPage() {
       }
 
       setClipBoundedMode(true);
+      const activeVideo = getActiveVideo();
+      const standbyVideo = getStandbyVideo();
       if (
         effectivePlayerMode === "proxy" &&
-        videoRef.current &&
-        videoRef.current.readyState >= 1
+        ((activeVideo && activeVideo.readyState >= 1) ||
+          (standbyVideo && standbyVideo.readyState >= 2))
       ) {
         seekProxyToSegment(clampedIdx, targetSeg.start_sec, true);
       } else {
@@ -697,6 +993,8 @@ export default function ProjectStudioPage() {
     [
       effectivePlayerMode,
       activeClip?.id,
+      getActiveVideo,
+      getStandbyVideo,
       scrollTranscriptToTime,
       seekProxyToSegment,
     ],
@@ -709,13 +1007,42 @@ export default function ProjectStudioPage() {
     [handlePreviewSegment],
   );
 
+  const switchClipsView = useCallback((nextView: ClipsViewMode) => {
+    if (nextView === "grid") {
+      primaryVideoRef.current?.pause();
+      standbyVideoRef.current?.pause();
+      setIsPlaying(false);
+    }
+    setClipsViewMode(nextView);
+  }, []);
+
+  const handleOpenClipInEditor = useCallback(
+    (clipId: string) => {
+      const target = clipsRef.current.find((c) => c.id === clipId);
+      setSelectedClipId(clipId);
+      if (target) {
+        const isRemix =
+          normalizeClipSegments(
+            target.start_sec,
+            target.end_sec,
+            target.segments,
+          ).length > 1;
+        setRightTab(isRemix ? "remixed" : "single");
+      }
+      setClipsViewMode("list");
+    },
+    [],
+  );
+
   const handleTogglePlayClip = useCallback(() => {
-    const video = videoRef.current;
+    const video = getActiveVideo();
     if (!video || !activeClip) return;
     if (!video.paused) {
       video.pause();
+      setIsPlaying(false);
       return;
     }
+    setIsPlaying(true);
     if (effectivePlayerMode === "proxy" && activeSegments.length > 0) {
       setClipBoundedMode(true);
       const matchIdx = activeSegments.findIndex(
@@ -726,30 +1053,40 @@ export default function ProjectStudioPage() {
         return;
       }
       activeSegmentIndexRef.current = matchIdx;
+      preloadStandbyAt(getNextPreloadTime(matchIdx));
     }
-    void video.play().catch(() => {});
-  }, [activeClip, activeSegments, effectivePlayerMode, seekProxyToSegment]);
+    void video.play().catch(() => {
+      if (video.paused) setIsPlaying(false);
+    });
+  }, [
+    activeClip,
+    activeSegments,
+    effectivePlayerMode,
+    getActiveVideo,
+    getNextPreloadTime,
+    preloadStandbyAt,
+    seekProxyToSegment,
+  ]);
 
-  const patchClip = async (
-    clipId: string,
-    patch: Partial<{
-      title: string;
-      start_sec: number;
-      end_sec: number;
-      start_ms: number;
-      end_ms: number;
-      segment_index: number;
-      segments: ClipSegment[];
-      layout_mode: LayoutMode;
-      aspect_ratio: AspectRatio;
-      resolution: ExportResolution;
-      moving_subject_track: boolean;
-      crop_by_aspect: Partial<Record<AspectRatio, { x: number; y: number }>>;
-      crop_config: { xOffsetRatio: number; autoTrack?: boolean };
-      caption_preset: string;
-      style_id: string;
-    }>,
-  ) => {
+  useEffect(() => {
+    clipsRef.current = clips;
+  }, [clips]);
+
+  const patchClip = async (clipId: string, patch: ClipPatch) => {
+    const snapshot = clipsRef.current.find((c) => c.id === clipId);
+    const version = (patchVersionsRef.current[clipId] ?? 0) + 1;
+    patchVersionsRef.current[clipId] = version;
+
+    if (snapshot) {
+      const optimistic = applyOptimisticClipPatch(snapshot, patch);
+      clipsRef.current = clipsRef.current.map((c) =>
+        c.id === clipId ? optimistic : c,
+      );
+      setClips((prev) =>
+        prev.map((c) => (c.id === clipId ? optimistic : c)),
+      );
+    }
+
     setSavingClipId(clipId);
     setClipActionError((prev) => {
       const next = { ...prev };
@@ -762,6 +1099,7 @@ export default function ProjectStudioPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(patch),
       });
+      if (patchVersionsRef.current[clipId] !== version) return;
       if (res.ok) {
         const data = (await res.json()) as { clip: ClipItem };
         setClips((prev) =>
@@ -769,12 +1107,27 @@ export default function ProjectStudioPage() {
         );
       } else {
         const err = (await res.json().catch(() => ({}))) as { error?: string };
+        if (snapshot) {
+          setClips((prev) =>
+            prev.map((c) => (c.id === clipId ? snapshot : c)),
+          );
+        }
         if (err.error) {
           setClipActionError((prev) => ({ ...prev, [clipId]: err.error! }));
         }
       }
+    } catch {
+      if (patchVersionsRef.current[clipId] === version && snapshot) {
+        setClips((prev) =>
+          prev.map((c) => (c.id === clipId ? snapshot : c)),
+        );
+        setClipActionError((prev) => ({
+          ...prev,
+          [clipId]: "Failed to save clip update. Please try again.",
+        }));
+      }
     } finally {
-      setSavingClipId(null);
+      setSavingClipId((curr) => (curr === clipId ? null : curr));
     }
   };
 
@@ -890,15 +1243,16 @@ export default function ProjectStudioPage() {
       pendingSeekRef.current = { time: token.s, autoPlay: true };
       setPlayerMode("proxy");
       setCurrentTime(token.s);
-    } else if (videoRef.current) {
+    } else if (getActiveVideo()) {
+      const activeVideo = getActiveVideo()!;
       if (trimMode === "seek") {
         setClipBoundedMode(withinActive);
       }
       if (withinActive) {
-        seekProxyToSegment(matchIdx, token.s, !videoRef.current.paused);
+        seekProxyToSegment(matchIdx, token.s, !activeVideo.paused);
       } else {
         seekingTargetRef.current = null;
-        videoRef.current.currentTime = token.s;
+        activeVideo.currentTime = token.s;
         setCurrentTime(token.s);
       }
     } else {
@@ -1112,7 +1466,7 @@ export default function ProjectStudioPage() {
     return nearestPastIdx !== -1 ? nearestPastIdx : 0;
   }, [activeSegments, currentTime]);
 
-  const activeCaptionLine = useMemo(() => {
+  const activeSegmentCaptionLines = useMemo(() => {
     if (!activeClip || activeSegments.length === 0 || words.length === 0) {
       return [];
     }
@@ -1124,28 +1478,51 @@ export default function ProjectStudioPage() {
     );
     if (segWords.length === 0) return [];
 
+    const wordsPerLine = Math.max(
+      1,
+      Math.min(10, brandKit.wordsPerLine || 4),
+    );
     const lines: WordToken[][] = [];
-    for (let i = 0; i < segWords.length; i += 4) {
-      lines.push(segWords.slice(i, i + 4));
+    for (let i = 0; i < segWords.length; i += wordsPerLine) {
+      lines.push(segWords.slice(i, i + wordsPerLine));
     }
-    const matching = lines.find((line) => {
+    return lines;
+  }, [activeClip, activeSegments, activeCutIndex, words, brandKit.wordsPerLine]);
+
+  const activeCaptionLine = useMemo(() => {
+    if (activeSegmentCaptionLines.length === 0) return [];
+    const captionTime = currentTime + CAPTION_PREVIEW_LEAD_SEC;
+
+    for (let i = 0; i < activeSegmentCaptionLines.length; i++) {
+      const line = activeSegmentCaptionLines[i]!;
       const first = line[0];
       const last = line[line.length - 1];
-      return (
-        first &&
-        last &&
-        currentTime >= first.s - 0.05 &&
-        currentTime <= last.e + 0.25
-      );
-    });
-    if (matching) return matching;
+      if (!first || !last) continue;
 
-    const upcoming = lines.find((line) => {
+      const nextFirst = activeSegmentCaptionLines[i + 1]?.[0];
+      const lineEnd = nextFirst
+        ? Math.min(last.e + 0.25, nextFirst.s)
+        : last.e + 0.25;
+
+      if (
+        captionTime >= first.s - 0.04 &&
+        (nextFirst ? captionTime < lineEnd : captionTime <= lineEnd)
+      ) {
+        return line;
+      }
+    }
+
+    const upcoming = activeSegmentCaptionLines.find((line) => {
       const first = line[0];
-      return first && first.s > currentTime;
+      return first && first.s >= captionTime;
     });
-    return upcoming ?? lines[0] ?? [];
-  }, [activeClip, activeSegments, activeCutIndex, words, currentTime]);
+    return (
+      upcoming ??
+      activeSegmentCaptionLines[activeSegmentCaptionLines.length - 1] ??
+      activeSegmentCaptionLines[0] ??
+      []
+    );
+  }, [activeSegmentCaptionLines, currentTime]);
 
   const activeStyleId =
     activeClip?.edit_data?.captions?.style_id ??
@@ -1228,6 +1605,7 @@ export default function ProjectStudioPage() {
 
   const renderCaptionPreview = () => {
     if (activeCaptionLine.length === 0) return null;
+    const captionTime = currentTime + CAPTION_PREVIEW_LEAD_SEC;
     return (
       <div className="absolute inset-x-2 bottom-12 text-center font-bold leading-snug">
         <span
@@ -1246,7 +1624,7 @@ export default function ProjectStudioPage() {
               key={`${wIdx}-${word.s}`}
               style={{
                 color:
-                  currentTime >= word.s
+                  captionTime >= word.s
                     ? activePreset.primaryHex
                     : activePreset.secondaryHex,
               }}
@@ -1473,6 +1851,29 @@ export default function ProjectStudioPage() {
               <div className="glass-card-subtle h-[520px] animate-pulse rounded-2xl lg:col-span-7" />
               <div className="glass-card-subtle h-[520px] animate-pulse rounded-2xl lg:col-span-5" />
             </div>
+          ) : clipsViewMode === "grid" && clips.length > 0 ? (
+            <ClipGridShowcase
+              clips={clips}
+              selectedClipId={selectedClipId}
+              initialFilter={rightTab}
+              proxyUrl={project?.proxy_url ?? null}
+              words={words}
+              faceTrack={project?.face_track}
+              brandKit={brandKit}
+              effectivePlanTier={effectivePlanTier}
+              renderProgress={renderProgress}
+              onSwitchToList={() => switchClipsView("list")}
+              onEditInStudio={handleOpenClipInEditor}
+              onTriggerExport={(clip, aspectRatio) => {
+                const res =
+                  clip.edit_data?.output?.resolution ??
+                  effectivePlanConfig.maxExportResolution;
+                void handleTriggerRender(clip.id, {
+                  resolution: res,
+                  aspectRatio,
+                });
+              }}
+            />
           ) : (
             <div className="mt-6 grid gap-6 lg:grid-cols-12">
               {/* Left 7 Columns: Video Player + 9:16 Framing Preview + Word Transcript */}
@@ -1559,21 +1960,42 @@ export default function ProjectStudioPage() {
                           key={
                             effectivePlayerMode === "rendered"
                               ? `rendered-${activeClip?.id ?? "none"}`
-                              : `proxy-${project?.id ?? "none"}`
+                              : `proxy-a-${project?.id ?? "none"}`
                           }
-                          ref={videoRef}
+                          ref={primaryVideoRef}
                           src={videoSrc}
-                          muted={isMuted}
-                          controls={effectivePlayerMode === "rendered" || !clipBoundedMode}
+                          preload="auto"
+                          playsInline
+                          muted={
+                            effectivePlayerMode === "rendered" || activeDeck === 0
+                              ? isMuted
+                              : true
+                          }
+                          controls={
+                            effectivePlayerMode === "rendered" ||
+                            (!clipBoundedMode && activeDeck === 0)
+                          }
                           onClick={
-                            effectivePlayerMode === "proxy" && clipBoundedMode
+                            effectivePlayerMode === "proxy" &&
+                            clipBoundedMode &&
+                            activeDeck === 0
                               ? handleTogglePlayClip
                               : undefined
                           }
+                          onCanPlay={() => {
+                            setPrimaryReady(true);
+                          }}
                           onLoadedMetadata={(e) => {
                             const v = e.currentTarget;
                             if (effectivePlayerMode === "rendered") {
                               setRenderedDuration(v.duration || 0);
+                            }
+                            if (effectivePlayerMode === "proxy" && activeDeckRef.current !== 0) {
+                              if (standbyTargetRef.current !== null) {
+                                v.muted = true;
+                                v.currentTime = standbyTargetRef.current;
+                              }
+                              return;
                             }
                             if (pendingSeekRef.current) {
                               const pending = pendingSeekRef.current;
@@ -1602,11 +2024,11 @@ export default function ProjectStudioPage() {
                               );
                             }
                           }}
-                          onPlay={() => {
+                          onPlay={(e) => {
+                            if (e.currentTarget !== getActiveVideo()) return;
                             setIsPlaying(true);
-                            const v = videoRef.current;
+                            const v = e.currentTarget;
                             if (
-                              v &&
                               effectivePlayerMode === "proxy" &&
                               clipBoundedMode &&
                               activeSegments.length > 0 &&
@@ -1629,14 +2051,109 @@ export default function ProjectStudioPage() {
                               }
                             }
                           }}
-                          onPause={() => setIsPlaying(false)}
-                          onEnded={() => setIsPlaying(false)}
+                          onPause={(e) => {
+                            if (e.currentTarget !== getActiveVideo()) return;
+                            setIsPlaying(false);
+                          }}
+                          onEnded={(e) => {
+                            if (e.currentTarget !== getActiveVideo()) return;
+                            setIsPlaying(false);
+                          }}
                           className={`aspect-video w-full object-contain ${
+                            effectivePlayerMode === "rendered" || activeDeck === 0
+                              ? "relative z-[1] opacity-100"
+                              : "relative z-0 opacity-0 pointer-events-none"
+                          } ${
                             effectivePlayerMode === "proxy" && clipBoundedMode
                               ? "cursor-pointer"
                               : ""
                           }`}
                         />
+
+                        {effectivePlayerMode === "proxy" &&
+                          primaryReady &&
+                          activeSegments.length > 1 && (
+                          <video
+                            key={`proxy-b-${project?.id ?? "none"}`}
+                            ref={standbyVideoRef}
+                            src={videoSrc}
+                            preload="auto"
+                            playsInline
+                            muted={activeDeck === 1 ? isMuted : true}
+                            controls={!clipBoundedMode && activeDeck === 1}
+                            onClick={
+                              clipBoundedMode && activeDeck === 1
+                                ? handleTogglePlayClip
+                                : undefined
+                            }
+                            onLoadedMetadata={(e) => {
+                              const v = e.currentTarget;
+                              if (activeDeckRef.current !== 1) {
+                                if (standbyTargetRef.current !== null) {
+                                  v.muted = true;
+                                  v.currentTime = standbyTargetRef.current;
+                                }
+                                return;
+                              }
+                              if (pendingSeekRef.current) {
+                                const pending = pendingSeekRef.current;
+                                pendingSeekRef.current = null;
+                                const segMatchIdx = Math.max(
+                                  0,
+                                  activeSegments.findIndex(
+                                    (s) =>
+                                      pending.time >= s.start_sec - 0.05 &&
+                                      pending.time <= s.end_sec + 0.05,
+                                  ),
+                                );
+                                seekProxyToSegment(
+                                  segMatchIdx,
+                                  pending.time,
+                                  pending.autoPlay,
+                                );
+                              }
+                            }}
+                            onPlay={(e) => {
+                              if (e.currentTarget !== getActiveVideo()) return;
+                              setIsPlaying(true);
+                              const v = e.currentTarget;
+                              if (
+                                clipBoundedMode &&
+                                activeSegments.length > 0 &&
+                                !seekingTargetRef.current
+                              ) {
+                                const t = v.currentTime;
+                                const insideIdx = activeSegments.findIndex(
+                                  (s) =>
+                                    t >= s.start_sec - 0.12 &&
+                                    t < s.end_sec - 0.08,
+                                );
+                                if (insideIdx === -1) {
+                                  seekProxyToSegment(
+                                    0,
+                                    activeSegments[0]!.start_sec,
+                                    true,
+                                  );
+                                } else {
+                                  activeSegmentIndexRef.current = insideIdx;
+                                }
+                              }
+                            }}
+                            onPause={(e) => {
+                              if (e.currentTarget !== getActiveVideo()) return;
+                              setIsPlaying(false);
+                            }}
+                            onEnded={(e) => {
+                              if (e.currentTarget !== getActiveVideo()) return;
+                              setIsPlaying(false);
+                            }}
+                            className={`absolute inset-0 h-full w-full object-contain ${
+                              activeDeck === 1
+                                ? "z-[1] opacity-100"
+                                : "z-0 opacity-0 pointer-events-none"
+                            } ${clipBoundedMode ? "cursor-pointer" : ""}`}
+                          />
+                        )}
 
                         {effectivePlayerMode === "proxy" &&
                           clipBoundedMode &&
@@ -1743,7 +2260,8 @@ export default function ProjectStudioPage() {
                         aria-valuemax={Math.round(previewSpanSec)}
                         aria-valuenow={Math.round(previewElapsedSec)}
                         onClick={(e) => {
-                          if (!videoRef.current) return;
+                          const activeVideo = getActiveVideo();
+                          if (!activeVideo) return;
                           const rect = e.currentTarget.getBoundingClientRect();
                           const ratio = Math.min(
                             1,
@@ -1767,10 +2285,10 @@ export default function ProjectStudioPage() {
                             seekProxyToSegment(
                               targetSegIdx,
                               targetSec,
-                              !videoRef.current.paused,
+                              !activeVideo.paused,
                             );
                           } else {
-                            videoRef.current.currentTime = targetSec;
+                            activeVideo.currentTime = targetSec;
                             setCurrentTime(targetSec);
                           }
                         }}
@@ -2067,8 +2585,10 @@ export default function ProjectStudioPage() {
                           }
 
                           return words.map((token, idx) => {
+                            const transcriptSyncTime = currentTime + 0.08;
                             const isCurrent =
-                              currentTime >= token.s && currentTime <= token.e;
+                              transcriptSyncTime >= token.s &&
+                              transcriptSyncTime <= token.e + 0.04;
                             const inActiveClip = activeSegments.some(
                               (s) => token.e > s.start_sec && token.s < s.end_sec,
                             );
@@ -2230,6 +2750,29 @@ export default function ProjectStudioPage() {
                         Remixed ({remixedClips.length})
                       </button>
                     </div>
+
+                    {clips.length > 0 && (
+                      <div className="flex shrink-0 items-center gap-0.5 rounded-full border border-[#deded9] bg-[#ececea] p-1">
+                        <button
+                          type="button"
+                          onClick={() => switchClipsView("list")}
+                          title="List view"
+                          aria-label="List view"
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-[#111111] text-white shadow-sm"
+                        >
+                          <Icon icon="solar:list-linear" className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => switchClipsView("grid")}
+                          title="Grid view"
+                          aria-label="Grid view"
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[#6f6f6d] transition hover:text-[#111111]"
+                        >
+                          <Icon icon="solar:widget-2-linear" className="h-4 w-4" />
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                   <div className="studio-scroll mt-4 max-h-[760px] space-y-4 overflow-y-auto pr-1">

@@ -4,6 +4,7 @@ import { useState, type FormEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { EXTRA_SEAT_CONFIG, formatNgn, hasPlanFeature, PLAN_CONFIG } from "@clipstack/shared";
+import { HeroPipelineStage } from "@/components/HeroPipelineStage";
 import { ThemeToggle } from "@/components/ThemeToggle";
 
 const TESTIMONIALS = [
@@ -50,9 +51,6 @@ const WORKFLOW_MODES = [
 
 export function LandingPageClient() {
   const router = useRouter();
-  const [activeAction, setActiveAction] = useState<
-    "export" | "track" | "brandkit"
-  >("export");
   const [quoteIdx, setQuoteIdx] = useState(0);
   const [workflowTab, setWorkflowTab] = useState<"cuts" | "reframe" | "publish">(
     "reframe",
@@ -137,58 +135,7 @@ export function LandingPageClient() {
           </div>
 
           <div className="lp-stage" id="gallery">
-            <figure className="lp-tile lp-tile--left">
-              <div className="lp-tile__img lp-img-retro" />
-              <figcaption>
-                <span>STUDIO.MP4</span>
-                <em>Uploaded</em>
-              </figcaption>
-            </figure>
-
-            <figure className="lp-tile lp-tile--right">
-              <div className="lp-tile__img lp-img-dusk" />
-              <figcaption>
-                <span>Stitched Remix</span>
-                <em>Est. 88/100</em>
-              </figcaption>
-            </figure>
-
-            <div className="lp-slots">
-              <div className="lp-slots__head">
-                <span>Clean clip boundaries</span>
-                <span>6 / 6 snapped</span>
-              </div>
-              <div className="lp-slots__row">
-                <i className="lp-slot lp-s1" />
-                <i className="lp-slot lp-s2" />
-                <i className="lp-slot lp-s3" />
-                <i className="lp-slot lp-s4" />
-              </div>
-            </div>
-
-            <div className="lp-actions">
-              <button
-                type="button"
-                onClick={() => setActiveAction("export")}
-                className={`lp-act ${activeAction === "export" ? "lp-act--on" : ""}`}
-              >
-                ▶ Export 4K MP4
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveAction("track")}
-                className={`lp-act ${activeAction === "track" ? "lp-act--on" : ""}`}
-              >
-                ◔ Speaker Track
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveAction("brandkit")}
-                className={`lp-act ${activeAction === "brandkit" ? "lp-act--on" : ""}`}
-              >
-                ◌ Brand Kit
-              </button>
-            </div>
+            <HeroPipelineStage />
           </div>
 
           <ul className="lp-pillars">

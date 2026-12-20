@@ -77,6 +77,30 @@ describe("generateAssCaptions", () => {
       /Dialogue: 0,0:00:00\.00,0:00:01\.35,Default,,0,0,0,,\{\\k35\}Turn \{\\k30\}\{\\k30\}one \{\\k40\}video/,
     );
   });
+
+  it("shifts captions earlier with timingOffsetSec, clamps line ends against next line, and avoids centisecond drift", () => {
+    const words: WordToken[] = [
+      { w: "you'd", s: 0.04, e: 0.24 },
+      { w: "assume", s: 0.245, e: 0.505 },
+      { w: "he", s: 0.51, e: 0.65 },
+      { w: "took", s: 0.655, e: 0.9 },
+      { w: "it", s: 0.9, e: 1.1 },
+    ];
+
+    const ass = generateAssCaptions({
+      words,
+      clipStartSec: 0,
+      clipEndSec: 1.5,
+      brandKit: { wordsPerLine: 2 },
+      timingOffsetSec: -0.08,
+    });
+
+    // First line shifts to 0.00 and clamps end against line 2 start (0.51 - 0.08 = 0.43)
+    // 0.245 - 0.08 = 0.165 rounds to 17cs (1cs gap after 16cs); 0.505 - 0.08 = 0.425 rounds to 43cs (26cs dur)
+    assert.match(ass, /Dialogue: 0,0:00:00\.00,0:00:00\.43,Default,,0,0,0,,\{\\k16\}you'd \{\\k1\}\{\\k26\}assume/);
+    assert.match(ass, /Dialogue: 0,0:00:00\.43,0:00:00\.82,Default,,0,0,0,,\{\\k14\}he \{\\k25\}took/);
+    assert.match(ass, /Dialogue: 0,0:00:00\.82,0:00:01\.02,Default,,0,0,0,,\{\\k20\}it/);
+  });
 });
 
 describe("generateSrtCaptions", () => {

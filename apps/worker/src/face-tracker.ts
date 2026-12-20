@@ -301,7 +301,7 @@ function simplifyKeyframes(keyframes: CropKeyframe[]): CropKeyframe[] {
     const deltaToNext = Math.abs(next.x - curr.x);
     const isCutBoundary = next.t - curr.t <= 0.02 || curr.t - prev.t <= 0.02;
 
-    if (deltaFromPrev >= 0.018 || deltaToNext >= 0.15 || isCutBoundary) {
+    if (deltaFromPrev >= 0.012 || deltaToNext >= 0.1 || isCutBoundary) {
       result.push(curr);
     }
   }
@@ -337,6 +337,9 @@ async function trackRange(options: {
   let missingFaceSec = 0;
   let smoothedRatio: number | null = null;
   const dt = 1 / Math.max(0.1, fps);
+  const cropAlpha = 1 - Math.exp(-dt / 0.12);
+  const missingAlpha = 1 - Math.exp(-dt / 0.25);
+  const energyPriorWeight = Math.exp(-dt / 0.15);
   const rawTrack: CropKeyframe[] = [];
 
   await streamRawRgbFrames(
@@ -356,7 +359,7 @@ async function trackRange(options: {
         smoothedRatio =
           smoothedRatio === null
             ? targetRatio
-            : smoothedRatio + (targetRatio - smoothedRatio) * 0.15;
+            : smoothedRatio + (targetRatio - smoothedRatio) * missingAlpha;
         rawTrack.push({
           t: localTime,
           x: Number(clamp01(smoothedRatio).toFixed(4)),
@@ -373,7 +376,8 @@ async function trackRange(options: {
         const currMotion = computeMouthMotionEnergy(prevRgb, rgbFrame, face);
         const prior = faceMemory.find((m) => Math.abs(m.cx - face.cx) < 0.14);
         const smoothedEnergy = prior
-          ? 0.45 * currMotion + 0.55 * prior.energy
+          ? (1 - energyPriorWeight) * currMotion +
+            energyPriorWeight * prior.energy
           : currMotion;
 
         nextMemory.push({ cx: face.cx, energy: smoothedEnergy });
@@ -398,7 +402,7 @@ async function trackRange(options: {
         } else if (
           top.face !== currentMatch.face &&
           top.score >= currentMatch.score * 1.35 &&
-          activeSpeakerHoldSec >= 1.6
+          activeSpeakerHoldSec >= 0.5
         ) {
           chosenFace = top.face;
           activeSpeakerCx = top.face.cx;
@@ -420,13 +424,13 @@ async function trackRange(options: {
         smoothedRatio = targetRatio;
       } else {
         const delta = targetRatio - smoothedRatio;
-        if (Math.abs(delta) < 0.035) {
+        if (Math.abs(delta) < 0.015) {
           // Deadband to ignore micro-jitter
-        } else if (Math.abs(delta) >= 0.25) {
+        } else if (Math.abs(delta) >= 0.18) {
           // Crisp snap for speaker cut / camera switch
           smoothedRatio = targetRatio;
         } else {
-          smoothedRatio += delta * 0.35;
+          smoothedRatio += delta * cropAlpha;
         }
       }
 
@@ -536,22 +540,23 @@ export function buildDynamicCropXExpr(
     return `(iw-ow)*${clamp01(keyframes[0]!.x).toFixed(4)}`;
   }
 
-  // Keep expression concise (<= 55 keyframes) while preserving jump boundaries
+  // Keep expression bounded while preserving jump boundaries and fine motion
+  const MAX_EXPR_KEYFRAMES = 120;
   let sampled = keyframes;
-  if (keyframes.length > 55) {
+  if (keyframes.length > MAX_EXPR_KEYFRAMES) {
     const picked: CropKeyframe[] = [keyframes[0]!];
-    const step = (keyframes.length - 2) / 53;
+    const step = (keyframes.length - 2) / (MAX_EXPR_KEYFRAMES - 2);
     for (let i = 1; i < keyframes.length - 1; i++) {
       const prev = keyframes[i - 1]!;
       const curr = keyframes[i]!;
-      const isJump = Math.abs(curr.x - prev.x) >= 0.15;
+      const isJump = Math.abs(curr.x - prev.x) >= 0.12;
       const isStrided = Math.floor(i / step) !== Math.floor((i - 1) / step);
       if (isJump || isStrided) {
         picked.push(curr);
       }
     }
     picked.push(keyframes[keyframes.length - 1]!);
-    sampled = picked.slice(0, 55);
+    sampled = picked.slice(0, MAX_EXPR_KEYFRAMES);
   }
 
   let expr = clamp01(sampled[sampled.length - 1]!.x).toFixed(4);
@@ -656,6 +661,7 @@ export async function trackMovingSubjectInVideo(options: {
     let smoothedX = 0.5;
     let smoothedY = 0.5;
     let initialized = false;
+    const moveAlpha = 1 - Math.exp(-1 / Math.max(0.1, fps) / 0.12);
     const frames: ReframeKeyframe[] = [];
 
     await streamRawRgbFrames(
@@ -706,17 +712,17 @@ export async function trackMovingSubjectInVideo(options: {
           const dx = targetX - smoothedX;
           const dy = targetY - smoothedY;
           smoothedX =
-            Math.abs(dx) < 0.02
+            Math.abs(dx) < 0.01
               ? smoothedX
-              : Math.abs(dx) >= 0.3
+              : Math.abs(dx) >= 0.22
                 ? targetX
-                : smoothedX + dx * 0.42;
+                : smoothedX + dx * moveAlpha;
           smoothedY =
-            Math.abs(dy) < 0.02
+            Math.abs(dy) < 0.01
               ? smoothedY
-              : Math.abs(dy) >= 0.3
+              : Math.abs(dy) >= 0.22
                 ? targetY
-                : smoothedY + dy * 0.42;
+                : smoothedY + dy * moveAlpha;
         }
 
         frames.push({
@@ -760,20 +766,21 @@ export function buildDynamicCropAxisExpr(
     return `${maxSpan}*${clamp01(keyframes[0]!.v).toFixed(4)}`;
   }
 
-  // Stride to <= 55 points preserving sharp jumps
+  // Stride to bounded points preserving sharp jumps and fine motion
+  const MAX_EXPR_KEYFRAMES = 120;
   let sampled = keyframes;
-  if (keyframes.length > 55) {
+  if (keyframes.length > MAX_EXPR_KEYFRAMES) {
     const picked: Array<{ t: number; v: number }> = [keyframes[0]!];
-    const step = (keyframes.length - 2) / 53;
+    const step = (keyframes.length - 2) / (MAX_EXPR_KEYFRAMES - 2);
     for (let i = 1; i < keyframes.length - 1; i++) {
       const prev = keyframes[i - 1]!;
       const curr = keyframes[i]!;
-      const isJump = Math.abs(curr.v - prev.v) >= 0.12;
+      const isJump = Math.abs(curr.v - prev.v) >= 0.1;
       const isStrided = Math.floor(i / step) !== Math.floor((i - 1) / step);
       if (isJump || isStrided) picked.push(curr);
     }
     picked.push(keyframes[keyframes.length - 1]!);
-    sampled = picked.slice(0, 55);
+    sampled = picked.slice(0, MAX_EXPR_KEYFRAMES);
   }
 
   let expr = clamp01(sampled[sampled.length - 1]!.v).toFixed(4);

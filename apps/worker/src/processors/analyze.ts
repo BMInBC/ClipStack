@@ -17,6 +17,7 @@ import {
   normalizeClipEditData,
   type ProjectLens,
   refineClipBoundaries,
+  scoreBoundaryCandidate,
   type WordToken,
 } from "@clipstack/shared";
 import { checkAndChargeProjectAnalysisCredits } from "../credits.js";
@@ -422,7 +423,7 @@ export function groupWordsIntoTimestampedSentences(words: WordToken[]): string {
       (endsSentence && (current.length >= 10 || pauseGap >= 0.5)) ||
       hasMajorPause ||
       (hasPause && current.length >= 12) ||
-      (hasClausePunct && current.length >= 24) ||
+      (hasClausePunct && current.length >= 40) ||
       (current.length >= 44 && !isHangingStarter) ||
       current.length >= 50;
 
@@ -695,12 +696,17 @@ export function snapToWordIndices(
   endIdx = trimDanglingTrailingWords(words, startIdx, endIdx);
 
   // When both start_phrase and end_phrase matched verbatim in words[], preserve the
-  // anchor window unless expandToCompleteSentenceBounds detects a mid-clause cut.
+  // anchor window if clean; otherwise allow a small ±4-word snap to a nearby boundary.
   const bothPhrasesMatched =
     matchedStart !== null && matchedEnd !== null && matchedEnd >= matchedStart;
+  const phraseCheck = bothPhrasesMatched
+    ? scoreBoundaryCandidate(words, startIdx, endIdx)
+    : null;
   const refined = refineClipBoundaries(words, startIdx, endIdx, {
     searchRadiusWords: bothPhrasesMatched
-      ? 0
+      ? phraseCheck && phraseCheck.penalties.length > 0
+        ? 4
+        : 0
       : (options?.searchRadiusWords ?? 12),
     minDurationSec: 1.5,
   });
@@ -914,8 +920,8 @@ export function snapSegmentsToWordBoundaries(
       entry.startIdx,
       entry.endIdx,
       {
-        leadPadSec: isFirst ? 0.05 : 0.02,
-        tailPadSec: isLast ? 0.14 : 0.04,
+        leadPadSec: isFirst ? 0.04 : 0.01,
+        tailPadSec: isLast ? 0.12 : 0.015,
       },
     );
     return {
@@ -1222,6 +1228,7 @@ Rules:
 - Propose 5 to 8 self-contained clips (or fewer if the video is shorter than 2 minutes) targeting 30 to 90 seconds each (extend up to 120 seconds when needed to finish a complete explanation).
 - IDEA COMPLETENESS IS MANDATORY: NEVER cut off mid-story, mid-analogy, or mid-list. If the speaker introduces a multi-point framework (e.g., "3 things", "2 steps") or starts an example/story (e.g., "do you know what X said..."), the clip MUST include the FULL explanation and payoff of EVERY mentioned point. If a full multi-point list is too long for one clip, focus on ONE complete point from start to payoff instead of naming all 3 and cutting off the last one.
 - UNPUNCTUATED TRANSCRIPT WARNING: The transcript may have missing periods and arbitrary line breaks. Read the actual spoken words across line breaks — NEVER start or end a clip in the middle of a sentence or clause (for example, never start on a preposition/particle like "out so much..." and never end on an unfinished clause like "not", "because every idea he had", or "to maximize"). Timestamp line breaks are NOT sentence boundaries.
+- NEVER end a clip or segment on a comma, semicolon, or unfinished clause (e.g., "...in the bank account,") — always include the rest of the sentence through its final period and takeaway.
 - CONTEXT-DEPENDENT OPENINGS: If the opening sentence refers back to something said just before ("it", "that number", "the deal", "he", "you'd assume..."), start the clip one sentence earlier so the clip makes complete sense with zero prior context.
 - Exclude spoken list/outline number lead-ins (e.g., "Here's the first one", "The second point is", "Now here's number three", "Number five is", "That's number one") so every standalone clip opens cleanly on the actual insight/advice.
 - Start and end every clip on complete spoken sentences without mid-thought openers ("and", "so", "but", unbound pronouns) or dangling trailing words.
@@ -1269,6 +1276,7 @@ Rules:
 - STRONG CONCLUSION ON FINAL CUT: The last segment in every clip MUST land on a clear, decisive concluding thought or punchline — never end abruptly mid-explanation.
 - NARRATIVE ORDER: Order segments logically (generally chronological, or opening hook followed by supporting points and closing takeaway) so each cut builds naturally onto the previous one.
 - UNPUNCTUATED TRANSCRIPT WARNING: Read the actual spoken words across line breaks (periods may be missing, and line breaks are NOT sentence boundaries). Never start a cut mid-phrase (e.g. "out so much...") and never end mid-clause (e.g. "not", "as a result", "because every idea he had").
+- NEVER end a clip or segment on a comma, semicolon, or unfinished clause (e.g., "...in the bank account,") — always include the rest of the sentence through its final period and takeaway.
 - CONTEXT-DEPENDENT OPENINGS: If a segment opens with a reference to something said earlier ("it", "that number", "he"), extend it back one sentence to include the setup context.
 - Exclude spoken point/step/list numbers from the start of segments so each cut opens cleanly on the core point.
 - Every segment MUST be at least 8 seconds, end on a completed sentence/thought, and NOT overlap any other segment in the same clip.
@@ -1354,6 +1362,7 @@ Rules:
 - remix_moments: Extract 3 to 4 complete-thought, non-overlapping 10 to 40 second moments from THIS section suitable for stitching into multi-cut highlight remixes. Each moment MUST contain both its setup context AND a solid, finished point/payoff — NEVER move on while an idea is half-explained or cut off on a cliffhanger/connector.
 - IDEA COMPLETENESS IS MANDATORY: Never name 3 points and cut off before explaining the 3rd, and never start an analogy/story and cut off before the punchline. Either include the complete explanation of all mentioned points OR pick one complete point from start to payoff.
 - UNPUNCTUATED TRANSCRIPT WARNING: The transcript may have missing periods and arbitrary line breaks. Read the actual spoken words across line breaks — NEVER start or end mid-sentence or mid-clause. Timestamp line breaks are NOT sentence boundaries.
+- NEVER end a clip or segment on a comma, semicolon, or unfinished clause (e.g., "...in the bank account,") — always include the rest of the sentence through its final period and takeaway.
 - CONTEXT-DEPENDENT OPENINGS: If the opening sentence refers back to something said just before ("it", "that number", "the deal", "he"), start one sentence earlier so both clips and moments make complete sense with zero prior context.
 - Exclude spoken list/outline number lead-ins (e.g., "Here's the first one", "The second point is", "Now here's number three", "Number five is", "That's number one") so every clip and moment opens cleanly on the actual insight.
 - Start and end every clip and moment on complete spoken sentences without dangling trailing words.

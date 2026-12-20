@@ -172,6 +172,62 @@ describe("Clean Clip Boundary Scorer", () => {
     assert.equal(internalCut.startSec, 9.98);
     assert.equal(internalCut.endSec, 13.69);
   });
+
+  it("rejects ending on a comma before a lowercase continuation ('account, [pause] and ...') and extends to the period", () => {
+    const tokens =
+      "earlier in the conversation we talked about discipline and daily habits compounding into something much bigger than most people expect when they see the hustle paying off so when a major bank slid a 1.3 billion dollar credit line across the table you'd assume he took it but i remember when he told me this story he didn't and he turned it down because he'd done the math on what it would actually cost him. They spend years optimizing for a number in the bank account, and they've never thought about why that number. And so they're chasing a finish line".split(
+        " ",
+      );
+    const words: WordToken[] = [];
+    let t = 0;
+    for (const w of tokens) {
+      words.push({ w, s: Number(t.toFixed(2)), e: Number((t + 0.2).toFixed(2)) });
+      // Add realistic breath pauses: 0.32s before "you'd" and 0.50s after "account,"
+      if (w === "table") t += 0.52;
+      else if (w === "account,") t += 0.7;
+      else t += 0.24;
+    }
+
+    const startIdx = tokens.indexOf("you'd");
+    const endIdx = tokens.indexOf("account,");
+    const bad = scoreBoundaryCandidate(words, startIdx, endIdx);
+    assert.ok(bad.penalties.includes("start_mid_sentence"));
+    assert.ok(bad.penalties.includes("end_on_clause_punctuation"));
+    assert.ok(bad.penalties.includes("end_continues_into_next_clause:and"));
+
+    const expanded = expandToCompleteSentenceBounds(words, startIdx, endIdx, {
+      maxBackWords: 26,
+      maxForwardWords: 32,
+    });
+    assert.equal(expanded.startIdx, tokens.indexOf("so"));
+    assert.equal(expanded.endIdx, tokens.indexOf("number."));
+  });
+
+  it("pulls back from weak-connector starts ('Because ...') and expands unresolved setup endings ('Here's why.')", () => {
+    const tokens =
+      "Most creators quit early. Because they chase views instead of trust. Here's why. Trust compounds every single week when you publish consistently.".split(
+        " ",
+      );
+    const words: WordToken[] = [];
+    let t = 0;
+    for (const w of tokens) {
+      words.push({ w, s: Number(t.toFixed(2)), e: Number((t + 0.2).toFixed(2)) });
+      t += w.endsWith(".") ? 0.72 : 0.25;
+    }
+
+    const startIdx = tokens.indexOf("Because");
+    const endIdx = tokens.indexOf("why.");
+    const bad = scoreBoundaryCandidate(words, startIdx, endIdx);
+    assert.ok(bad.penalties.some((p) => p.startsWith("start_weak_connector:because")));
+    assert.ok(bad.penalties.some((p) => p.startsWith("end_unresolved_setup:")));
+
+    const expanded = expandToCompleteSentenceBounds(words, startIdx, endIdx, {
+      maxBackWords: 12,
+      maxForwardWords: 18,
+    });
+    assert.equal(expanded.startIdx, tokens.indexOf("Most"));
+    assert.equal(expanded.endIdx, tokens.indexOf("consistently."));
+  });
 });
 
 describe("Unified EditTimeline JSON & Brand Kit Style Resolution", () => {

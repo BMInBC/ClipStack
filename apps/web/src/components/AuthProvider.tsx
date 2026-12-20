@@ -55,6 +55,8 @@ interface AuthContextValue {
   planSummary: ClientPlanSummary | null;
   refreshSession: () => Promise<void>;
   loading: boolean;
+  authError: string | null;
+  clearAuthError: () => void;
   signInWithGoogle: () => Promise<boolean>;
   signInWithEmail: (email: string, password: string) => Promise<void>;
   signUpWithEmail: (email: string, password: string) => Promise<void>;
@@ -63,7 +65,35 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+const GOOGLE_REDIRECT_FLAG = "clipstack_google_redirect_pending";
 const PROTECTED_PREFIXES = ["/dashboard", "/settings", "/projects", "/team", "/billing", "/admin"];
+
+function extractAuthErrorCode(err: unknown): string | undefined {
+  const direct = (err as { code?: unknown })?.code;
+  if (typeof direct === "string" && direct.length > 0) return direct;
+  if (err instanceof Error) {
+    return err.message.match(/\((auth\/[^)]+)\)/)?.[1];
+  }
+  return undefined;
+}
+
+function formatRedirectAuthError(err: unknown): string {
+  const code = extractAuthErrorCode(err);
+  switch (code) {
+    case "auth/unauthorized-domain":
+      return "This domain is not authorized in Firebase Console (Authentication → Settings → Authorized domains).";
+    case "auth/operation-not-allowed":
+      return "Google sign-in is not enabled yet in Firebase Console (Authentication → Sign-in method).";
+    case "auth/account-exists-with-different-credential":
+      return "An account already exists with this email using a different sign-in method.";
+    case "auth/network-request-failed":
+      return "Network error while contacting Google sign-in. Check your connection and try again.";
+    case "auth/popup-blocked":
+      return "Your browser blocked the Google sign-in popup. Allow popups for this site and try again, or sign in with email below.";
+    default:
+      return err instanceof Error ? err.message : "Google sign-in failed.";
+  }
+}
 
 function isProtectedPath(pathname: string): boolean {
   return PROTECTED_PREFIXES.some(
@@ -106,6 +136,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [profile, setProfile] = useState<ClipStackUserProfile | null>(null);
   const [planSummary, setPlanSummary] = useState<ClientPlanSummary | null>(null);
   const [loading, setLoading] = useState(true);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  const clearAuthError = useCallback(() => {
+    setAuthError(null);
+  }, []);
 
   const refreshSession = useCallback(async () => {
     const auth = getFirebaseAuth();
@@ -133,9 +168,66 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     void initFirebaseAnalytics();
-    void getRedirectResult(getFirebaseAuth()).catch((err) => {
-      console.error("[AuthProvider] redirect sign-in failed:", err);
-    });
+    const auth = getFirebaseAuth();
+    let active = true;
+
+    let hadPendingRedirect = false;
+    try {
+      hadPendingRedirect =
+        typeof window !== "undefined" &&
+        window.sessionStorage.getItem(GOOGLE_REDIRECT_FLAG) === "1";
+    } catch {
+      hadPendingRedirect = false;
+    }
+
+    const clearRedirectFlag = () => {
+      try {
+        if (typeof window !== "undefined") {
+          window.sessionStorage.removeItem(GOOGLE_REDIRECT_FLAG);
+        }
+      } catch {
+        // Ignore restricted sessionStorage errors.
+      }
+    };
+
+    void getRedirectResult(auth)
+      .then(async (result) => {
+        if (!active) return;
+        if (result?.user) {
+          clearRedirectFlag();
+          setAuthError(null);
+          try {
+            const synced = await syncServerSession(result.user);
+            if (!active) return;
+            setFirebaseUser(result.user);
+            setProfile(synced.user);
+            setPlanSummary(synced.planSummary);
+          } catch (err) {
+            console.error("[AuthProvider] redirect session sync failed:", err);
+            if (active) setAuthError(formatRedirectAuthError(err));
+          }
+          return;
+        }
+        if (hadPendingRedirect) {
+          clearRedirectFlag();
+          if (!auth.currentUser) {
+            setAuthError(
+              "Google sign-in redirect was blocked by browser privacy/cookie settings. Please allow popups for this site (click the popup icon in your browser's address bar) and try again, or sign in with email and password.",
+            );
+          }
+        }
+      })
+      .catch((err) => {
+        clearRedirectFlag();
+        console.error("[AuthProvider] redirect sign-in failed:", err);
+        if (active) {
+          setAuthError(formatRedirectAuthError(err));
+        }
+      });
+
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -217,20 +309,38 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signInWithGoogle = useCallback(async (): Promise<boolean> => {
     const auth = getFirebaseAuth();
+    setAuthError(null);
     let user: User;
     try {
       const cred = await signInWithPopup(auth, googleAuthProvider);
       user = cred.user;
     } catch (err) {
-      const code = (err as { code?: string })?.code;
+      const code = extractAuthErrorCode(err);
       if (
         code === "auth/popup-blocked" ||
         code === "auth/operation-not-supported-in-this-environment"
       ) {
+        try {
+          if (typeof window !== "undefined") {
+            window.sessionStorage.setItem(GOOGLE_REDIRECT_FLAG, "1");
+          }
+        } catch {
+          // Ignore restricted sessionStorage errors.
+        }
         await signInWithRedirect(auth, googleAuthProvider);
         return false;
       }
+      if (code === "auth/cancelled-popup-request") {
+        return false;
+      }
       throw err;
+    }
+    try {
+      if (typeof window !== "undefined") {
+        window.sessionStorage.removeItem(GOOGLE_REDIRECT_FLAG);
+      }
+    } catch {
+      // Ignore restricted sessionStorage errors.
     }
     const synced = await syncServerSession(user);
     setFirebaseUser(user);
@@ -274,6 +384,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       planSummary,
       refreshSession,
       loading,
+      authError,
+      clearAuthError,
       signInWithGoogle,
       signInWithEmail,
       signUpWithEmail,
@@ -285,6 +397,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       planSummary,
       refreshSession,
       loading,
+      authError,
+      clearAuthError,
       signInWithGoogle,
       signInWithEmail,
       signUpWithEmail,

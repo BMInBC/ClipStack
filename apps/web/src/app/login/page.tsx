@@ -8,7 +8,13 @@ import { LogoMark } from "@/components/LogoMark";
 import { useAuth } from "@/components/AuthProvider";
 
 function formatFirebaseError(err: unknown): string {
-  const code = (err as { code?: string })?.code;
+  const directCode = (err as { code?: unknown })?.code;
+  const code =
+    typeof directCode === "string" && directCode.length > 0
+      ? directCode
+      : err instanceof Error
+        ? err.message.match(/\((auth\/[^)]+)\)/)?.[1]
+        : undefined;
   switch (code) {
     case "auth/invalid-credential":
     case "auth/wrong-password":
@@ -23,7 +29,15 @@ function formatFirebaseError(err: unknown): string {
     case "auth/popup-closed-by-user":
       return "Google sign-in popup was closed before completing.";
     case "auth/popup-blocked":
-      return "Your browser blocked the Google sign-in popup. Allow popups for this site and try again.";
+      return "Your browser blocked the Google sign-in popup. Allow popups for this site and try again, or sign in with email below.";
+    case "auth/cancelled-popup-request":
+      return "Sign-in popup was cancelled. Please click Continue with Google once to try again.";
+    case "auth/unauthorized-domain":
+      return "This domain is not authorized in Firebase Console (Authentication → Settings → Authorized domains).";
+    case "auth/account-exists-with-different-credential":
+      return "An account already exists with this email using a different sign-in method.";
+    case "auth/network-request-failed":
+      return "Network error while contacting Google sign-in. Check your connection and try again.";
     case "auth/operation-not-allowed":
       return "This sign-in method is not enabled yet in your Firebase Console (Authentication → Sign-in method).";
     default:
@@ -39,6 +53,8 @@ function LoginForm() {
   const {
     firebaseUser,
     loading,
+    authError,
+    clearAuthError,
     signInWithGoogle,
     signInWithEmail,
     signUpWithEmail,
@@ -48,7 +64,10 @@ function LoginForm() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [redirectingGoogle, setRedirectingGoogle] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const displayedError = errorMsg || authError;
 
   useEffect(() => {
     if (!loading && firebaseUser) {
@@ -60,6 +79,7 @@ function LoginForm() {
     e.preventDefault();
     if (submitting) return;
     setErrorMsg(null);
+    clearAuthError();
     setSubmitting(true);
     try {
       if (mode === "signin") {
@@ -78,16 +98,24 @@ function LoginForm() {
   const handleGoogle = async () => {
     if (submitting) return;
     setErrorMsg(null);
+    clearAuthError();
     setSubmitting(true);
+    let startedRedirect = false;
     try {
       const signedIn = await signInWithGoogle();
       if (signedIn) {
         router.replace(nextPath.startsWith("/") ? nextPath : "/dashboard");
+      } else {
+        startedRedirect = true;
+        setRedirectingGoogle(true);
       }
     } catch (err) {
+      setRedirectingGoogle(false);
       setErrorMsg(formatFirebaseError(err));
     } finally {
-      setSubmitting(false);
+      if (!startedRedirect) {
+        setSubmitting(false);
+      }
     }
   };
 
@@ -119,7 +147,9 @@ function LoginForm() {
           className="mt-6 flex w-full items-center justify-center gap-2.5 rounded-full border border-black/10 bg-[#ececea]/60 px-4 py-3 text-sm font-medium text-[#111111] transition hover:border-[#f2503f]/40 hover:bg-white disabled:opacity-60"
         >
           <Icon icon="logos:google-icon" className="h-4 w-4" />
-          <span>Continue with Google</span>
+          <span>
+            {redirectingGoogle ? "Redirecting to Google..." : "Continue with Google"}
+          </span>
         </button>
 
         <div className="my-6 flex items-center gap-3">
@@ -172,13 +202,13 @@ function LoginForm() {
             />
           </div>
 
-          {errorMsg && (
+          {displayedError && (
             <div className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
               <Icon
                 icon="solar:danger-triangle-linear"
                 className="mt-0.5 h-4 w-4 shrink-0"
               />
-              <span>{errorMsg}</span>
+              <span>{displayedError}</span>
             </div>
           )}
 
@@ -206,6 +236,7 @@ function LoginForm() {
                 onClick={() => {
                   setMode("signup");
                   setErrorMsg(null);
+                  clearAuthError();
                 }}
                 className="font-semibold text-[#f2503f] hover:underline"
               >
@@ -220,6 +251,7 @@ function LoginForm() {
                 onClick={() => {
                   setMode("signin");
                   setErrorMsg(null);
+                  clearAuthError();
                 }}
                 className="font-semibold text-[#f2503f] hover:underline"
               >

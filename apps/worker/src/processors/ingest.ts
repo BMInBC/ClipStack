@@ -84,9 +84,11 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
         "-crf",
         "26",
         "-g",
-        "30",
+        "15",
         "-keyint_min",
-        "30",
+        "15",
+        "-bf",
+        "0",
         "-sc_threshold",
         "0",
         "-pix_fmt",
@@ -148,7 +150,7 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
           videoPath: proxyPath,
           sourceWidth: probe.width,
           sourceHeight: probe.height,
-          fps: probe.durationSec > 1200 ? 0.5 : 1,
+          fps: probe.durationSec <= 600 ? 3 : probe.durationSec <= 1800 ? 2 : 1,
         });
       } catch (trackErr) {
         console.warn(

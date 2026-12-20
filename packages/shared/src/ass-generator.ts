@@ -120,6 +120,8 @@ export interface GenerateAssOptions {
   captionPreset?: string;
   playResX?: number;
   playResY?: number;
+  /** Shifts caption timestamps in seconds (negative = earlier to offset audio/ASR onset lag). */
+  timingOffsetSec?: number;
 }
 
 /**
@@ -136,6 +138,7 @@ export function generateAssCaptions(options: GenerateAssOptions): string {
     captionPreset = "karaoke_lime",
     playResX = 1080,
     playResY = 1920,
+    timingOffsetSec = 0,
   } = options;
 
   const mergedKit: BrandKit = {
@@ -186,11 +189,26 @@ export function generateAssCaptions(options: GenerateAssOptions): string {
     segments,
   );
   const rebased = sliceAndRebaseWordsForSegments(words, normalizedSegments);
+  const totalClipDur = normalizedSegments.reduce(
+    (acc, seg) => acc + Math.max(0, seg.end_sec - seg.start_sec),
+    0,
+  );
+  const shiftedRebased =
+    timingOffsetSec !== 0
+      ? rebased.map((token) => {
+          const s = Math.max(0, Number((token.s + timingOffsetSec).toFixed(3)));
+          const e = Math.min(
+            totalClipDur,
+            Math.max(s + 0.02, Number((token.e + timingOffsetSec).toFixed(3))),
+          );
+          return { ...token, s, e };
+        })
+      : rebased;
   const wordsPerLine = Math.max(1, Math.min(10, mergedKit.wordsPerLine || 4));
 
   const lines: WordToken[][] = [];
-  for (let i = 0; i < rebased.length; i += wordsPerLine) {
-    lines.push(rebased.slice(i, i + wordsPerLine));
+  for (let i = 0; i < shiftedRebased.length; i += wordsPerLine) {
+    lines.push(shiftedRebased.slice(i, i + wordsPerLine));
   }
 
   const header = [
@@ -212,32 +230,41 @@ export function generateAssCaptions(options: GenerateAssOptions): string {
 
   const events: string[] = [];
 
-  for (const lineWords of lines) {
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const lineWords = lines[lineIdx]!;
     const firstWord = lineWords[0];
     const lastWord = lineWords[lineWords.length - 1];
     if (!firstWord || !lastWord) continue;
 
+    const nextFirstWord = lines[lineIdx + 1]?.[0];
     const lineStart = firstWord.s;
-    const lineEnd = lastWord.e;
-    let cursorSec = lineStart;
+    const rawLineEnd = lastWord.e;
+    const lineEnd =
+      nextFirstWord && nextFirstWord.s > lineStart
+        ? Math.min(rawLineEnd, nextFirstWord.s)
+        : rawLineEnd;
+
+    let cursorCs = Math.round(lineStart * 100);
     const segments: string[] = [];
 
     for (let idx = 0; idx < lineWords.length; idx++) {
       const word = lineWords[idx];
       if (!word) continue;
 
-      const gapSec = Math.max(0, word.s - cursorSec);
-      const gapCs = Math.round(gapSec * 100);
+      const wordStartCs = Math.round(word.s * 100);
+      const wordEndCs = Math.max(wordStartCs + 1, Math.round(word.e * 100));
+
+      const gapCs = Math.max(0, wordStartCs - cursorCs);
       if (gapCs > 0) {
         segments.push(`{\\k${gapCs}}`);
+        cursorCs += gapCs;
       }
 
-      const wordDurSec = Math.max(0.01, word.e - word.s);
-      const wordDurCs = Math.max(1, Math.round(wordDurSec * 100));
+      const wordDurCs = Math.max(1, wordEndCs - cursorCs);
       const suffix = idx < lineWords.length - 1 ? " " : "";
       segments.push(`{\\k${wordDurCs}}${escapeAssText(word.w)}${suffix}`);
 
-      cursorSec = word.e;
+      cursorCs += wordDurCs;
     }
 
     events.push(

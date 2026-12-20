@@ -189,6 +189,17 @@ const DANGLING_TRAILING_PHRASES = [
   "on the other hand",
 ];
 
+const UNRESOLVED_SETUP_END_PHRASES = [
+  "here's why",
+  "here is why",
+  "here's how",
+  "here is how",
+  "let me explain",
+  "watch this",
+  "listen to this",
+  "think about it",
+];
+
 // Spoken transcripts from Whisper often have no punctuation or capitalization,
 // so sentence starts cannot rely on periods. These cues infer where a new
 // sentence/clause likely begins from discourse markers, contractions, and
@@ -372,6 +383,10 @@ function endsWithTerminalPunct(raw: string): boolean {
   return /[.!?]["')\]]*$/.test(raw.trim());
 }
 
+function endsWithClausePunct(raw: string): boolean {
+  return /[,;:\-—–]["')\]]*$/.test(raw.trim());
+}
+
 export interface BoundaryScoreResult {
   score: number;
   startScore: number;
@@ -399,12 +414,14 @@ export function scoreBoundaryCandidate(
   if (prevWord) {
     const gapBefore = firstWord.s - prevWord.e;
     const prevTerminal = endsWithTerminalPunct(prevWord.w);
+    const prevClausePunct = !prevTerminal && endsWithClausePunct(prevWord.w);
     if (prevTerminal) {
       startScore += 30;
+    } else if (prevClausePunct) {
+      startScore -= 38;
+      penalties.push("start_after_clause_punctuation");
     } else if (gapBefore >= 0.45) {
       startScore += 22;
-    } else if (gapBefore >= 0.28) {
-      startScore += 10;
     } else {
       startScore -= 25;
       penalties.push("start_mid_sentence");
@@ -449,9 +466,13 @@ export function scoreBoundaryCandidate(
   const nextWord = endIdx < words.length - 1 ? words[endIdx + 1]! : null;
   const lastNorm = normalizeToken(lastWord.w);
   const lastTerminal = endsWithTerminalPunct(lastWord.w);
+  const lastClausePunct = !lastTerminal && endsWithClausePunct(lastWord.w);
 
   if (lastTerminal) {
     endScore += 35;
+  } else if (lastClausePunct) {
+    endScore -= 42;
+    penalties.push("end_on_clause_punctuation");
   } else if (nextWord) {
     const gapAfter = nextWord.s - lastWord.e;
     if (gapAfter >= 0.48) {
@@ -476,7 +497,11 @@ export function scoreBoundaryCandidate(
     const gapAfter = nextWord.s - lastWord.e;
     const nextNorm = normalizeToken(nextWord.w);
     const nextIsLower = /^[a-z]/.test(nextWord.w.trim());
-    if (gapAfter < 0.4 && nextIsLower && CONTINUATION_NEXT_WORDS.has(nextNorm)) {
+    if (
+      (lastClausePunct || gapAfter < 0.9) &&
+      nextIsLower &&
+      CONTINUATION_NEXT_WORDS.has(nextNorm)
+    ) {
       endScore -= 35;
       penalties.push(`end_continues_into_next_clause:${nextNorm}`);
     }
@@ -492,6 +517,21 @@ export function scoreBoundaryCandidate(
       if (tailWords.endsWith(phrase)) {
         endScore -= 45;
         penalties.push(`end_dangling_phrase:${phrase.replace(/\s+/g, "_")}`);
+        break;
+      }
+    }
+  }
+
+  // Penalize ending on an unresolved setup teaser even if punctuated ("Here's why.", "Let me explain.")
+  if (nextWord && endIdx >= 1) {
+    const tailWords = words
+      .slice(Math.max(0, endIdx - 2), endIdx + 1)
+      .map((w) => normalizeToken(w.w))
+      .join(" ");
+    for (const phrase of UNRESOLVED_SETUP_END_PHRASES) {
+      if (tailWords.endsWith(phrase)) {
+        endScore -= 42;
+        penalties.push(`end_unresolved_setup:${phrase.replace(/\s+/g, "_")}`);
         break;
       }
     }
@@ -658,7 +698,9 @@ export function expandToCompleteSentenceBounds(
   const hasStartIssue = startCheck.penalties.some(
     (p) =>
       p.startsWith("start_mid_sentence") ||
+      p.startsWith("start_after_clause_punctuation") ||
       p.startsWith("start_mid_thought") ||
+      p.startsWith("start_weak_connector:") ||
       p.startsWith("start_mid_clause_particle") ||
       p.startsWith("start_unbound_pronoun"),
   );
@@ -671,10 +713,14 @@ export function expandToCompleteSentenceBounds(
       const candEval = scoreBoundaryCandidate(words, cand, e);
       const prev = cand > 0 ? words[cand - 1]! : null;
       const gap = prev ? words[cand]!.s - prev.e : 1;
-      const cleanBreak = !prev || endsWithTerminalPunct(prev.w) || gap >= 0.45;
+      const cleanBreak =
+        !prev ||
+        endsWithTerminalPunct(prev.w) ||
+        (!endsWithClausePunct(prev.w) && gap >= 0.45);
       const badOpen = candEval.penalties.some(
         (p) =>
           p.startsWith("start_mid_") ||
+          p.startsWith("start_after_clause_punctuation") ||
           p.startsWith("start_unbound_pronoun") ||
           p.startsWith("start_weak_connector"),
       );
@@ -714,7 +760,9 @@ export function expandToCompleteSentenceBounds(
   const hasEndIssue = endCheck.penalties.some(
     (p) =>
       p.startsWith("end_before_thought_finished") ||
+      p.startsWith("end_on_clause_punctuation") ||
       p.startsWith("end_dangling_") ||
+      p.startsWith("end_unresolved_setup") ||
       p.startsWith("end_continues_into_next_clause"),
   );
 
@@ -729,10 +777,14 @@ export function expandToCompleteSentenceBounds(
       // Don't let the final word of the transcript masquerade as a clean end
       // in unpunctuated speech; otherwise dangling cuts stretch to video end.
       const gap = next ? next.s - last.e : 0;
-      const cleanEnd = endsWithTerminalPunct(last.w) || gap >= 0.45;
+      const cleanEnd =
+        endsWithTerminalPunct(last.w) ||
+        (!endsWithClausePunct(last.w) && gap >= 0.45);
       const badClose = candEval.penalties.some(
         (p) =>
           p.startsWith("end_dangling_") ||
+          p.startsWith("end_on_clause_punctuation") ||
+          p.startsWith("end_unresolved_setup") ||
           p.startsWith("end_continues_into_next_clause") ||
           p.startsWith("end_before_thought_finished"),
       );
@@ -754,6 +806,8 @@ export function expandToCompleteSentenceBounds(
         const badClose = candEval.penalties.some(
           (p) =>
             p.startsWith("end_dangling_") ||
+            p.startsWith("end_on_clause_punctuation") ||
+            p.startsWith("end_unresolved_setup") ||
             p.startsWith("end_continues_into_next_clause"),
         );
         if (badClose) continue;

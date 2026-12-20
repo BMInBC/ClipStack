@@ -252,6 +252,7 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
         captionPreset: editData.captions.style_id || row.caption_preset,
         playResX: outW,
         playResY: outH,
+        timingOffsetSec: -0.08,
       });
 
     const finalSrt = generateSrtCaptions({
@@ -296,7 +297,7 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
             sourceHeight,
             aspectRatio,
             segments,
-            fps: 4,
+            fps: 6,
             rebaseToZero: true,
           });
           if (movingFrames.length > 0) {
@@ -325,7 +326,7 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
               sourceWidth,
               sourceHeight,
               segments,
-              fps: 2,
+              fps: 4,
               rebaseToZero: true,
             });
             cropXExpr = buildDynamicCropXExpr(keyframes, xOffsetRatio);
@@ -360,14 +361,14 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
 
       if (editData.output.layout_mode === "fit_blur") {
         filterParts.push(
-          `[0:v]split=2[bg][fg]`,
+          `[0:v]setpts=PTS-STARTPTS,split=2[bg][fg]`,
           `[bg]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},boxblur=20:5[blurred]`,
           `[fg]scale=${outW}:${outH}:force_original_aspect_ratio=decrease[sharp]`,
           `[blurred][sharp]overlay=(W-w)/2:(H-h)/2[framed]`,
         );
       } else {
         filterParts.push(
-          `[0:v]crop=w='min(iw,ih*${aspectExpr})':h='min(ih,iw/(${aspectExpr}))':x='${cropXExpr}':y='${cropYExpr}',scale=${outW}:${outH}:flags=lanczos[framed]`,
+          `[0:v]setpts=PTS-STARTPTS,crop=w='min(iw,ih*${aspectExpr})':h='min(ih,iw/(${aspectExpr}))':x='${cropXExpr}':y='${cropYExpr}',scale=${outW}:${outH}:flags=lanczos[framed]`,
         );
       }
 
@@ -389,7 +390,7 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
       if (segDur > 0.15) {
         const fadeOutStart = Math.max(0.03, segDur - 0.06).toFixed(3);
         filterParts.push(
-          `[0:a]afade=t=in:st=0:d=0.03,afade=t=out:st=${fadeOutStart}:d=0.06[aout]`,
+          `[0:a]asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.03:curve=hsin,afade=t=out:st=${fadeOutStart}:d=0.06:curve=hsin[aout]`,
         );
         args.push(
           "-filter_complex",
@@ -428,13 +429,13 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
           `[0:v]trim=start=${s}:end=${e},setpts=PTS-STARTPTS[v${idx}]`,
         );
         if (segDur > 0.15) {
-          // Keep internal stitch fades ultra-short (10ms de-click) so voices snap cleanly
-          // from one point to the next without an audible volume dip or pause.
-          const fadeInDur = isFirst ? 0.025 : 0.01;
-          const fadeOutDur = isLast ? 0.05 : 0.01;
+          // Keep internal stitch fades ultra-short (8ms half-sine de-click) so voices snap cleanly
+          // from one point to the next without an audible volume dip, pop, or pause.
+          const fadeInDur = isFirst ? 0.02 : 0.008;
+          const fadeOutDur = isLast ? 0.045 : 0.008;
           const fadeOutStart = Math.max(fadeInDur, segDur - fadeOutDur).toFixed(3);
           filterParts.push(
-            `[0:a]atrim=start=${s}:end=${e},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=${fadeInDur.toFixed(3)},afade=t=out:st=${fadeOutStart}:d=${fadeOutDur.toFixed(3)}[a${idx}]`,
+            `[0:a]atrim=start=${s}:end=${e},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=${fadeInDur.toFixed(3)}:curve=hsin,afade=t=out:st=${fadeOutStart}:d=${fadeOutDur.toFixed(3)}:curve=hsin[a${idx}]`,
           );
         } else {
           filterParts.push(
