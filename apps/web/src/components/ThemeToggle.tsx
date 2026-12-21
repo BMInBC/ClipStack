@@ -9,7 +9,6 @@ interface ThemeToggleProps {
 }
 
 export function ThemeToggle({
-  compact = false,
   className = "",
 }: ThemeToggleProps) {
   const { theme, mounted, toggleTheme } = useTheme();
@@ -21,13 +20,12 @@ export function ThemeToggle({
       onClick={toggleTheme}
       aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
       title={isDark ? "Switch to light mode" : "Switch to dark mode"}
-      className={`theme-toggle inline-flex items-center gap-1.5 rounded-full border border-black/10 bg-white px-3 py-1.5 text-xs font-medium text-[#111111] transition hover:border-[#f2503f]/50 ${className}`}
+      className={`theme-toggle inline-flex h-8 w-8 items-center justify-center rounded-full border border-black/10 bg-white text-[#111111] transition hover:border-[#f2503f]/50 ${className}`}
     >
       <Icon
         icon={isDark ? "solar:sun-2-linear" : "solar:moon-linear"}
-        className="h-3.5 w-3.5 text-[#f2503f]"
+        className="h-4 w-4 text-[#f2503f]"
       />
-      {!compact && <span>{isDark ? "Light" : "Dark"}</span>}
     </button>
   );
 }

@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { Caveat, JetBrains_Mono, Urbanist } from "next/font/google";
 import { AuthProvider } from "@/components/AuthProvider";
+import { StudioSupportFooter } from "@/components/StudioSupportFooter";
 import { ThemeProvider } from "@/components/ThemeProvider";
 import "./globals.css";
 
@@ -46,7 +47,10 @@ export default function RootLayout({
       </head>
       <body className="antialiased selection:bg-[#f2503f] selection:text-white">
         <ThemeProvider>
-          <AuthProvider>{children}</AuthProvider>
+          <AuthProvider>
+            {children}
+            <StudioSupportFooter />
+          </AuthProvider>
         </ThemeProvider>
       </body>
     </html>

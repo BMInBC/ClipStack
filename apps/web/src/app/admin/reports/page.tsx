@@ -17,7 +17,21 @@ interface AdminStats {
   suspendedUsers: number;
   totalProjects: number;
   openReports: number;
+  unreadMessages?: number;
   freeRetentionDays: number;
+}
+
+interface AdminFounderMessageRow {
+  id: string;
+  user_id: string | null;
+  sender_name: string;
+  sender_email: string;
+  subject: string | null;
+  message: string;
+  source_page: string | null;
+  status: "unread" | "read" | "replied" | "archived";
+  admin_notes: string | null;
+  created_at: string;
 }
 
 interface AdminUserRow {
@@ -97,6 +111,7 @@ export default function AdminReportsPage() {
   const [reports, setReports] = useState<AdminReportRow[]>([]);
   const [flaggedUsers, setFlaggedUsers] = useState<FlaggedUserRow[]>([]);
   const [recentProjects, setRecentProjects] = useState<RecentProjectRow[]>([]);
+  const [founderMessages, setFounderMessages] = useState<AdminFounderMessageRow[]>([]);
   const [threshold, setThreshold] = useState(2);
 
   const [userSearch, setUserSearch] = useState("");
@@ -122,6 +137,7 @@ export default function AdminReportsPage() {
         reports?: AdminReportRow[];
         flaggedUsers?: FlaggedUserRow[];
         recentProjects?: RecentProjectRow[];
+        founderMessages?: AdminFounderMessageRow[];
         threshold?: number;
         error?: string;
       };
@@ -133,6 +149,7 @@ export default function AdminReportsPage() {
       setReports(data.reports ?? []);
       setFlaggedUsers(data.flaggedUsers ?? []);
       setRecentProjects(data.recentProjects ?? []);
+      setFounderMessages(data.founderMessages ?? []);
       if (data.threshold) setThreshold(data.threshold);
     } catch (err) {
       setErrorMsg(
@@ -235,6 +252,30 @@ export default function AdminReportsPage() {
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : "Failed to update report",
+      );
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleUpdateMessageStatus = async (
+    messageId: string,
+    status: "read" | "replied" | "archived",
+  ) => {
+    setBusyId(messageId);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(`/api/admin/messages/${messageId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status }),
+      });
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) throw new Error(data.error || "Failed to update message");
+      await loadData();
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Failed to update message",
       );
     } finally {
       setBusyId(null);
@@ -365,7 +406,7 @@ export default function AdminReportsPage() {
             )}
 
             {/* KPI Summary Cards */}
-            <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
+            <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
               <div className="rounded-[24px] bg-[#111111] p-5 text-white">
                 <p className="font-mono-tech text-[10px] uppercase tracking-wider text-white/55">
                   Total Users
@@ -419,6 +460,18 @@ export default function AdminReportsPage() {
 
               <div className="rounded-[24px] bg-white p-5 shadow-sm">
                 <p className="font-mono-tech text-[10px] uppercase tracking-wider text-[#6f6f6d]">
+                  Unread Founder Messages
+                </p>
+                <p className="mt-1 text-3xl font-medium tracking-tight text-[#f2503f]">
+                  {stats?.unreadMessages ?? 0}
+                </p>
+                <p className="mt-1.5 text-[11px] text-[#6f6f6d]">
+                  Direct inbox ({founderMessages.length} total)
+                </p>
+              </div>
+
+              <div className="rounded-[24px] bg-white p-5 shadow-sm">
+                <p className="font-mono-tech text-[10px] uppercase tracking-wider text-[#6f6f6d]">
                   Suspended Accounts
                 </p>
                 <p className="mt-1 text-3xl font-medium tracking-tight text-[#111111]">
@@ -428,6 +481,134 @@ export default function AdminReportsPage() {
                   Strike threshold: {threshold}
                 </p>
               </div>
+            </section>
+
+            {/* Founder Inbox */}
+            <section className="rounded-[28px] bg-white p-6 shadow-sm">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-lg font-semibold">
+                    Founder Inbox ({founderMessages.length})
+                  </h2>
+                  <p className="text-xs text-[#6f6f6d]">
+                    Direct messages sent from the landing page and studio modal.
+                  </p>
+                </div>
+              </div>
+
+              {founderMessages.length === 0 ? (
+                <p className="py-8 text-center text-xs text-[#6f6f6d]">
+                  No messages yet. Messages sent via &ldquo;Message founder&rdquo;
+                  will appear here.
+                </p>
+              ) : (
+                <div className="mt-4 space-y-3">
+                  {founderMessages.map((m) => {
+                    const statusClass =
+                      m.status === "unread"
+                        ? "bg-[#f2503f]/15 text-[#f2503f]"
+                        : m.status === "replied"
+                          ? "bg-emerald-100 text-emerald-800"
+                          : m.status === "archived"
+                            ? "bg-black/5 text-[#6f6f6d]"
+                            : "bg-[#ececea] text-[#111111]";
+                    const replySubject = encodeURIComponent(
+                      m.subject
+                        ? `Re: ${m.subject}`
+                        : "Re: Your message to ClipStack",
+                    );
+                    return (
+                      <article
+                        key={m.id}
+                        className="rounded-2xl border border-black/10 bg-[#ececea]/40 p-4"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div className="space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className={`rounded-full px-2.5 py-0.5 font-mono-tech text-[10px] font-bold uppercase ${statusClass}`}
+                              >
+                                {m.status}
+                              </span>
+                              <span className="text-sm font-semibold text-[#111111]">
+                                {m.sender_name}
+                              </span>
+                              <a
+                                href={`mailto:${m.sender_email}?subject=${replySubject}`}
+                                className="text-xs text-[#6f6f6d] underline underline-offset-2 hover:text-[#f2503f]"
+                              >
+                                {m.sender_email}
+                              </a>
+                            </div>
+                            {m.subject && (
+                              <p className="text-xs font-medium text-[#111111]">
+                                Subject: {m.subject}
+                              </p>
+                            )}
+                          </div>
+                          <div className="text-right text-[11px] text-[#6f6f6d]">
+                            <p>{new Date(m.created_at).toLocaleString()}</p>
+                            {m.source_page && (
+                              <p className="font-mono-tech text-[10px]">
+                                via {m.source_page}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+
+                        <p className="mt-3 whitespace-pre-wrap text-sm leading-relaxed text-[#111111]">
+                          {m.message}
+                        </p>
+
+                        <div className="mt-3 flex flex-wrap items-center justify-end gap-1.5">
+                          <a
+                            href={`mailto:${m.sender_email}?subject=${replySubject}`}
+                            className="rounded-full bg-[#111111] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[#222222]"
+                          >
+                            Reply via Email
+                          </a>
+                          {m.status === "unread" && (
+                            <button
+                              type="button"
+                              disabled={busyId === m.id}
+                              onClick={() =>
+                                void handleUpdateMessageStatus(m.id, "read")
+                              }
+                              className="rounded-full border border-black/15 bg-white px-3 py-1 text-[11px] font-medium text-[#111111] hover:border-[#f2503f]/40 disabled:opacity-50"
+                            >
+                              Mark Read
+                            </button>
+                          )}
+                          {m.status !== "replied" && (
+                            <button
+                              type="button"
+                              disabled={busyId === m.id}
+                              onClick={() =>
+                                void handleUpdateMessageStatus(m.id, "replied")
+                              }
+                              className="rounded-full border border-emerald-300 bg-white px-3 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-50 disabled:opacity-50"
+                            >
+                              Mark Replied
+                            </button>
+                          )}
+                          {m.status !== "archived" && (
+                            <button
+                              type="button"
+                              disabled={busyId === m.id}
+                              onClick={() =>
+                                void handleUpdateMessageStatus(m.id, "archived")
+                              }
+                              className="rounded-full border border-black/15 bg-white px-3 py-1 text-[11px] font-medium text-[#6f6f6d] hover:text-[#111111] disabled:opacity-50"
+                            >
+                              Archive
+                            </button>
+                          )}
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
             </section>
 
             {/* Users Table */}

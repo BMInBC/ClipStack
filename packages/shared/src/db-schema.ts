@@ -160,4 +160,20 @@ CREATE TABLE IF NOT EXISTS billing_events (
 
 CREATE INDEX IF NOT EXISTS idx_billing_events_user_created
   ON billing_events(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS founder_messages (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  sender_name TEXT NOT NULL,
+  sender_email TEXT NOT NULL,
+  subject TEXT,
+  message TEXT NOT NULL,
+  source_page TEXT,
+  status TEXT NOT NULL DEFAULT 'unread' CHECK (status IN ('unread', 'read', 'replied', 'archived')),
+  admin_notes TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_founder_messages_status_created
+  ON founder_messages(status, created_at DESC);
 `;

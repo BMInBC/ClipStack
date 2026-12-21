@@ -292,3 +292,23 @@ export const llmRemixResultSchema = z.object({
 });
 
 export type LlmRemixResult = z.infer<typeof llmRemixResultSchema>;
+
+export const FOUNDER_CONTACT_EMAIL = "fawazadekanmbi19@gmail.com";
+
+export const founderMessageCreateSchema = z.object({
+  senderName: z.string().trim().min(2, "Please enter your name").max(120),
+  senderEmail: z.string().trim().email("Please enter a valid email").max(254),
+  subject: z.string().trim().max(160).optional().or(z.literal("")),
+  message: z
+    .string()
+    .trim()
+    .min(5, "Please enter a message (at least 5 characters)")
+    .max(4000),
+  sourcePage: z.string().trim().max(120).optional(),
+  website: z.string().max(200).optional(),
+});
+
+export const adminFounderMessageUpdateSchema = z.object({
+  status: z.enum(["unread", "read", "replied", "archived"]),
+  adminNotes: z.string().trim().max(1000).optional(),
+});

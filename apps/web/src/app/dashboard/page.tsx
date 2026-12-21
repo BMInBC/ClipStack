@@ -15,6 +15,7 @@ import { useAuth } from "@/components/AuthProvider";
 import { StudioNav } from "@/components/StudioNav";
 import { YoutubeFileHelpPanel } from "@/components/YoutubeFileHelpPanel";
 import { formatBytes, formatTimecode } from "@/lib/format";
+import { consumePendingUploadFile } from "@/lib/pending-upload";
 
 interface ProjectSummary {
   id: string;
@@ -243,6 +244,15 @@ export default function DashboardPage() {
     }
     if (t) {
       setTitle(t);
+    }
+    const pending = consumePendingUploadFile();
+    if (pending) {
+      setSourceMode("upload");
+      setErrorMsg(null);
+      setSelectedFile(pending);
+      if (!t) {
+        setTitle(pending.name.replace(/\.[^/.]+$/, "").replace(/[_-]+/g, " "));
+      }
     }
   }, []);
 

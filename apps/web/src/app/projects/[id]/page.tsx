@@ -2176,7 +2176,7 @@ export default function ProjectStudioPage() {
                         {effectivePlayerMode === "proxy" &&
                           activeClip &&
                           activeClip.layout_mode === "crop_9_16" && (
-                            <div className="pointer-events-none absolute inset-0">
+                            <div className="pointer-events-none absolute inset-0 z-[5]">
                                 <div
                                   className="absolute inset-y-0 border-2 border-[#f2503f] shadow-[0_0_0_9999px_rgba(11,10,12,0.62)] transition-all duration-75"
                                   style={{
@@ -2199,8 +2199,16 @@ export default function ProjectStudioPage() {
                           {effectivePlayerMode === "proxy" &&
                             activeClip &&
                             activeClip.layout_mode === "fit_blur" && (
-                              <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                                <div className="relative flex h-full aspect-[9/16] items-center justify-center border-2 border-dashed border-[#f2503f]/80 bg-black/20">
+                              <div className="pointer-events-none absolute inset-0 z-[5] flex items-center justify-center">
+                                <div
+                                  className={`relative flex h-full items-center justify-center border-2 border-dashed border-[#f2503f]/80 bg-black/20 ${
+                                    activeAspect === "1:1"
+                                      ? "aspect-square"
+                                      : activeAspect === "16:9"
+                                        ? "aspect-video"
+                                        : "aspect-[9/16]"
+                                  }`}
+                                >
                                   <span className="font-mono-tech rounded bg-[#f2503f]/90 px-2 py-0.5 text-[10px] font-bold text-white">
                                     {activeAspect} FIT + BLUR
                                   </span>

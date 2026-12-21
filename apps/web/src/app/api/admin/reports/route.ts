@@ -8,12 +8,14 @@ import {
 } from "@clipstack/shared";
 import { requireAdminUser } from "@/lib/auth";
 import { pool } from "@/lib/db";
+import { ensureAppSchema } from "@/lib/schema";
 
 export async function GET(request: Request) {
   try {
     const auth = await requireAdminUser(request);
     if (auth.response) return auth.response;
 
+    await ensureAppSchema();
     const periodKey = getCurrentPeriodKey();
 
     const [
@@ -24,6 +26,8 @@ export async function GET(request: Request) {
       reportsRes,
       flaggedUsersRes,
       recentProjectsRes,
+      unreadMessagesCountRes,
+      founderMessagesRes,
     ] = await Promise.all([
       pool.query<{
         email: string;
@@ -139,6 +143,24 @@ export async function GET(request: Request) {
          ORDER BY p.created_at DESC
          LIMIT 100`,
       ),
+      pool.query<{ total: number }>(
+        "SELECT COUNT(*)::int AS total FROM founder_messages WHERE status = 'unread'",
+      ),
+      pool.query(
+        `SELECT id,
+                user_id,
+                sender_name,
+                sender_email,
+                subject,
+                message,
+                source_page,
+                status,
+                admin_notes,
+                created_at
+         FROM founder_messages
+         ORDER BY (status = 'unread') DESC, created_at DESC
+         LIMIT 100`,
+      ),
     ]);
 
     let freeUsers = 0;
@@ -186,12 +208,14 @@ export async function GET(request: Request) {
         suspendedUsers,
         totalProjects: projectsCountRes.rows[0]?.total ?? 0,
         openReports: openReportsCountRes.rows[0]?.total ?? 0,
+        unreadMessages: unreadMessagesCountRes.rows[0]?.total ?? 0,
         freeRetentionDays: PLAN_CONFIG.free.mediaRetentionDays ?? 30,
       },
       users,
       reports: reportsRes.rows,
       flaggedUsers: flaggedUsersRes.rows,
       recentProjects,
+      founderMessages: founderMessagesRes.rows,
       threshold: cfg.repeatInfringerThreshold,
       rightsReportEmail: cfg.rightsReportEmail,
     });
