@@ -5,7 +5,10 @@ import {
   expandToCompleteSentenceBounds,
   isFalseTerminalPunctuation,
 } from "../src/boundary-scorer.js";
-import { evaluateClipContextReview } from "../src/context-review.js";
+import {
+  evaluateClipContextReview,
+  snapManualBoundaryEdit,
+} from "../src/context-review.js";
 import { generateSrtCaptions } from "../src/srt-generator.js";
 import { computeSafeSegmentFadeOut } from "../src/transition-review.js";
 import type { WordToken } from "../src/types.js";
@@ -19,36 +22,36 @@ describe("Ending Preservation & Post-Speech Fade-Out", () => {
       { w: "thought.", s: 10.88, e: 11.4, granularity: "word" },
     ];
 
-    // Case 1: Tightly clamped segment (only 4ms after "thought.") -> disables fade completely
+    // Case 1: Tightly clamped segment (only 80ms after "thought.", inside 120ms vocal tail buffer) -> disables fade completely
     const tightFade = computeSafeSegmentFadeOut(
       words,
-      { start_sec: 10.0, end_sec: 11.404 },
-      { desiredFadeOutSec: 0.14 },
+      { start_sec: 10.0, end_sec: 11.48 },
+      { desiredFadeOutSec: 0.06 },
     );
     assert.equal(tightFade.applyFade, false);
     assert.equal(tightFade.fadeOutDurSec, 0);
     assert.ok(tightFade.fadeOutStartSec >= tightFade.speechEndOffsetSec);
 
-    // Case 2: Moderate post-speech room (80ms after "thought.") -> fades ONLY during the 80ms post-speech room
+    // Case 2: Moderate post-speech silence (160ms after "thought." = 40ms pure silence after 120ms buffer) -> fades ONLY in last 40ms
     const modFade = computeSafeSegmentFadeOut(
       words,
-      { start_sec: 10.0, end_sec: 11.48 },
-      { desiredFadeOutSec: 0.14 },
+      { start_sec: 10.0, end_sec: 11.56 },
+      { desiredFadeOutSec: 0.06 },
     );
     assert.equal(modFade.applyFade, true);
     assert.equal(modFade.speechEndOffsetSec, 1.4);
-    assert.ok(modFade.fadeOutStartSec >= 1.4);
-    assert.ok(modFade.fadeOutDurSec <= 0.081);
+    assert.ok(modFade.fadeOutStartSec >= 1.52);
+    assert.ok(modFade.fadeOutDurSec <= 0.041);
 
-    // Case 3: Generous post-speech room (320ms after "thought.") -> full 140ms fade strictly after speech
+    // Case 3: Generous post-speech room (320ms after "thought.") -> 60ms fade strictly after 120ms vocal-tail buffer
     const generousFade = computeSafeSegmentFadeOut(
       words,
       { start_sec: 10.0, end_sec: 11.72 },
-      { desiredFadeOutSec: 0.14 },
+      { desiredFadeOutSec: 0.06 },
     );
     assert.equal(generousFade.applyFade, true);
-    assert.ok(generousFade.fadeOutStartSec >= generousFade.speechEndOffsetSec);
-    assert.equal(generousFade.fadeOutDurSec, 0.14);
+    assert.ok(generousFade.fadeOutStartSec >= generousFade.speechEndOffsetSec + 0.12);
+    assert.equal(generousFade.fadeOutDurSec, 0.06);
   });
 
   it("ignores false transcript punctuation (stray periods and abbreviations) and finishes the real sentence", () => {
@@ -157,5 +160,13 @@ describe("Ending Preservation & Post-Speech Fade-Out", () => {
     assert.match(ass, /\bif\b/);
     assert.doesNotMatch(srt, /\blike\b/);
     assert.match(srt, /\bif\b/);
+
+    // Manual Set Start on "if" (index 1) also advances startSec past "like" inside the shared 12.40-12.60 span
+    const snapped = snapManualBoundaryEdit(words, 12.4, 13.25, {
+      startIdx: 1,
+      sourceDurationSec: 20,
+    });
+    assert.ok(snapped !== null);
+    assert.ok(snapped.startSec > 12.45 && snapped.startSec < 12.6);
   });
 });

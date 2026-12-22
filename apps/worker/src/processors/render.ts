@@ -396,11 +396,11 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
       }
 
       if (segDur > 0.15) {
-        // Post-speech fade-out only: never fade while the final spoken word is still active
+        // Post-speech fade-out only: never fade while the final spoken word (or its 120ms vocal tail) is active
         const configuredFadeOutSec =
           editData.audio?.fade_out_ms && editData.audio.fade_out_ms > 20
-            ? Math.min(0.25, editData.audio.fade_out_ms / 1000)
-            : 0.14;
+            ? Math.min(0.12, editData.audio.fade_out_ms / 1000)
+            : 0.06;
         const safeFadeOut = computeSafeSegmentFadeOut(words, seg, {
           desiredFadeOutSec: configuredFadeOutSec,
         });
@@ -468,11 +468,11 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
 
           const desiredFadeOutSec = isLast
             ? editData.audio?.fade_out_ms && editData.audio.fade_out_ms > 20
-              ? Math.min(0.25, editData.audio.fade_out_ms / 1000)
-              : 0.14
+              ? Math.min(0.12, editData.audio.fade_out_ms / 1000)
+              : 0.06
             : nextTransition?.mode === "audio_crossfade"
               ? Math.min(maxHalfDur, ((nextTransition.crossfade_ms ?? 80) / 1000) / 2)
-              : 0.012;
+              : 0.0;
 
           // Guarantee no automatic fade-out starts before the detected final spoken word finishes
           const safeFadeOut = computeSafeSegmentFadeOut(words, seg, {

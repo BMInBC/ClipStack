@@ -955,7 +955,10 @@ export function snapManualBoundaryEdit(
     tailPadSec,
   });
 
-  // When the user explicitly picked a start word, ensure the preceding word is excluded
+  // When the user explicitly picked a start word, ensure the preceding word is excluded.
+  // If Whisper gave consecutive words identical/overlapping timestamps (e.g. "like" and "if"
+  // both at 12.40-12.60s), estimate the proportional split point inside the shared span so
+  // the audio/video cut actually skips past the earlier word(s).
   let adjustedStart = padded.startSec;
   if (typeof options?.startIdx === "number" && bestStartIdx > 0) {
     const prevWord = words[bestStartIdx - 1]!;
@@ -963,7 +966,46 @@ export function snapManualBoundaryEdit(
     if (prevWord.e <= pickedWord.s) {
       adjustedStart = Math.max(adjustedStart, prevWord.e + 0.005);
     } else {
-      adjustedStart = pickedWord.s;
+      // Find contiguous cluster of words overlapping/sharing the same start window
+      let clusterStart = bestStartIdx;
+      while (
+        clusterStart > 0 &&
+        (Math.abs(words[clusterStart - 1]!.s - pickedWord.s) <= 0.03 ||
+          words[clusterStart - 1]!.e > pickedWord.s + 0.02)
+      ) {
+        clusterStart -= 1;
+      }
+      let clusterEnd = bestStartIdx;
+      while (
+        clusterEnd < words.length - 1 &&
+        (Math.abs(words[clusterEnd + 1]!.s - pickedWord.s) <= 0.03 ||
+          words[clusterEnd + 1]!.s < pickedWord.e - 0.02)
+      ) {
+        clusterEnd += 1;
+      }
+
+      const clusterMinS = Math.min(
+        ...words.slice(clusterStart, clusterEnd + 1).map((w) => w.s),
+      );
+      const clusterMaxE = Math.max(
+        ...words.slice(clusterStart, clusterEnd + 1).map((w) => w.e),
+      );
+      const span = clusterMaxE - clusterMinS;
+
+      if (bestStartIdx > clusterStart && span > 0.04) {
+        const weight = (w: string) => Math.max(1, w.replace(/[^a-zA-Z0-9]/g, "").length);
+        let beforeWeight = 0;
+        let totalWeight = 0;
+        for (let i = clusterStart; i <= clusterEnd; i++) {
+          const wt = weight(words[i]!.w);
+          if (i < bestStartIdx) beforeWeight += wt;
+          totalWeight += wt;
+        }
+        const frac = totalWeight > 0 ? beforeWeight / totalWeight : 0.5;
+        adjustedStart = clusterMinS + span * frac;
+      } else {
+        adjustedStart = pickedWord.s;
+      }
     }
   }
 
