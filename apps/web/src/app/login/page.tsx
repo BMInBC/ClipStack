@@ -27,7 +27,7 @@ function formatFirebaseError(err: unknown): string {
     case "auth/invalid-email":
       return "Please enter a valid email address.";
     case "auth/popup-closed-by-user":
-      return "Google sign-in popup was closed before completing.";
+      return "Google sign-in popup closed before completing. Try again or use redirect sign-in below.";
     case "auth/popup-blocked":
       return "Your browser blocked the Google sign-in popup. Allow popups for this site and try again, or sign in with email below.";
     case "auth/cancelled-popup-request":
@@ -56,6 +56,7 @@ function LoginForm() {
     authError,
     clearAuthError,
     signInWithGoogle,
+    signInWithGoogleRedirect,
     signInWithEmail,
     signUpWithEmail,
   } = useAuth();
@@ -119,6 +120,21 @@ function LoginForm() {
     }
   };
 
+  const handleGoogleRedirect = async () => {
+    if (submitting) return;
+    setErrorMsg(null);
+    clearAuthError();
+    setSubmitting(true);
+    setRedirectingGoogle(true);
+    try {
+      await signInWithGoogleRedirect();
+    } catch (err) {
+      setRedirectingGoogle(false);
+      setSubmitting(false);
+      setErrorMsg(formatFirebaseError(err));
+    }
+  };
+
   return (
     <div className="flex min-h-screen flex-col items-center justify-center bg-[#ececea] px-4 py-12 text-[#111111]">
       <div className="mb-8">
@@ -151,6 +167,19 @@ function LoginForm() {
             {redirectingGoogle ? "Redirecting to Google..." : "Continue with Google"}
           </span>
         </button>
+        {!redirectingGoogle && (
+          <p className="mt-2 text-center text-[11px] text-[#6f6f6d]">
+            Popup blocked or closing?{" "}
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => void handleGoogleRedirect()}
+              className="font-medium text-[#f2503f] underline underline-offset-2 hover:opacity-80 disabled:opacity-50"
+            >
+              Sign in via redirect →
+            </button>
+          </p>
+        )}
 
         <div className="my-6 flex items-center gap-3">
           <span className="h-px flex-1 bg-black/10" />

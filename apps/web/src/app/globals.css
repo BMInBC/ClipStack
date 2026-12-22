@@ -1272,6 +1272,19 @@ h4,
   color: #111111;
 }
 
+.lp-quote__mock--fade {
+  animation: lpQuoteFade 0.35s ease both;
+}
+
+@keyframes lpQuoteFade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
 .lp-quote__slide {
   animation: lpQuoteIn 0.35s ease both;
 }
@@ -2968,7 +2981,8 @@ html[data-theme="dark"] .lp-compare .is-popular {
 @media (prefers-reduced-motion: reduce) {
   .lp-ribbon__track,
   .lp-bigmarquee__track,
-  .lp-quote__slide {
+  .lp-quote__slide,
+  .lp-quote__mock--fade {
     animation: none;
   }
   html {

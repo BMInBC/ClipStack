@@ -58,6 +58,7 @@ interface AuthContextValue {
   authError: string | null;
   clearAuthError: () => void;
   signInWithGoogle: () => Promise<boolean>;
+  signInWithGoogleRedirect: () => Promise<void>;
   signInWithEmail: (email: string, password: string) => Promise<void>;
   signUpWithEmail: (email: string, password: string) => Promise<void>;
   signOut: () => Promise<void>;
@@ -307,6 +308,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [loading, protectedRoute, firebaseUser, pathname, router]);
 
+  const signInWithGoogleRedirect = useCallback(async (): Promise<void> => {
+    const auth = getFirebaseAuth();
+    setAuthError(null);
+    try {
+      if (typeof window !== "undefined") {
+        window.sessionStorage.setItem(GOOGLE_REDIRECT_FLAG, "1");
+      }
+    } catch {
+      // Ignore restricted sessionStorage errors.
+    }
+    await signInWithRedirect(auth, googleAuthProvider);
+  }, []);
+
   const signInWithGoogle = useCallback(async (): Promise<boolean> => {
     const auth = getFirebaseAuth();
     setAuthError(null);
@@ -320,14 +334,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         code === "auth/popup-blocked" ||
         code === "auth/operation-not-supported-in-this-environment"
       ) {
-        try {
-          if (typeof window !== "undefined") {
-            window.sessionStorage.setItem(GOOGLE_REDIRECT_FLAG, "1");
-          }
-        } catch {
-          // Ignore restricted sessionStorage errors.
-        }
-        await signInWithRedirect(auth, googleAuthProvider);
+        await signInWithGoogleRedirect();
         return false;
       }
       if (code === "auth/cancelled-popup-request") {
@@ -347,7 +354,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setProfile(synced.user);
     setPlanSummary(synced.planSummary);
     return true;
-  }, []);
+  }, [signInWithGoogleRedirect]);
 
   const signInWithEmail = useCallback(async (email: string, password: string) => {
     const auth = getFirebaseAuth();
@@ -387,6 +394,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       authError,
       clearAuthError,
       signInWithGoogle,
+      signInWithGoogleRedirect,
       signInWithEmail,
       signUpWithEmail,
       signOut,
@@ -400,6 +408,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       authError,
       clearAuthError,
       signInWithGoogle,
+      signInWithGoogleRedirect,
       signInWithEmail,
       signUpWithEmail,
       signOut,

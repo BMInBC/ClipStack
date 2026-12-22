@@ -14,13 +14,42 @@ const firebaseConfig = {
   measurementId: process.env.NEXT_PUBLIC_FIREBASE_MEASUREMENT_ID,
 };
 
+function resolveFirebaseAuthDomain(): string | undefined {
+  const envAuthDomain = process.env.NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN;
+  if (typeof window === "undefined") return envAuthDomain;
+
+  if (window.location.protocol === "https:") {
+    const currentHost = window.location.host;
+    let configuredHost: string | null = null;
+    const appUrl = process.env.NEXT_PUBLIC_APP_URL;
+    if (appUrl) {
+      try {
+        configuredHost = new URL(appUrl).host;
+      } catch {
+        configuredHost = null;
+      }
+    }
+    if (
+      currentHost === "clip-stack-five.vercel.app" ||
+      (configuredHost && currentHost === configuredHost)
+    ) {
+      return currentHost;
+    }
+  }
+  return envAuthDomain;
+}
+
 let cachedApp: FirebaseApp | null = null;
 let cachedAuth: Auth | null = null;
 let cachedAnalytics: Analytics | null = null;
 
 export function getFirebaseApp(): FirebaseApp {
   if (!cachedApp) {
-    cachedApp = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+    const config = {
+      ...firebaseConfig,
+      authDomain: resolveFirebaseAuthDomain(),
+    };
+    cachedApp = getApps().length > 0 ? getApp() : initializeApp(config);
   }
   return cachedApp;
 }

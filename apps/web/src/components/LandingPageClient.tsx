@@ -360,18 +360,21 @@ export function LandingPageClient() {
               <span className="lp-quote__count">
                 {quoteIdx + 1} / 0{TESTIMONIALS.length}
               </span>
-              <div key={quoteIdx} className="lp-quote__slide">
-                <div className="lp-quote__mock">
-                  <p className="font-mono-tech text-[10px] font-bold uppercase tracking-wider text-[#f2503f]">
-                    Edit Timeline v1.0
-                  </p>
-                  <p className="lp-quote__mock-badge">{activeQuote.badge}</p>
-                  <div className="mt-4 flex gap-1.5">
-                    <span className="h-2 w-12 rounded-full bg-[#111111]" />
-                    <span className="h-2 w-8 rounded-full bg-[#f2503f]" />
-                    <span className="h-2 w-10 rounded-full bg-black/20" />
-                  </div>
+              <div
+                key={`mock-${quoteIdx}`}
+                className="lp-quote__mock lp-quote__mock--fade"
+              >
+                <p className="font-mono-tech text-[10px] font-bold uppercase tracking-wider text-[#f2503f]">
+                  Edit Timeline v1.0
+                </p>
+                <p className="lp-quote__mock-badge">{activeQuote.badge}</p>
+                <div className="mt-4 flex gap-1.5">
+                  <span className="h-2 w-12 rounded-full bg-[#111111]" />
+                  <span className="h-2 w-8 rounded-full bg-[#f2503f]" />
+                  <span className="h-2 w-10 rounded-full bg-black/20" />
                 </div>
+              </div>
+              <div key={quoteIdx} className="lp-quote__slide">
                 <blockquote>{activeQuote.quote}</blockquote>
                 <div className="lp-quote__who">
                   <i className="lp-av lp-av4" />
