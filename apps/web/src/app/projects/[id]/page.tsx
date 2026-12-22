@@ -807,7 +807,8 @@ export default function ProjectStudioPage() {
 
       if (canInstantSwap && standby) {
         const outgoing = getActiveVideo();
-        const nextDeck: 0 | 1 = activeDeckRef.current === 0 ? 1 : 0;
+        const prevDeck = activeDeckRef.current;
+        const nextDeck: 0 | 1 = prevDeck === 0 ? 1 : 0;
         // Update activeDeckRef BEFORE pausing outgoing / playing standby so
         // outgoing's onPause is ignored and standby's onPlay is accepted.
         activeDeckRef.current = nextDeck;
@@ -816,14 +817,30 @@ export default function ProjectStudioPage() {
         setActiveDeck(nextDeck);
 
         standby.muted = isMuted;
-        if (autoPlay) {
-          isPlayingRef.current = true;
-          setIsPlaying(true);
-          void standby.play().catch(() => {});
-        }
         if (outgoing && outgoing !== standby) {
           outgoing.pause();
           outgoing.muted = true;
+        }
+        if (autoPlay) {
+          isPlayingRef.current = true;
+          setIsPlaying(true);
+          void standby.play().catch(() => {
+            // If browser blocks play() on the standby deck, fall back immediately
+            // to the user-unlocked outgoing deck so playback never stops mid-clip.
+            if (!outgoing || outgoing === standby) return;
+            activeDeckRef.current = prevDeck;
+            setActiveDeck(prevDeck);
+            standby.pause();
+            standby.muted = true;
+            outgoing.muted = isMuted;
+            seekingTargetRef.current = {
+              segIdx,
+              targetTime,
+              startedAt: performance.now(),
+            };
+            outgoing.currentTime = targetTime;
+            void outgoing.play().catch(() => {});
+          });
         }
         setCurrentTime(standby.currentTime);
 
@@ -853,6 +870,12 @@ export default function ProjectStudioPage() {
       if (autoPlay) {
         isPlayingRef.current = true;
         setIsPlaying(true);
+        const resumeAfterSeek = () => {
+          if (isPlayingRef.current && video.paused && getActiveVideo() === video) {
+            void video.play().catch(() => {});
+          }
+        };
+        video.addEventListener("seeked", resumeAfterSeek, { once: true });
         void video.play().catch(() => {});
       }
       preloadStandbyAt(getNextPreloadTime(segIdx));
@@ -1154,10 +1177,25 @@ export default function ProjectStudioPage() {
     if (!video || !activeClip) return;
     if (!video.paused) {
       video.pause();
+      isPlayingRef.current = false;
       setIsPlaying(false);
       return;
     }
     setIsPlaying(true);
+    isPlayingRef.current = true;
+    // Unlock autoplay on the standby deck inside the user's click gesture
+    const standby = getStandbyVideo();
+    if (standby && standby !== video && standby.paused) {
+      standby.muted = true;
+      void standby
+        .play()
+        .then(() => {
+          if (getActiveVideo() !== standby) {
+            standby.pause();
+          }
+        })
+        .catch(() => {});
+    }
     if (effectivePlayerMode === "proxy" && activeSegments.length > 0) {
       setClipBoundedMode(true);
       const matchIdx = activeSegments.findIndex(
