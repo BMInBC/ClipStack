@@ -806,17 +806,22 @@ export function computeWordExpansionBounds(
 
   if (direction === "preceding") {
     if (startIdx <= 0) return null;
-    const newStartIdx = startIdx - 1;
+    let newStartIdx = startIdx - 1;
+    // Skip past any word already covered by existing lead padding
+    while (newStartIdx > 0 && words[newStartIdx]!.s >= selectedStartSec - 0.005) {
+      newStartIdx -= 1;
+    }
     const padded = computePaddedTimesFromIndices(words, newStartIdx, endIdx, {
       leadPadSec,
       tailPadSec,
     });
-    const nextStart = clampDuration(padded.startSec, maxMediaEnd);
+    const rawNextStart = Math.min(padded.startSec, words[newStartIdx]!.s);
+    const nextStart = clampDuration(rawNextStart, maxMediaEnd);
     const nextEnd = Math.max(
       nextStart + 0.5,
       clampDuration(Math.max(selectedEndSec, padded.endSec), maxMediaEnd),
     );
-    if (nextStart >= selectedStartSec - 0.01) return null;
+    if (nextStart >= selectedStartSec - 0.001) return null;
     return {
       startSec: Number(nextStart.toFixed(3)),
       endSec: Number(nextEnd.toFixed(3)),
@@ -826,7 +831,14 @@ export function computeWordExpansionBounds(
   }
 
   if (endIdx >= words.length - 1) return null;
-  const newEndIdx = endIdx + 1;
+  let newEndIdx = endIdx + 1;
+  // Skip past any word already covered by existing tail padding
+  while (
+    newEndIdx < words.length - 1 &&
+    words[newEndIdx]!.e <= selectedEndSec + 0.005
+  ) {
+    newEndIdx += 1;
+  }
   const padded = computePaddedTimesFromIndices(words, startIdx, newEndIdx, {
     leadPadSec,
     tailPadSec,
@@ -835,11 +847,13 @@ export function computeWordExpansionBounds(
     Math.min(selectedStartSec, padded.startSec),
     maxMediaEnd,
   );
+  // Guarantee the newly added word is cleanly included inside the clip boundary
+  const rawNextEnd = Math.max(padded.endSec, words[newEndIdx]!.e + 0.025);
   const nextEnd = Math.max(
     nextStart + 0.5,
-    clampDuration(padded.endSec, maxMediaEnd),
+    clampDuration(rawNextEnd, maxMediaEnd),
   );
-  if (nextEnd <= selectedEndSec + 0.01) return null;
+  if (nextEnd <= selectedEndSec + 0.001) return null;
   return {
     startSec: Number(nextStart.toFixed(3)),
     endSec: Number(nextEnd.toFixed(3)),
@@ -862,6 +876,8 @@ export function snapManualBoundaryEdit(
     granularityHint?: TranscriptTimingGranularity | null;
     leadPadSec?: number;
     tailPadSec?: number;
+    startIdx?: number;
+    endIdx?: number;
   },
 ): { startSec: number; endSec: number; startMs: number; endMs: number } | null {
   const inspection = inspectTranscriptTiming(words, options?.granularityHint);
@@ -877,24 +893,40 @@ export function snapManualBoundaryEdit(
       ? options.sourceDurationSec
       : words[words.length - 1]!.e;
 
-  // Find closest token indices for start and end
-  let bestStartIdx = 0;
-  let minStartDiff = Number.POSITIVE_INFINITY;
-  for (let i = 0; i < words.length; i++) {
-    const diff = Math.abs(words[i]!.s - targetStartSec);
-    if (diff < minStartDiff) {
-      minStartDiff = diff;
-      bestStartIdx = i;
+  // Use explicit token index when provided (avoids ambiguity when adjacent words share timestamps)
+  let bestStartIdx =
+    typeof options?.startIdx === "number" &&
+    options.startIdx >= 0 &&
+    options.startIdx < words.length
+      ? options.startIdx
+      : -1;
+  if (bestStartIdx === -1) {
+    bestStartIdx = 0;
+    let minStartDiff = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < words.length; i++) {
+      const diff = Math.abs(words[i]!.s - targetStartSec);
+      if (diff < minStartDiff) {
+        minStartDiff = diff;
+        bestStartIdx = i;
+      }
     }
   }
 
-  let bestEndIdx = bestStartIdx;
-  let minEndDiff = Number.POSITIVE_INFINITY;
-  for (let i = bestStartIdx; i < words.length; i++) {
-    const diff = Math.abs(words[i]!.e - targetEndSec);
-    if (diff < minEndDiff) {
-      minEndDiff = diff;
-      bestEndIdx = i;
+  let bestEndIdx =
+    typeof options?.endIdx === "number" &&
+    options.endIdx >= bestStartIdx &&
+    options.endIdx < words.length
+      ? options.endIdx
+      : -1;
+  if (bestEndIdx === -1) {
+    bestEndIdx = bestStartIdx;
+    let minEndDiff = Number.POSITIVE_INFINITY;
+    for (let i = bestStartIdx; i < words.length; i++) {
+      const diff = Math.abs(words[i]!.e - targetEndSec);
+      if (diff < minEndDiff) {
+        minEndDiff = diff;
+        bestEndIdx = i;
+      }
     }
   }
 
@@ -908,8 +940,27 @@ export function snapManualBoundaryEdit(
     tailPadSec,
   });
 
-  const clampedStart = clampDuration(padded.startSec, maxMediaEnd);
-  const clampedEnd = clampDuration(padded.endSec, maxMediaEnd);
+  // When the user explicitly picked a start word, ensure the preceding word is excluded
+  let adjustedStart = padded.startSec;
+  if (typeof options?.startIdx === "number" && bestStartIdx > 0) {
+    const prevWord = words[bestStartIdx - 1]!;
+    const pickedWord = words[bestStartIdx]!;
+    if (prevWord.e <= pickedWord.s) {
+      adjustedStart = Math.max(adjustedStart, prevWord.e + 0.005);
+    } else {
+      adjustedStart = pickedWord.s;
+    }
+  }
+
+  // When the user explicitly picked an end word, ensure that word is cleanly included
+  let adjustedEnd = padded.endSec;
+  if (typeof options?.endIdx === "number") {
+    const pickedEnd = words[bestEndIdx]!;
+    adjustedEnd = Math.max(adjustedEnd, pickedEnd.e + 0.025);
+  }
+
+  const clampedStart = clampDuration(adjustedStart, maxMediaEnd);
+  const clampedEnd = clampDuration(adjustedEnd, maxMediaEnd);
   if (clampedEnd <= clampedStart + 0.05) return null;
 
   return {

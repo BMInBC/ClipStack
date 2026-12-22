@@ -4,6 +4,7 @@ import { generateAssCaptions } from "../src/ass-generator.js";
 import {
   buildClipReviewContext,
   computeSentenceExpansionBounds,
+  computeWordExpansionBounds,
   evaluateClipContextReview,
   hasModifiedClipBoundaries,
   inspectTranscriptTiming,
@@ -280,5 +281,23 @@ describe("Context-Review & Transcript-Driven Boundary Controls", () => {
       source_range: { ...editData.original_source_range! },
     };
     assert.equal(hasModifiedClipBoundaries(resetEditData), false);
+  });
+
+  it("never disables + Next word when existing tail padding reaches a short following word", () => {
+    const words: WordToken[] = [
+      { w: "time", s: 470.0, e: 470.3, granularity: "word" },
+      { w: "to", s: 470.32, e: 470.45, granularity: "word" },
+      { w: "experiment.", s: 470.47, e: 471.0, granularity: "word" },
+      // Short word right after padded clip end (471.14)
+      { w: "you", s: 471.12, e: 471.14, granularity: "word" },
+      { w: "can", s: 471.16, e: 471.35, granularity: "word" },
+      { w: "learn.", s: 471.37, e: 471.8, granularity: "word" },
+    ];
+
+    const expanded = computeWordExpansionBounds(words, 470.0, 471.14, "following", {
+      sourceDurationSec: 600,
+    });
+    assert.ok(expanded !== null);
+    assert.ok(expanded.endSec > 471.14);
   });
 });

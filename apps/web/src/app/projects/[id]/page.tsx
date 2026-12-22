@@ -1663,12 +1663,13 @@ export default function ProjectStudioPage() {
     const targetSeg = activeSegments[targetCutIdx]!;
 
     if (trimMode === "set_start") {
-      if (timingInspection.isValid && token.s < targetSeg.end_sec - 0.5) {
+      if (timingInspection.isValid && token.s < targetSeg.end_sec - 0.25) {
         const snapped = snapManualBoundaryEdit(words, token.s, targetSeg.end_sec, {
           sourceDurationSec: project?.duration_sec,
           granularityHint: transcriptGranularity,
+          startIdx: idx,
         });
-        if (snapped && snapped.endSec > snapped.startSec + 0.4) {
+        if (snapped && snapped.endSec > snapped.startSec + 0.25) {
           const nextSegs = activeSegments.map((s, sIdx) =>
             sIdx === targetCutIdx
               ? { start_sec: snapped.startSec, end_sec: snapped.endSec }
@@ -1680,12 +1681,13 @@ export default function ProjectStudioPage() {
       }
       setTrimMode("seek");
     } else if (trimMode === "set_end") {
-      if (timingInspection.isValid && token.e > targetSeg.start_sec + 0.5) {
+      if (timingInspection.isValid && token.e > targetSeg.start_sec + 0.25) {
         const snapped = snapManualBoundaryEdit(words, targetSeg.start_sec, token.e, {
           sourceDurationSec: project?.duration_sec,
           granularityHint: transcriptGranularity,
+          endIdx: idx,
         });
-        if (snapped && snapped.endSec > snapped.startSec + 0.4) {
+        if (snapped && snapped.endSec > snapped.startSec + 0.25) {
           const nextSegs = activeSegments.map((s, sIdx) =>
             sIdx === targetCutIdx
               ? { start_sec: snapped.startSec, end_sec: snapped.endSec }
@@ -1698,7 +1700,7 @@ export default function ProjectStudioPage() {
     }
   };
 
-  const handleDropTranscriptHandle = (token: WordToken) => {
+  const handleDropTranscriptHandle = (token: WordToken, idx: number) => {
     const mode = dragHandleMode;
     setDragHandleMode(null);
     if (!mode || !activeClip || activeSegments.length === 0 || !timingInspection.isValid) return;
@@ -1708,10 +1710,11 @@ export default function ProjectStudioPage() {
       activeSegments.length - 1,
     );
     const targetSeg = activeSegments[targetCutIdx]!;
-    if (mode === "start" && token.s < targetSeg.end_sec - 0.5) {
+    if (mode === "start" && token.s < targetSeg.end_sec - 0.25) {
       const snapped = snapManualBoundaryEdit(words, token.s, targetSeg.end_sec, {
         sourceDurationSec: project?.duration_sec,
         granularityHint: transcriptGranularity,
+        startIdx: idx,
       });
       if (snapped) {
         void patchClip(activeClip.id, {
@@ -1721,10 +1724,11 @@ export default function ProjectStudioPage() {
         });
         seekProxyToSegment(targetCutIdx, snapped.startSec, false);
       }
-    } else if (mode === "end" && token.e > targetSeg.start_sec + 0.5) {
+    } else if (mode === "end" && token.e > targetSeg.start_sec + 0.25) {
       const snapped = snapManualBoundaryEdit(words, targetSeg.start_sec, token.e, {
         sourceDurationSec: project?.duration_sec,
         granularityHint: transcriptGranularity,
+        endIdx: idx,
       });
       if (snapped) {
         void patchClip(activeClip.id, {
@@ -3797,9 +3801,11 @@ export default function ProjectStudioPage() {
                                   timingInspection.isValid && (
                                   <span
                                     draggable
-                                    onDragStart={() =>
-                                      setDragHandleMode("start")
-                                    }
+                                    onDragStart={(e) => {
+                                      e.dataTransfer.setData("text/plain", "start");
+                                      e.dataTransfer.effectAllowed = "move";
+                                      setDragHandleMode("start");
+                                    }}
                                     onDragEnd={() => setDragHandleMode(null)}
                                     title="Drag onto any word to set clip start"
                                     className="font-mono-tech cursor-grab select-none rounded border border-[#d93a2a] bg-[#f2503f] px-1.5 py-0.5 text-[10px] font-bold text-white active:cursor-grabbing"
@@ -3815,9 +3821,10 @@ export default function ProjectStudioPage() {
                                   onDragOver={(e) => {
                                     if (dragHandleMode) e.preventDefault();
                                   }}
-                                  onDrop={() =>
-                                    handleDropTranscriptHandle(token)
-                                  }
+                                  onDrop={(e) => {
+                                    e.preventDefault();
+                                    handleDropTranscriptHandle(token, idx);
+                                  }}
                                   title={
                                     trimMode === "edit_words"
                                       ? `Click to edit "${token.w}"`
@@ -3858,7 +3865,11 @@ export default function ProjectStudioPage() {
                                   timingInspection.isValid && (
                                   <span
                                     draggable
-                                    onDragStart={() => setDragHandleMode("end")}
+                                    onDragStart={(e) => {
+                                      e.dataTransfer.setData("text/plain", "end");
+                                      e.dataTransfer.effectAllowed = "move";
+                                      setDragHandleMode("end");
+                                    }}
                                     onDragEnd={() => setDragHandleMode(null)}
                                     title="Drag onto any word to set clip end"
                                     className="font-mono-tech cursor-grab select-none rounded border border-[#d93a2a] bg-[#f2503f] px-1.5 py-0.5 text-[10px] font-bold text-white active:cursor-grabbing"
