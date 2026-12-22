@@ -17,6 +17,7 @@ import {
   type ClipStatus,
   computeRestorePauseBounds,
   computeSentenceExpansionBounds,
+  computeWordExpansionBounds,
   type CropKeyframe,
   type CutTransitionSetting,
   DEFAULT_AUDIO_CROSSFADE_MS,
@@ -1735,14 +1736,14 @@ export default function ProjectStudioPage() {
     }
   };
 
-  const handleExpandSentence = (direction: "preceding" | "following") => {
+  const handleExpandWord = (direction: "preceding" | "following") => {
     if (!activeClip || activeSegments.length === 0 || !timingInspection.isValid) return;
     const targetCutIdx = Math.min(
       Math.max(0, activeCutIndex),
       activeSegments.length - 1,
     );
     const targetSeg = activeSegments[targetCutIdx]!;
-    const expanded = computeSentenceExpansionBounds(
+    const expanded = computeWordExpansionBounds(
       words,
       targetSeg.start_sec,
       targetSeg.end_sec,
@@ -2089,7 +2090,7 @@ export default function ProjectStudioPage() {
   const canExpandPreceding = useMemo(() => {
     if (!activeCutSegment || !timingInspection.isValid) return false;
     return (
-      computeSentenceExpansionBounds(
+      computeWordExpansionBounds(
         words,
         activeCutSegment.start_sec,
         activeCutSegment.end_sec,
@@ -2111,7 +2112,7 @@ export default function ProjectStudioPage() {
   const canExpandFollowing = useMemo(() => {
     if (!activeCutSegment || !timingInspection.isValid) return false;
     return (
-      computeSentenceExpansionBounds(
+      computeWordExpansionBounds(
         words,
         activeCutSegment.start_sec,
         activeCutSegment.end_sec,
@@ -3570,20 +3571,20 @@ export default function ProjectStudioPage() {
                         <button
                           type="button"
                           disabled={!canExpandPreceding}
-                          onClick={() => handleExpandSentence("preceding")}
-                          title="Include the previous sentence"
+                          onClick={() => handleExpandWord("preceding")}
+                          title="Include the previous word"
                           className="font-geist inline-flex items-center gap-1 rounded-full border border-[#deded9] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#111111] transition hover:border-[#111111] hover:bg-[#ececea] disabled:cursor-not-allowed disabled:opacity-40"
                         >
-                          + Previous sentence
+                          + Previous word
                         </button>
                         <button
                           type="button"
                           disabled={!canExpandFollowing}
-                          onClick={() => handleExpandSentence("following")}
-                          title="Include the next sentence"
+                          onClick={() => handleExpandWord("following")}
+                          title="Include the next word"
                           className="font-geist inline-flex items-center gap-1 rounded-full border border-[#deded9] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#111111] transition hover:border-[#111111] hover:bg-[#ececea] disabled:cursor-not-allowed disabled:opacity-40"
                         >
-                          + Next sentence
+                          + Next word
                         </button>
                         {activeClipHasModifiedBounds && (
                           <button

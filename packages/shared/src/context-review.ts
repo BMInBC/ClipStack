@@ -766,6 +766,89 @@ export function computeSentenceExpansionBounds(
 }
 
 /**
+ * Computes new [startSec, endSec] bounds that extend the clip by one preceding
+ * or following word (or one segment when only segment-level timing exists).
+ * Returns null if already at the start/end of the transcript.
+ */
+export function computeWordExpansionBounds(
+  words: WordToken[],
+  selectedStartSec: number,
+  selectedEndSec: number,
+  direction: "preceding" | "following",
+  options?: {
+    sourceDurationSec?: number | null;
+    granularityHint?: TranscriptTimingGranularity | null;
+    leadPadSec?: number;
+    tailPadSec?: number;
+  },
+): { startSec: number; endSec: number; startMs: number; endMs: number } | null {
+  const inspection = inspectTranscriptTiming(words, options?.granularityHint);
+  if (!inspection.isValid || words.length === 0) return null;
+
+  const { startIdx, endIdx } = findWordSpanForRange(
+    words,
+    selectedStartSec,
+    selectedEndSec,
+  );
+  if (startIdx === -1 || endIdx === -1) return null;
+
+  const maxMediaEnd =
+    typeof options?.sourceDurationSec === "number" &&
+    Number.isFinite(options.sourceDurationSec) &&
+    options.sourceDurationSec > 0
+      ? options.sourceDurationSec
+      : words[words.length - 1]!.e;
+
+  const leadPadSec =
+    inspection.granularity === "segment" ? 0 : (options?.leadPadSec ?? 0.04);
+  const tailPadSec =
+    inspection.granularity === "segment" ? 0 : (options?.tailPadSec ?? 0.1);
+
+  if (direction === "preceding") {
+    if (startIdx <= 0) return null;
+    const newStartIdx = startIdx - 1;
+    const padded = computePaddedTimesFromIndices(words, newStartIdx, endIdx, {
+      leadPadSec,
+      tailPadSec,
+    });
+    const nextStart = clampDuration(padded.startSec, maxMediaEnd);
+    const nextEnd = Math.max(
+      nextStart + 0.5,
+      clampDuration(Math.max(selectedEndSec, padded.endSec), maxMediaEnd),
+    );
+    if (nextStart >= selectedStartSec - 0.01) return null;
+    return {
+      startSec: Number(nextStart.toFixed(3)),
+      endSec: Number(nextEnd.toFixed(3)),
+      startMs: toMs(nextStart),
+      endMs: toMs(nextEnd),
+    };
+  }
+
+  if (endIdx >= words.length - 1) return null;
+  const newEndIdx = endIdx + 1;
+  const padded = computePaddedTimesFromIndices(words, startIdx, newEndIdx, {
+    leadPadSec,
+    tailPadSec,
+  });
+  const nextStart = clampDuration(
+    Math.min(selectedStartSec, padded.startSec),
+    maxMediaEnd,
+  );
+  const nextEnd = Math.max(
+    nextStart + 0.5,
+    clampDuration(padded.endSec, maxMediaEnd),
+  );
+  if (nextEnd <= selectedEndSec + 0.01) return null;
+  return {
+    startSec: Number(nextStart.toFixed(3)),
+    endSec: Number(nextEnd.toFixed(3)),
+    startMs: toMs(nextStart),
+    endMs: toMs(nextEnd),
+  };
+}
+
+/**
  * Snaps a manual transcript boundary edit to whole word (or segment) boundaries
  * with small configurable audio/video padding, clamped to [0, sourceDurationSec].
  * Never cuts a spoken word mid-token.
