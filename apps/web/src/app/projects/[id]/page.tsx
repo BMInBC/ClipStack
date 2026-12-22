@@ -423,6 +423,11 @@ export default function ProjectStudioPage() {
   const clipsRef = useRef<ClipItem[]>([]);
   const patchVersionsRef = useRef<Record<string, number>>({});
   const activeSegmentIndexRef = useRef<number>(0);
+  const [trackedCutIndex, setTrackedCutIndex] = useState<number>(0);
+  const setTrackedSegmentIndex = useCallback((idx: number) => {
+    activeSegmentIndexRef.current = idx;
+    setTrackedCutIndex(idx);
+  }, []);
   const seekingTargetRef = useRef<{
     segIdx: number;
     targetTime: number;
@@ -812,7 +817,7 @@ export default function ProjectStudioPage() {
         // Update activeDeckRef BEFORE pausing outgoing / playing standby so
         // outgoing's onPause is ignored and standby's onPlay is accepted.
         activeDeckRef.current = nextDeck;
-        activeSegmentIndexRef.current = segIdx;
+        setTrackedSegmentIndex(segIdx);
         seekingTargetRef.current = null;
         setActiveDeck(nextDeck);
 
@@ -858,7 +863,7 @@ export default function ProjectStudioPage() {
       }
 
       const video = getActiveVideo();
-      activeSegmentIndexRef.current = segIdx;
+      setTrackedSegmentIndex(segIdx);
       seekingTargetRef.current = {
         segIdx,
         targetTime,
@@ -933,7 +938,7 @@ export default function ProjectStudioPage() {
     if (!isNewClip) return;
 
     lastSyncedClipIdRef.current = activeClip.id;
-    activeSegmentIndexRef.current = 0;
+    setTrackedSegmentIndex(0);
     seekingTargetRef.current = null;
     const firstStart = activeSegments[0]!.start_sec;
     scrollTranscriptToTime(firstStart);
@@ -966,10 +971,10 @@ export default function ProjectStudioPage() {
     if (seekingTargetRef.current) {
       const target = seekingTargetRef.current;
       const elapsedMs = performance.now() - target.startedAt;
+      // Only clear once the video has actually landed near targetTime (or after 5s timeout)
       if (
-        Math.abs(t - target.targetTime) <= 0.35 ||
-        (!video.seeking && elapsedMs > 300) ||
-        elapsedMs > 8000
+        Math.abs(t - target.targetTime) <= 0.45 ||
+        elapsedMs > 5000
       ) {
         seekingTargetRef.current = null;
       } else {
@@ -988,29 +993,21 @@ export default function ProjectStudioPage() {
     }
 
     const shouldKeepPlaying = isPlayingRef.current || !video.paused;
-    let segIdx = activeSegmentIndexRef.current;
-    const tracked = activeSegments[segIdx];
-    if (!tracked || t < tracked.start_sec - 0.15 || t > tracked.end_sec + 0.35) {
-      const matchIdx = activeSegments.findIndex(
-        (s) => t >= s.start_sec - 0.12 && t < s.end_sec - 0.04,
-      );
-      if (matchIdx !== -1) {
-        segIdx = matchIdx;
-        activeSegmentIndexRef.current = segIdx;
-        preloadStandbyAt(getNextPreloadTime(segIdx));
-      } else {
-        const upcomingIdx = activeSegments.findIndex((s) => s.start_sec > t);
-        const jumpIdx = upcomingIdx !== -1 ? upcomingIdx : 0;
-        seekProxyToSegment(
-          jumpIdx,
-          activeSegments[jumpIdx]!.start_sec,
-          shouldKeepPlaying,
-        );
-        return;
-      }
+    let segIdx = Math.min(
+      Math.max(0, activeSegmentIndexRef.current),
+      activeSegments.length - 1,
+    );
+    const tracked = activeSegments[segIdx]!;
+
+    // If playback drifted far outside the currently tracked cut (e.g. a seek missed
+    // its target or landed early on a keyframe), re-seek to the tracked cut itself
+    // instead of jumping back to Cut 1.
+    if (t < tracked.start_sec - 0.5 || t > tracked.end_sec + 0.6) {
+      seekProxyToSegment(segIdx, tracked.start_sec, shouldKeepPlaying);
+      return;
     }
 
-    const currentSeg = activeSegments[segIdx]!;
+    const currentSeg = tracked;
     const nextSeg = activeSegments[segIdx + 1];
     // Trigger immediately before segment end so pre-cued dual-deck swap is razor-sharp.
     const cutTriggerOffset = nextSeg ? 0.015 : 0.03;
@@ -2145,6 +2142,9 @@ export default function ProjectStudioPage() {
 
   const activeCutIndex = useMemo(() => {
     if (activeSegments.length === 0) return 0;
+    if (clipBoundedMode) {
+      return Math.min(Math.max(0, trackedCutIndex), activeSegments.length - 1);
+    }
     const directIdx = activeSegments.findIndex(
       (s) => currentTime >= s.start_sec - 0.15 && currentTime <= s.end_sec + 0.15,
     );
@@ -2157,7 +2157,7 @@ export default function ProjectStudioPage() {
       }
     }
     return nearestPastIdx !== -1 ? nearestPastIdx : 0;
-  }, [activeSegments, currentTime]);
+  }, [activeSegments, clipBoundedMode, trackedCutIndex, currentTime]);
 
   const timingInspection = useMemo(
     () => inspectTranscriptTiming(words, transcriptGranularity),
