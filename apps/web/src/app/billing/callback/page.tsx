@@ -19,22 +19,24 @@ export default function BillingCallbackPage() {
   useEffect(() => {
     if (typeof window === "undefined") return;
     const sp = new URLSearchParams(window.location.search);
-    const ref = sp.get("reference") || sp.get("trxref") || "";
-    setReference(ref || null);
+    const checkoutId = sp.get("checkout_id")?.trim() || "";
+    const legacyRef = (sp.get("reference") || sp.get("trxref") || "").trim();
 
-    if (!ref) {
+    setReference(checkoutId || legacyRef || null);
+
+    if (!checkoutId && !legacyRef) {
       setStatus("error");
-      setErrorMsg("Missing Paystack payment reference in callback URL.");
+      setErrorMsg("Missing payment reference in callback URL.");
       return;
     }
 
     let cancelled = false;
     (async () => {
       try {
-        const res = await fetch(
-          `/api/billing/paystack/verify?reference=${encodeURIComponent(ref)}`,
-          { cache: "no-store" },
-        );
+        const verifyUrl = checkoutId
+          ? `/api/billing/bachs/verify?checkout_id=${encodeURIComponent(checkoutId)}`
+          : `/api/billing/paystack/verify?reference=${encodeURIComponent(legacyRef)}`;
+        const res = await fetch(verifyUrl, { cache: "no-store" });
         const body = (await res.json()) as {
           ok?: boolean;
           planTier?: PlanTier;
@@ -72,7 +74,7 @@ export default function BillingCallbackPage() {
             <>
               <div className="mx-auto h-10 w-10 animate-spin rounded-full border-2 border-black/15 border-t-[#f2503f]" />
               <h1 className="mt-4 text-2xl font-medium">
-                Verifying your Paystack payment...
+                Verifying your payment...
               </h1>
               <p className="mt-2 text-sm text-[#6f6f6d]">
                 Confirming your subscription and unlocking your ClipStack plan.
@@ -90,7 +92,7 @@ export default function BillingCallbackPage() {
                 {planTier ? PLAN_CONFIG[planTier].label : ""}!
               </h1>
               <p className="mt-2 text-sm text-[#6f6f6d]">
-                Your Paystack subscription is active
+                Your subscription is active
                 {reference ? ` (Ref: ${reference})` : ""}. Your monthly credits
                 and plan features are ready immediately.
               </p>

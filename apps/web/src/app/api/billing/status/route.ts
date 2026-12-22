@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { requireAuthenticatedUser } from "@/lib/auth";
+import { isBachsConfigured } from "@/lib/bachs";
 import { pool } from "@/lib/db";
-import { isPaystackConfigured } from "@/lib/paystack";
 import { getUserPlanAndCreditSummary } from "@/lib/workspace";
 
 export async function GET(request: Request) {
@@ -13,13 +13,17 @@ export async function GET(request: Request) {
     const [summary, userRowRes, eventsRes] = await Promise.all([
       getUserPlanAndCreditSummary(user.id),
       pool.query<{
+        bachs_customer_id: string | null;
+        bachs_subscription_id: string | null;
         paystack_customer_code: string | null;
         paystack_subscription_code: string | null;
         paystack_email_token: string | null;
         subscription_status: string;
         current_period_end: string | null;
       }>(
-        `SELECT paystack_customer_code,
+        `SELECT bachs_customer_id,
+                bachs_subscription_id,
+                paystack_customer_code,
                 paystack_subscription_code,
                 paystack_email_token,
                 subscription_status,
@@ -31,6 +35,7 @@ export async function GET(request: Request) {
       ),
       pool.query<{
         id: string;
+        provider: string | null;
         event_type: string;
         plan_tier: string | null;
         amount_kobo: number | null;
@@ -38,7 +43,7 @@ export async function GET(request: Request) {
         reference: string | null;
         created_at: string;
       }>(
-        `SELECT id, event_type, plan_tier, amount_kobo, currency, reference, created_at
+        `SELECT id, provider, event_type, plan_tier, amount_kobo, currency, reference, created_at
          FROM billing_events
          WHERE user_id = $1
          ORDER BY created_at DESC
@@ -48,21 +53,32 @@ export async function GET(request: Request) {
     ]);
 
     const uRow = userRowRes.rows[0];
-    const hasSubscription = Boolean(uRow?.paystack_subscription_code);
+    const hasBachsSub = Boolean(uRow?.bachs_subscription_id);
+    const hasPaystackSub = Boolean(uRow?.paystack_subscription_code);
+    const hasSubscription = hasBachsSub || hasPaystackSub;
+    const provider: "bachs" | "paystack" = hasBachsSub
+      ? "bachs"
+      : hasPaystackSub
+        ? "paystack"
+        : "bachs";
+
     const canCancel = Boolean(
-      uRow?.paystack_subscription_code &&
-        uRow?.paystack_email_token &&
-        uRow?.subscription_status === "active",
+      uRow?.subscription_status === "active" &&
+        (hasBachsSub ||
+          (uRow?.paystack_subscription_code && uRow?.paystack_email_token)),
     );
+    const hasPortal = Boolean(uRow?.bachs_customer_id);
 
     return NextResponse.json({
-      paystackConfigured: isPaystackConfigured(),
+      bachsConfigured: isBachsConfigured(),
+      provider,
       subscription: {
         planTier: summary.planTier,
         personalPlanTier: summary.personalPlanTier,
         status: uRow?.subscription_status ?? "inactive",
         currentPeriodEnd: uRow?.current_period_end ?? null,
         hasSubscription,
+        hasPortal,
         canCancel,
       },
       planSummary: summary,

@@ -192,6 +192,12 @@ export async function PATCH(
         segments: nextSegments.map((s) => ({
           start_ms: Math.round(s.start_sec * 1000),
           end_ms: Math.round(s.end_sec * 1000),
+          ...(typeof s.start_word_idx === "number"
+            ? { start_word_idx: s.start_word_idx }
+            : {}),
+          ...(typeof s.end_word_idx === "number"
+            ? { end_word_idx: s.end_word_idx }
+            : {}),
         })),
       };
     } else if (

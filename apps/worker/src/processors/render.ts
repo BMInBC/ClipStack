@@ -171,6 +171,12 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
         ? editData.segments.map((s) => ({
             start_sec: Number((s.start_ms / 1000).toFixed(3)),
             end_sec: Number((s.end_ms / 1000).toFixed(3)),
+            ...(typeof s.start_word_idx === "number"
+              ? { start_word_idx: s.start_word_idx }
+              : {}),
+            ...(typeof s.end_word_idx === "number"
+              ? { end_word_idx: s.end_word_idx }
+              : {}),
           }))
         : normalizeClipSegments(
             Number.parseFloat(row.start_sec),

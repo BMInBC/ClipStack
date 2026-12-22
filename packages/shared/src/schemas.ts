@@ -122,6 +122,10 @@ export const paystackCheckoutSchema = z.object({
   planTier: z.enum(["starter", "pro"]),
 });
 
+export const bachsCheckoutSchema = z.object({
+  planTier: z.enum(["starter", "pro"]),
+});
+
 export const youtubeImportSchema = z.object({
   url: z
     .string()
@@ -163,6 +167,8 @@ export const clipSegmentSchema = z
   .object({
     start_sec: z.number().nonnegative(),
     end_sec: z.number().positive(),
+    start_word_idx: z.number().int().nonnegative().optional(),
+    end_word_idx: z.number().int().nonnegative().optional(),
     start_phrase: z.string().trim().max(200).optional(),
     end_phrase: z.string().trim().max(200).optional(),
   })

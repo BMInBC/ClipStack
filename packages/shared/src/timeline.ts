@@ -63,6 +63,8 @@ export interface TimelineAudioSettings {
 export interface TimelineSourceRangeMs {
   start_ms: number;
   end_ms: number;
+  start_word_idx?: number;
+  end_word_idx?: number;
 }
 
 export interface TimelineWordToken {
@@ -181,11 +183,23 @@ export function normalizeClipEditData(input: {
       ? input.segments.map((s) => ({
           start_ms: toMs(s.start_sec),
           end_ms: Math.max(toMs(s.start_sec) + 200, toMs(s.end_sec)),
+          ...(typeof s.start_word_idx === "number"
+            ? { start_word_idx: s.start_word_idx }
+            : {}),
+          ...(typeof s.end_word_idx === "number"
+            ? { end_word_idx: s.end_word_idx }
+            : {}),
         }))
       : Array.isArray(raw.segments) && raw.segments.length > 0
         ? raw.segments.map((s) => ({
             start_ms: Math.max(0, Math.round(s.start_ms)),
             end_ms: Math.max(Math.round(s.start_ms) + 200, Math.round(s.end_ms)),
+            ...(typeof s.start_word_idx === "number"
+              ? { start_word_idx: s.start_word_idx }
+              : {}),
+            ...(typeof s.end_word_idx === "number"
+              ? { end_word_idx: s.end_word_idx }
+              : {}),
           }))
         : [
             {
@@ -331,7 +345,10 @@ export function sliceWordsForTimeline(
   for (const seg of segments) {
     const segStartSec = seg.start_ms / 1000;
     const segEndSec = seg.end_ms / 1000;
-    for (const token of words) {
+    for (let i = 0; i < words.length; i++) {
+      if (typeof seg.start_word_idx === "number" && i < seg.start_word_idx) continue;
+      if (typeof seg.end_word_idx === "number" && i > seg.end_word_idx) continue;
+      const token = words[i]!;
       if (token.e <= segStartSec || token.s >= segEndSec) continue;
       result.push({
         w: token.w,

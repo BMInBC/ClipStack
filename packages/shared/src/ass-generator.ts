@@ -59,11 +59,19 @@ export function sliceAndRebaseWords(
   words: WordToken[],
   clipStartSec: number,
   clipEndSec: number,
+  options?: { startWordIdx?: number; endWordIdx?: number },
 ): WordToken[] {
   const clipDuration = Math.max(0, clipEndSec - clipStartSec);
   const rebased: WordToken[] = [];
 
-  for (const token of words) {
+  for (let i = 0; i < words.length; i++) {
+    if (typeof options?.startWordIdx === "number" && i < options.startWordIdx) {
+      continue;
+    }
+    if (typeof options?.endWordIdx === "number" && i > options.endWordIdx) {
+      continue;
+    }
+    const token = words[i]!;
     if (token.e <= clipStartSec || token.s >= clipEndSec) {
       continue;
     }
@@ -97,7 +105,10 @@ export function sliceAndRebaseWordsForSegments(
     const segDur = Math.max(0, seg.end_sec - seg.start_sec);
     if (segDur <= 0) continue;
 
-    const sliced = sliceAndRebaseWords(words, seg.start_sec, seg.end_sec);
+    const sliced = sliceAndRebaseWords(words, seg.start_sec, seg.end_sec, {
+      startWordIdx: seg.start_word_idx,
+      endWordIdx: seg.end_word_idx,
+    });
     for (const token of sliced) {
       rebased.push({
         w: token.w,

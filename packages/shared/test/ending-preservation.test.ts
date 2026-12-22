@@ -126,4 +126,36 @@ describe("Ending Preservation & Post-Speech Fade-Out", () => {
     assert.match(ass, /remember\./);
     assert.match(srt, /remember\./);
   });
+
+  it("excludes an earlier word with the exact same timestamp when start_word_idx targets the second word", () => {
+    const words: WordToken[] = [
+      { w: "like", s: 12.4, e: 12.6, granularity: "word" },
+      { w: "if", s: 12.4, e: 12.6, granularity: "word" },
+      { w: "you", s: 12.62, e: 12.8, granularity: "word" },
+      { w: "know.", s: 12.82, e: 13.2, granularity: "word" },
+    ];
+    const seg = {
+      start_sec: 12.4,
+      end_sec: 13.25,
+      start_word_idx: 1, // user explicitly picked "if", not "like"
+    };
+
+    const ass = generateAssCaptions({
+      words,
+      clipStartSec: seg.start_sec,
+      clipEndSec: seg.end_sec,
+      segments: [seg],
+    });
+    const srt = generateSrtCaptions({
+      words,
+      clipStartSec: seg.start_sec,
+      clipEndSec: seg.end_sec,
+      segments: [seg],
+    });
+
+    assert.doesNotMatch(ass, /\blike\b/);
+    assert.match(ass, /\bif\b/);
+    assert.doesNotMatch(srt, /\blike\b/);
+    assert.match(srt, /\bif\b/);
+  });
 });

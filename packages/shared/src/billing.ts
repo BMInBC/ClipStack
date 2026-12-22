@@ -58,3 +58,34 @@ export function formatNgn(amountNgn: number): string {
   const safe = Number.isFinite(amountNgn) ? Math.round(amountNgn) : 0;
   return `₦${safe.toLocaleString("en-NG")}`;
 }
+
+export function formatUsd(amountUsd: number): string {
+  const safe = Number.isFinite(amountUsd) ? Number(amountUsd) : 0;
+  const isWhole = Math.abs(safe - Math.round(safe)) < 0.005;
+  return `$${safe.toLocaleString("en-US", {
+    minimumFractionDigits: isWhole ? 0 : 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
+export function getBachsProductId(tier: PaidPlanTier): string | null {
+  if (tier === "starter") {
+    return readEnvString("BACHS_PRODUCT_STARTER") ?? null;
+  }
+  return readEnvString("BACHS_PRODUCT_PRO") ?? null;
+}
+
+export function resolvePlanTierFromBachsProductId(
+  productId: string | null | undefined,
+): PaidPlanTier | null {
+  if (!productId) return null;
+  const cleaned = productId.trim();
+  if (!cleaned) return null;
+
+  const starterEnv = readEnvString("BACHS_PRODUCT_STARTER");
+  const proEnv = readEnvString("BACHS_PRODUCT_PRO");
+
+  if (starterEnv && cleaned === starterEnv) return "starter";
+  if (proEnv && cleaned === proEnv) return "pro";
+  return null;
+}

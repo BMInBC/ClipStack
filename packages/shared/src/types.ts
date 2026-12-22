@@ -224,6 +224,8 @@ export function interpolateTrackX(
 export interface ClipSegment {
   start_sec: number;
   end_sec: number;
+  start_word_idx?: number;
+  end_word_idx?: number;
 }
 
 export type RemixMode = "mix" | "single" | "both";
@@ -238,6 +240,16 @@ export function normalizeClipSegments(
       .map((s) => ({
         start_sec: Number(s.start_sec),
         end_sec: Number(s.end_sec),
+        ...(typeof s.start_word_idx === "number" &&
+        Number.isInteger(s.start_word_idx) &&
+        s.start_word_idx >= 0
+          ? { start_word_idx: s.start_word_idx }
+          : {}),
+        ...(typeof s.end_word_idx === "number" &&
+        Number.isInteger(s.end_word_idx) &&
+        s.end_word_idx >= 0
+          ? { end_word_idx: s.end_word_idx }
+          : {}),
       }))
       .filter(
         (s) =>

@@ -1685,7 +1685,12 @@ export default function ProjectStudioPage() {
         if (snapped && snapped.endSec > snapped.startSec + 0.25) {
           const nextSegs = activeSegments.map((s, sIdx) =>
             sIdx === targetCutIdx
-              ? { start_sec: snapped.startSec, end_sec: snapped.endSec }
+              ? {
+                  ...s,
+                  start_sec: snapped.startSec,
+                  end_sec: snapped.endSec,
+                  start_word_idx: idx,
+                }
               : s,
           );
           void patchClip(activeClip.id, { segments: nextSegs });
@@ -1703,7 +1708,12 @@ export default function ProjectStudioPage() {
         if (snapped && snapped.endSec > snapped.startSec + 0.25) {
           const nextSegs = activeSegments.map((s, sIdx) =>
             sIdx === targetCutIdx
-              ? { start_sec: snapped.startSec, end_sec: snapped.endSec }
+              ? {
+                  ...s,
+                  start_sec: snapped.startSec,
+                  end_sec: snapped.endSec,
+                  end_word_idx: idx,
+                }
               : s,
           );
           void patchClip(activeClip.id, { segments: nextSegs });
@@ -1730,11 +1740,17 @@ export default function ProjectStudioPage() {
         startIdx: idx,
       });
       if (snapped) {
-        void patchClip(activeClip.id, {
-          start_ms: snapped.startMs,
-          end_ms: snapped.endMs,
-          segment_index: targetCutIdx,
-        });
+        const nextSegs = activeSegments.map((s, sIdx) =>
+          sIdx === targetCutIdx
+            ? {
+                ...s,
+                start_sec: snapped.startSec,
+                end_sec: snapped.endSec,
+                start_word_idx: idx,
+              }
+            : s,
+        );
+        void patchClip(activeClip.id, { segments: nextSegs });
         seekProxyToSegment(targetCutIdx, snapped.startSec, false);
       }
     } else if (mode === "end" && token.e > targetSeg.start_sec + 0.25) {
@@ -1744,12 +1760,61 @@ export default function ProjectStudioPage() {
         endIdx: idx,
       });
       if (snapped) {
-        void patchClip(activeClip.id, {
-          start_ms: snapped.startMs,
-          end_ms: snapped.endMs,
-          segment_index: targetCutIdx,
-        });
+        const nextSegs = activeSegments.map((s, sIdx) =>
+          sIdx === targetCutIdx
+            ? {
+                ...s,
+                start_sec: snapped.startSec,
+                end_sec: snapped.endSec,
+                end_word_idx: idx,
+              }
+            : s,
+        );
+        void patchClip(activeClip.id, { segments: nextSegs });
       }
+    }
+  };
+
+  const handleNudgeBoundary = (side: "start" | "end", deltaSec: number) => {
+    if (!activeClip || activeSegments.length === 0) return;
+    const targetCutIdx = Math.min(
+      Math.max(0, activeCutIndex),
+      activeSegments.length - 1,
+    );
+    const targetSeg = activeSegments[targetCutIdx]!;
+    const maxMediaEnd =
+      project?.duration_sec ??
+      words[words.length - 1]?.e ??
+      targetSeg.end_sec + 5;
+
+    let nextStart = targetSeg.start_sec;
+    let nextEnd = targetSeg.end_sec;
+    if (side === "start") {
+      nextStart = Number(
+        Math.max(0, Math.min(targetSeg.end_sec - 0.25, targetSeg.start_sec + deltaSec)).toFixed(3),
+      );
+      if (Math.abs(nextStart - targetSeg.start_sec) < 0.001) return;
+    } else {
+      nextEnd = Number(
+        Math.min(maxMediaEnd, Math.max(targetSeg.start_sec + 0.25, targetSeg.end_sec + deltaSec)).toFixed(3),
+      );
+      if (Math.abs(nextEnd - targetSeg.end_sec) < 0.001) return;
+    }
+
+    const nextSegs = activeSegments.map((s, sIdx) =>
+      sIdx === targetCutIdx
+        ? { ...s, start_sec: nextStart, end_sec: nextEnd }
+        : s,
+    );
+    void patchClip(activeClip.id, { segments: nextSegs });
+    if (side === "start") {
+      seekProxyToSegment(targetCutIdx, nextStart, false);
+    } else {
+      seekProxyToSegment(
+        targetCutIdx,
+        Math.max(nextStart, Number((nextEnd - 1.5).toFixed(3))),
+        false,
+      );
     }
   };
 
@@ -2129,9 +2194,15 @@ export default function ProjectStudioPage() {
     const seg = activeSegments[activeCutIndex];
     if (!seg) return [];
 
-    const segWords = words.filter(
-      (w) => w.e > seg.start_sec && w.s < seg.end_sec,
-    );
+    const segWords = words.filter((w, idx) => {
+      if (typeof seg.start_word_idx === "number" && idx < seg.start_word_idx) {
+        return false;
+      }
+      if (typeof seg.end_word_idx === "number" && idx > seg.end_word_idx) {
+        return false;
+      }
+      return w.e > seg.start_sec && w.s < seg.end_sec;
+    });
     if (segWords.length === 0) return [];
 
     const wordsPerLine = Math.max(
@@ -3544,6 +3615,44 @@ export default function ProjectStudioPage() {
                   {activeClip && words.length > 0 && timingInspection.isValid && (
                     <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#deded9] bg-[#f8f8f6] px-3 py-2">
                       <div className="flex flex-wrap items-center gap-1.5">
+                        <div className="inline-flex items-center gap-1 rounded-full border border-[#deded9] bg-white px-2 py-0.5 text-[11px]">
+                          <span className="font-medium text-[#6f6f6d]">Start</span>
+                          <button
+                            type="button"
+                            onClick={() => handleNudgeBoundary("start", -0.05)}
+                            title="Nudge start 0.05s earlier"
+                            className="rounded-full px-1.5 py-0.5 font-semibold text-[#111111] hover:bg-[#ececea]"
+                          >
+                            −
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleNudgeBoundary("start", 0.05)}
+                            title="Nudge start 0.05s later"
+                            className="rounded-full px-1.5 py-0.5 font-semibold text-[#111111] hover:bg-[#ececea]"
+                          >
+                            +
+                          </button>
+                        </div>
+                        <div className="inline-flex items-center gap-1 rounded-full border border-[#deded9] bg-white px-2 py-0.5 text-[11px]">
+                          <span className="font-medium text-[#6f6f6d]">End</span>
+                          <button
+                            type="button"
+                            onClick={() => handleNudgeBoundary("end", -0.05)}
+                            title="Nudge end 0.05s earlier"
+                            className="rounded-full px-1.5 py-0.5 font-semibold text-[#111111] hover:bg-[#ececea]"
+                          >
+                            −
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleNudgeBoundary("end", 0.05)}
+                            title="Nudge end 0.05s later"
+                            className="rounded-full px-1.5 py-0.5 font-semibold text-[#111111] hover:bg-[#ececea]"
+                          >
+                            +
+                          </button>
+                        </div>
                         <button
                           type="button"
                           onClick={handlePreviewClipEnding}
@@ -3643,6 +3752,18 @@ export default function ProjectStudioPage() {
                           if (targetSeg) {
                             words.forEach((w, wIdx) => {
                               if (
+                                typeof targetSeg.start_word_idx === "number" &&
+                                wIdx < targetSeg.start_word_idx
+                              ) {
+                                return;
+                              }
+                              if (
+                                typeof targetSeg.end_word_idx === "number" &&
+                                wIdx > targetSeg.end_word_idx
+                              ) {
+                                return;
+                              }
+                              if (
                                 w.e > targetSeg.start_sec + 0.02 &&
                                 w.s < targetSeg.end_sec - 0.02
                               ) {
@@ -3687,9 +3808,21 @@ export default function ProjectStudioPage() {
                             const isCurrent =
                               transcriptSyncTime >= token.s &&
                               transcriptSyncTime <= token.e + 0.04;
-                            const inActiveClip = activeSegments.some(
-                              (s) => token.e > s.start_sec && token.s < s.end_sec,
-                            );
+                            const inActiveClip = activeSegments.some((s) => {
+                              if (
+                                typeof s.start_word_idx === "number" &&
+                                idx < s.start_word_idx
+                              ) {
+                                return false;
+                              }
+                              if (
+                                typeof s.end_word_idx === "number" &&
+                                idx > s.end_word_idx
+                              ) {
+                                return false;
+                              }
+                              return token.e > s.start_sec && token.s < s.end_sec;
+                            });
                             const isFirstBeforeContext =
                               useContextWindow &&
                               activeReviewContext?.hasBeforeContext &&

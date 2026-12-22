@@ -5,7 +5,7 @@ import Link from "next/link";
 import { Icon } from "@iconify/react";
 import {
   formatNgn,
-  getPaystackPlanCode,
+  formatUsd,
   type PaidPlanTier,
   PLAN_CONFIG,
   type PlanTier,
@@ -14,13 +14,15 @@ import { useAuth } from "@/components/AuthProvider";
 import { StudioNav } from "@/components/StudioNav";
 
 interface BillingStatusResponse {
-  paystackConfigured: boolean;
+  bachsConfigured: boolean;
+  provider: "bachs" | "paystack";
   subscription: {
     planTier: PlanTier;
     personalPlanTier: PlanTier;
     status: string;
     currentPeriodEnd: string | null;
     hasSubscription: boolean;
+    hasPortal: boolean;
     canCancel: boolean;
   };
   planSummary: {
@@ -32,6 +34,7 @@ interface BillingStatusResponse {
   };
   history: Array<{
     id: string;
+    provider?: string | null;
     event_type: string;
     plan_tier: string | null;
     amount_kobo: number | null;
@@ -41,12 +44,24 @@ interface BillingStatusResponse {
   }>;
 }
 
+function formatHistoryAmount(amountMinor: number, currency?: string | null): string {
+  const cur = (currency || "USD").toUpperCase();
+  const major = amountMinor / 100;
+  if (cur === "NGN") return formatNgn(major);
+  if (cur === "USD") return formatUsd(major);
+  return `${cur} ${major.toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
 export default function BillingPage() {
   const { refreshSession } = useAuth();
   const [data, setData] = useState<BillingStatusResponse | null>(null);
   const [selectedPlan, setSelectedPlan] = useState<PaidPlanTier | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyPlan, setBusyPlan] = useState<PaidPlanTier | null>(null);
+  const [openingPortal, setOpeningPortal] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -88,31 +103,50 @@ export default function BillingPage() {
     setErrorMsg(null);
     setStatusMsg(null);
     try {
-      const res = await fetch("/api/billing/paystack/checkout", {
+      const res = await fetch("/api/billing/bachs/checkout", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ planTier }),
       });
       const body = (await res.json()) as {
-        authorizationUrl?: string;
+        checkoutUrl?: string;
         error?: string;
       };
-      if (!res.ok || !body.authorizationUrl) {
-        throw new Error(body.error || "Failed to start Paystack checkout");
+      if (!res.ok || !body.checkoutUrl) {
+        throw new Error(body.error || "Failed to start Bachs checkout");
       }
-      window.location.href = body.authorizationUrl;
+      window.location.href = body.checkoutUrl;
     } catch (err) {
       setErrorMsg(
-        err instanceof Error ? err.message : "Failed to open Paystack checkout",
+        err instanceof Error ? err.message : "Failed to open Bachs checkout",
       );
       setBusyPlan(null);
+    }
+  };
+
+  const handleOpenPortal = async () => {
+    if (openingPortal) return;
+    setOpeningPortal(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch("/api/billing/bachs/portal", { method: "POST" });
+      const body = (await res.json()) as { url?: string; error?: string };
+      if (!res.ok || !body.url) {
+        throw new Error(body.error || "Failed to open billing portal");
+      }
+      window.location.href = body.url;
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Failed to open billing portal",
+      );
+      setOpeningPortal(false);
     }
   };
 
   const handleCancelSubscription = async () => {
     if (cancelling) return;
     const confirmed = window.confirm(
-      "Cancel Paystack auto-renewal? Your current plan remains active until the end of the billing cycle.",
+      "Cancel auto-renewal? Your current plan remains active until the end of your billing cycle.",
     );
     if (!confirmed) return;
 
@@ -120,9 +154,11 @@ export default function BillingPage() {
     setErrorMsg(null);
     setStatusMsg(null);
     try {
-      const res = await fetch("/api/billing/paystack/cancel", {
-        method: "POST",
-      });
+      const cancelEndpoint =
+        data?.provider === "paystack"
+          ? "/api/billing/paystack/cancel"
+          : "/api/billing/bachs/cancel";
+      const res = await fetch(cancelEndpoint, { method: "POST" });
       const body = (await res.json()) as { error?: string };
       if (!res.ok) {
         throw new Error(body.error || "Failed to cancel auto-renewal");
@@ -150,8 +186,12 @@ export default function BillingPage() {
               ( billing &amp; plans )
             </span>
             <h1 className="text-3xl font-medium tracking-[-0.03em]">
-              Subscription &amp; Paystack Billing
+              Subscription &amp; Global Billing
             </h1>
+            <p className="mt-1 text-xs text-[#6f6f6d]">
+              Pay securely from anywhere in the world via Bachs — Visa,
+              Mastercard, bank transfer, mobile money, or USDC/USDT.
+            </p>
           </div>
           <Link
             href="/dashboard"
@@ -161,15 +201,25 @@ export default function BillingPage() {
           </Link>
         </div>
 
-        {data && !data.paystackConfigured && (
+        {data && !data.bachsConfigured && (
           <div className="mt-5 rounded-2xl border border-amber-300 bg-amber-50 px-5 py-4 text-sm text-amber-950">
-            <strong>Paystack API key not configured:</strong> Add{" "}
+            <strong>Bachs billing not configured yet:</strong> Add{" "}
             <code className="rounded bg-black/5 px-1.5 py-0.5 text-xs">
-              PAYSTACK_SECRET_KEY
+              BACHS_API_KEY
+            </code>
+            ,{" "}
+            <code className="rounded bg-black/5 px-1.5 py-0.5 text-xs">
+              BACHS_WEBHOOK_SECRET
+            </code>
+            ,{" "}
+            <code className="rounded bg-black/5 px-1.5 py-0.5 text-xs">
+              BACHS_PRODUCT_STARTER
+            </code>
+            , and{" "}
+            <code className="rounded bg-black/5 px-1.5 py-0.5 text-xs">
+              BACHS_PRODUCT_PRO
             </code>{" "}
-            to <code className="rounded bg-black/5 px-1.5 py-0.5 text-xs">apps/web/.env.local</code>{" "}
-            (or <code className="rounded bg-black/5 px-1.5 py-0.5 text-xs">.env</code>)
-            to enable live or test checkouts.
+            to your environment variables to enable global checkouts.
           </div>
         )}
 
@@ -216,16 +266,28 @@ export default function BillingPage() {
                 </p>
               </div>
 
-              {data.subscription.canCancel && (
-                <button
-                  type="button"
-                  disabled={cancelling}
-                  onClick={() => void handleCancelSubscription()}
-                  className="rounded-full border border-red-200 bg-red-50 px-4 py-2 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50"
-                >
-                  {cancelling ? "Cancelling..." : "Cancel Auto-Renewal"}
-                </button>
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {data.subscription.hasPortal && (
+                  <button
+                    type="button"
+                    disabled={openingPortal}
+                    onClick={() => void handleOpenPortal()}
+                    className="rounded-full border border-black/15 bg-white px-4 py-2 text-xs font-semibold text-[#111111] hover:border-black/30 disabled:opacity-50"
+                  >
+                    {openingPortal ? "Opening..." : "Manage Billing Portal"}
+                  </button>
+                )}
+                {data.subscription.canCancel && (
+                  <button
+                    type="button"
+                    disabled={cancelling}
+                    onClick={() => void handleCancelSubscription()}
+                    className="rounded-full border border-red-200 bg-red-50 px-4 py-2 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50"
+                  >
+                    {cancelling ? "Cancelling..." : "Cancel Auto-Renewal"}
+                  </button>
+                )}
+              </div>
             </div>
           )}
         </section>
@@ -237,7 +299,7 @@ export default function BillingPage() {
             <div>
               <h2 className="text-xl font-semibold">{PLAN_CONFIG.free.label}</h2>
               <p className="mt-1 text-3xl font-medium">
-                {formatNgn(PLAN_CONFIG.free.priceNgn)}
+                {formatUsd(PLAN_CONFIG.free.priceUsd)}
                 <span className="text-xs font-normal text-[#6f6f6d]">
                   {" "}
                   /month
@@ -273,10 +335,10 @@ export default function BillingPage() {
                 </span>
               </div>
               <p className="mt-1 text-3xl font-medium">
-                {formatNgn(PLAN_CONFIG.starter.priceNgn)}
+                {formatUsd(PLAN_CONFIG.starter.priceUsd)}
                 <span className="text-xs font-normal text-[#6f6f6d]">
                   {" "}
-                  /month (${PLAN_CONFIG.starter.priceUsd})
+                  /month
                 </span>
               </p>
               <p className="mt-2 text-xs leading-relaxed text-[#6f6f6d]">
@@ -284,24 +346,24 @@ export default function BillingPage() {
                 {PLAN_CONFIG.starter.baseSeats} seats • 1080p • 1:1 &amp; 16:9 •
                 Brand Kits • Packaging • Virality estimates • Paste Link
               </p>
-              <p className="mt-2 font-mono text-[10px] text-[#9a9a98]">
-                Plan ID: {getPaystackPlanCode("starter")}
-              </p>
             </div>
             <div className="mt-6 border-t border-black/10 pt-4">
               <button
                 type="button"
-                disabled={busyPlan !== null || data?.subscription.personalPlanTier === "starter"}
+                disabled={
+                  busyPlan !== null ||
+                  data?.subscription.personalPlanTier === "starter"
+                }
                 onClick={() => void handleCheckout("starter")}
                 className="btn-dark inline-flex w-full items-center justify-center gap-2 rounded-full px-5 py-2.5 text-xs font-semibold disabled:opacity-50"
               >
                 <Icon icon="solar:card-linear" className="h-4 w-4" />
                 <span>
                   {busyPlan === "starter"
-                    ? "Redirecting to Paystack..."
+                    ? "Opening Checkout..."
                     : data?.subscription.personalPlanTier === "starter"
                       ? "Active on Starter"
-                      : "Subscribe with Paystack →"}
+                      : "Subscribe to Starter →"}
                 </span>
               </button>
             </div>
@@ -316,10 +378,10 @@ export default function BillingPage() {
             <div>
               <h2 className="text-xl font-semibold">{PLAN_CONFIG.pro.label}</h2>
               <p className="mt-1 text-3xl font-medium">
-                {formatNgn(PLAN_CONFIG.pro.priceNgn)}
+                {formatUsd(PLAN_CONFIG.pro.priceUsd)}
                 <span className="text-xs font-normal text-white/60">
                   {" "}
-                  /month (${PLAN_CONFIG.pro.priceUsd})
+                  /month
                 </span>
               </p>
               <p className="mt-2 text-xs leading-relaxed text-white/70">
@@ -327,24 +389,24 @@ export default function BillingPage() {
                 {PLAN_CONFIG.pro.baseSeats} seats • 4K master exports •
                 Per-frame Moving-Subject Tracking • All Starter features
               </p>
-              <p className="mt-2 font-mono text-[10px] text-white/40">
-                Plan ID: {getPaystackPlanCode("pro")}
-              </p>
             </div>
             <div className="mt-6 border-t border-white/10 pt-4">
               <button
                 type="button"
-                disabled={busyPlan !== null || data?.subscription.personalPlanTier === "pro"}
+                disabled={
+                  busyPlan !== null ||
+                  data?.subscription.personalPlanTier === "pro"
+                }
                 onClick={() => void handleCheckout("pro")}
                 className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-white px-5 py-2.5 text-xs font-semibold text-[#111111] hover:bg-[#ececea] disabled:opacity-50"
               >
                 <Icon icon="solar:card-linear" className="h-4 w-4" />
                 <span>
                   {busyPlan === "pro"
-                    ? "Redirecting to Paystack..."
+                    ? "Opening Checkout..."
                     : data?.subscription.personalPlanTier === "pro"
                       ? "Active on Pro"
-                      : "Subscribe with Paystack →"}
+                      : "Subscribe to Pro →"}
                 </span>
               </button>
             </div>
@@ -379,7 +441,7 @@ export default function BillingPage() {
                   <div className="flex items-center gap-3 text-[#6f6f6d]">
                     {typeof item.amount_kobo === "number" && (
                       <span className="font-semibold text-[#111111]">
-                        {formatNgn(item.amount_kobo / 100)}
+                        {formatHistoryAmount(item.amount_kobo, item.currency)}
                       </span>
                     )}
                     <span>

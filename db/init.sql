@@ -10,6 +10,8 @@ CREATE TABLE IF NOT EXISTS users (
   paystack_customer_code TEXT,
   paystack_subscription_code TEXT,
   paystack_email_token TEXT,
+  bachs_customer_id TEXT,
+  bachs_subscription_id TEXT,
   subscription_status TEXT NOT NULL DEFAULT 'inactive',
   current_period_end TIMESTAMPTZ,
   valid_infringement_count INTEGER NOT NULL DEFAULT 0,

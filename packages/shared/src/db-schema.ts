@@ -14,6 +14,8 @@ ALTER TABLE users
   ADD COLUMN IF NOT EXISTS paystack_customer_code TEXT,
   ADD COLUMN IF NOT EXISTS paystack_subscription_code TEXT,
   ADD COLUMN IF NOT EXISTS paystack_email_token TEXT,
+  ADD COLUMN IF NOT EXISTS bachs_customer_id TEXT,
+  ADD COLUMN IF NOT EXISTS bachs_subscription_id TEXT,
   ADD COLUMN IF NOT EXISTS subscription_status TEXT NOT NULL DEFAULT 'inactive',
   ADD COLUMN IF NOT EXISTS current_period_end TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS valid_infringement_count INTEGER NOT NULL DEFAULT 0,

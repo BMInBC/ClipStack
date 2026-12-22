@@ -3,12 +3,15 @@ import { describe, it } from "node:test";
 import {
   DEFAULT_PAYSTACK_PLAN_CODES,
   formatNgn,
+  formatUsd,
+  getBachsProductId,
   getPaystackPlanCode,
+  resolvePlanTierFromBachsProductId,
   resolvePlanTierFromPaystackCode,
   toPaystackSubunit,
 } from "../src/billing.js";
 import { EXTRA_SEAT_CONFIG, PLAN_CONFIG } from "../src/plans.js";
-import { paystackCheckoutSchema } from "../src/schemas.js";
+import { bachsCheckoutSchema, paystackCheckoutSchema } from "../src/schemas.js";
 
 describe("Paystack Billing Config & Helpers", () => {
   it("stores exact NGN plan prices matching the Paystack plan catalog", () => {
@@ -40,5 +43,38 @@ describe("Paystack Billing Config & Helpers", () => {
     assert.equal(paystackCheckoutSchema.safeParse({ planTier: "starter" }).success, true);
     assert.equal(paystackCheckoutSchema.safeParse({ planTier: "pro" }).success, true);
     assert.equal(paystackCheckoutSchema.safeParse({ planTier: "free" }).success, false);
+  });
+});
+
+describe("Bachs Global Billing Config & Helpers", () => {
+  it("formats USD prices and validates Bachs checkout payloads", () => {
+    assert.equal(formatUsd(0), "$0");
+    assert.equal(formatUsd(12), "$12");
+    assert.equal(formatUsd(24), "$24");
+    assert.equal(formatUsd(12.5), "$12.50");
+
+    assert.equal(bachsCheckoutSchema.safeParse({ planTier: "starter" }).success, true);
+    assert.equal(bachsCheckoutSchema.safeParse({ planTier: "pro" }).success, true);
+    assert.equal(bachsCheckoutSchema.safeParse({ planTier: "free" }).success, false);
+  });
+
+  it("maps Starter and Pro Bachs product IDs from environment variables", () => {
+    const prevStarter = process.env.BACHS_PRODUCT_STARTER;
+    const prevPro = process.env.BACHS_PRODUCT_PRO;
+    try {
+      process.env.BACHS_PRODUCT_STARTER = "prod_starter_test";
+      process.env.BACHS_PRODUCT_PRO = "prod_pro_test";
+
+      assert.equal(getBachsProductId("starter"), "prod_starter_test");
+      assert.equal(getBachsProductId("pro"), "prod_pro_test");
+      assert.equal(resolvePlanTierFromBachsProductId("prod_starter_test"), "starter");
+      assert.equal(resolvePlanTierFromBachsProductId("prod_pro_test"), "pro");
+      assert.equal(resolvePlanTierFromBachsProductId("prod_other"), null);
+    } finally {
+      if (prevStarter === undefined) delete process.env.BACHS_PRODUCT_STARTER;
+      else process.env.BACHS_PRODUCT_STARTER = prevStarter;
+      if (prevPro === undefined) delete process.env.BACHS_PRODUCT_PRO;
+      else process.env.BACHS_PRODUCT_PRO = prevPro;
+    }
   });
 });
