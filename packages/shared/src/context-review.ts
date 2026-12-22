@@ -550,6 +550,21 @@ export function evaluateClipContextReview(
       detail: `Ends on "${lastSelectedToken}" before the speaker finishes the sentence.`,
       suggestedAction: "add_following_sentence",
     });
+  } else if (!ctx.hasAfterContext && boundaryEval) {
+    const sourceEdgeIncomplete = boundaryEval.penalties.some(
+      (p) =>
+        p.startsWith("end_dangling_") ||
+        p.startsWith("end_on_clause_punctuation") ||
+        p.startsWith("end_unresolved_setup"),
+    );
+    if (sourceEdgeIncomplete) {
+      warnings.push({
+        code: "cutoff_end",
+        severity: "review",
+        label: "Source video ends mid-sentence",
+        detail: `Ends on "${lastSelectedToken}" at the end of the source recording — review before exporting.`,
+      });
+    }
   }
 
   // 2. Opening begins with a response or continuation

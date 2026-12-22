@@ -1827,6 +1827,28 @@ export default function ProjectStudioPage() {
     seekProxyToSegment(cutIndex, previewStart, true);
   };
 
+  const handlePreviewClipEnding = () => {
+    if (!activeClip || activeSegments.length === 0) return;
+    const lastIdx = activeSegments.length - 1;
+    const lastSeg = activeSegments[lastIdx]!;
+    const previewStart = Math.max(
+      lastSeg.start_sec,
+      Number((lastSeg.end_sec - 3.5).toFixed(3)),
+    );
+    setClipBoundedMode(true);
+    if (effectivePlayerMode === "rendered") {
+      pendingSeekRef.current = { time: previewStart, autoPlay: true };
+      setPlayerMode("proxy");
+      setCurrentTime(previewStart);
+      return;
+    }
+    const video = getActiveVideo();
+    if (video) {
+      video.playbackRate = 1;
+    }
+    seekProxyToSegment(lastIdx, previewStart, true);
+  };
+
   const handleRestoreOutgoingPause = (cutIndex: number) => {
     if (!activeClip || !timingInspection.isValid) return;
     const targetSeg = activeSegments[cutIndex];
@@ -3589,6 +3611,15 @@ export default function ProjectStudioPage() {
                           className="font-geist inline-flex items-center gap-1 rounded-full border border-[#deded9] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#111111] transition hover:border-[#111111] hover:bg-[#ececea] disabled:cursor-not-allowed disabled:opacity-40"
                         >
                           + Next word
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handlePreviewClipEnding}
+                          title="Play the last 3.5 seconds to check the ending"
+                          className="font-geist inline-flex items-center gap-1 rounded-full border border-[#deded9] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#111111] transition hover:border-[#111111] hover:bg-[#ececea]"
+                        >
+                          <Icon icon="solar:play-bold" className="h-2.5 w-2.5" />
+                          Preview ending
                         </button>
                         {activeClipHasModifiedBounds && (
                           <button

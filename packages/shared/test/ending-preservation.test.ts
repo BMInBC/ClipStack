@@ -1,0 +1,129 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { generateAssCaptions } from "../src/ass-generator.js";
+import {
+  expandToCompleteSentenceBounds,
+  isFalseTerminalPunctuation,
+} from "../src/boundary-scorer.js";
+import { evaluateClipContextReview } from "../src/context-review.js";
+import { generateSrtCaptions } from "../src/srt-generator.js";
+import { computeSafeSegmentFadeOut } from "../src/transition-review.js";
+import type { WordToken } from "../src/types.js";
+
+describe("Ending Preservation & Post-Speech Fade-Out", () => {
+  it("never starts an automatic fade-out before the final spoken word finishes", () => {
+    const words: WordToken[] = [
+      { w: "Always", s: 10.0, e: 10.35, granularity: "word" },
+      { w: "finish", s: 10.37, e: 10.72, granularity: "word" },
+      { w: "the", s: 10.74, e: 10.86, granularity: "word" },
+      { w: "thought.", s: 10.88, e: 11.4, granularity: "word" },
+    ];
+
+    // Case 1: Tightly clamped segment (only 4ms after "thought.") -> disables fade completely
+    const tightFade = computeSafeSegmentFadeOut(
+      words,
+      { start_sec: 10.0, end_sec: 11.404 },
+      { desiredFadeOutSec: 0.14 },
+    );
+    assert.equal(tightFade.applyFade, false);
+    assert.equal(tightFade.fadeOutDurSec, 0);
+    assert.ok(tightFade.fadeOutStartSec >= tightFade.speechEndOffsetSec);
+
+    // Case 2: Moderate post-speech room (80ms after "thought.") -> fades ONLY during the 80ms post-speech room
+    const modFade = computeSafeSegmentFadeOut(
+      words,
+      { start_sec: 10.0, end_sec: 11.48 },
+      { desiredFadeOutSec: 0.14 },
+    );
+    assert.equal(modFade.applyFade, true);
+    assert.equal(modFade.speechEndOffsetSec, 1.4);
+    assert.ok(modFade.fadeOutStartSec >= 1.4);
+    assert.ok(modFade.fadeOutDurSec <= 0.081);
+
+    // Case 3: Generous post-speech room (320ms after "thought.") -> full 140ms fade strictly after speech
+    const generousFade = computeSafeSegmentFadeOut(
+      words,
+      { start_sec: 10.0, end_sec: 11.72 },
+      { desiredFadeOutSec: 0.14 },
+    );
+    assert.equal(generousFade.applyFade, true);
+    assert.ok(generousFade.fadeOutStartSec >= generousFade.speechEndOffsetSec);
+    assert.equal(generousFade.fadeOutDurSec, 0.14);
+  });
+
+  it("ignores false transcript punctuation (stray periods and abbreviations) and finishes the real sentence", () => {
+    const words: WordToken[] = [
+      { w: "Dr.", s: 1.0, e: 1.25, granularity: "word" },
+      { w: "Smith", s: 1.27, e: 1.55, granularity: "word" },
+      { w: "said", s: 1.57, e: 1.78, granularity: "word" },
+      { w: "if", s: 1.8, e: 1.92, granularity: "word" },
+      { w: "you", s: 1.94, e: 2.08, granularity: "word" },
+      { w: "want", s: 2.1, e: 2.32, granularity: "word" },
+      { w: "to", s: 2.34, e: 2.44, granularity: "word" },
+      // Stray Whisper period followed by lowercase "you" within 0.15s
+      { w: "grow.", s: 2.46, e: 2.8, granularity: "word" },
+      { w: "you", s: 2.95, e: 3.1, granularity: "word" },
+      { w: "must", s: 3.12, e: 3.35, granularity: "word" },
+      { w: "ship", s: 3.37, e: 3.62, granularity: "word" },
+      { w: "daily.", s: 3.64, e: 4.1, granularity: "word" },
+    ];
+
+    assert.equal(isFalseTerminalPunctuation(words, 0), true); // "Dr."
+    assert.equal(isFalseTerminalPunctuation(words, 7), true); // "grow." before lowercase "you"
+    assert.equal(isFalseTerminalPunctuation(words, 11), false); // "daily." at real end
+
+    const expanded = expandToCompleteSentenceBounds(words, 0, 7);
+    assert.equal(expanded.startIdx, 0);
+    assert.equal(expanded.endIdx, 11); // finishes on "daily.", not "grow."
+  });
+
+  it("flags source-edge incomplete sentences for review instead of fabricating audio", () => {
+    const words: WordToken[] = [
+      { w: "The", s: 0.5, e: 0.65, granularity: "word" },
+      { w: "most", s: 0.67, e: 0.9, granularity: "word" },
+      { w: "important", s: 0.92, e: 1.35, granularity: "word" },
+      { w: "part", s: 1.37, e: 1.6, granularity: "word" },
+      { w: "is", s: 1.62, e: 1.78, granularity: "word" },
+      { w: "because", s: 1.8, e: 2.15, granularity: "word" },
+    ];
+
+    const review = evaluateClipContextReview(words, 0.5, 2.15, {
+      sourceDurationSec: 2.2,
+    });
+    assert.equal(review.needsReview, true);
+    assert.ok(
+      review.warnings.some(
+        (w) =>
+          w.code === "cutoff_end" &&
+          w.label.toLowerCase().includes("source video ends mid-sentence"),
+      ),
+    );
+  });
+
+  it("keeps captions and post-speech fade-out aligned with the final endpoint", () => {
+    const words: WordToken[] = [
+      { w: "Build", s: 5.0, e: 5.3, granularity: "word" },
+      { w: "something", s: 5.32, e: 5.75, granularity: "word" },
+      { w: "people", s: 5.77, e: 6.08, granularity: "word" },
+      { w: "remember.", s: 6.1, e: 6.65, granularity: "word" },
+    ];
+    const seg = { start_sec: 4.95, end_sec: 6.95 };
+
+    const fade = computeSafeSegmentFadeOut(words, seg, { desiredFadeOutSec: 0.14 });
+    assert.equal(fade.applyFade, true);
+    assert.ok(fade.fadeOutStartSec >= fade.speechEndOffsetSec);
+
+    const ass = generateAssCaptions({
+      words,
+      clipStartSec: seg.start_sec,
+      clipEndSec: seg.end_sec,
+    });
+    const srt = generateSrtCaptions({
+      words,
+      clipStartSec: seg.start_sec,
+      clipEndSec: seg.end_sec,
+    });
+    assert.match(ass, /remember\./);
+    assert.match(srt, /remember\./);
+  });
+});

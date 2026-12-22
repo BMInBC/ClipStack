@@ -8,6 +8,7 @@ import {
   canUseExportResolution,
   type ClipEditData,
   type ClipSegment,
+  computeSafeSegmentFadeOut,
   type CropConfig,
   type CropKeyframe,
   DEFAULT_BRAND_KIT,
@@ -389,9 +390,19 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
       }
 
       if (segDur > 0.15) {
-        const fadeOutStart = Math.max(0.03, segDur - 0.06).toFixed(3);
+        // Post-speech fade-out only: never fade while the final spoken word is still active
+        const configuredFadeOutSec =
+          editData.audio?.fade_out_ms && editData.audio.fade_out_ms > 20
+            ? Math.min(0.25, editData.audio.fade_out_ms / 1000)
+            : 0.14;
+        const safeFadeOut = computeSafeSegmentFadeOut(words, seg, {
+          desiredFadeOutSec: configuredFadeOutSec,
+        });
+        const fadeOutFilter = safeFadeOut.applyFade
+          ? `,afade=t=out:st=${safeFadeOut.fadeOutStartSec.toFixed(3)}:d=${safeFadeOut.fadeOutDurSec.toFixed(3)}:curve=qsin`
+          : "";
         filterParts.push(
-          `[0:a]asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.03:curve=hsin,afade=t=out:st=${fadeOutStart}:d=0.06:curve=hsin[aout]`,
+          `[0:a]asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.025:curve=hsin${fadeOutFilter}[aout]`,
         );
         args.push(
           "-filter_complex",
@@ -444,23 +455,33 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
 
           const maxHalfDur = Math.max(0.01, segDur / 3);
           const fadeInDur = isFirst
-            ? 0.02
+            ? 0.025
             : prevTransition?.mode === "audio_crossfade"
               ? Math.min(maxHalfDur, ((prevTransition.crossfade_ms ?? 80) / 1000) / 2)
-              : 0.006;
-          const fadeOutDur = isLast
-            ? 0.045
+              : 0.008;
+
+          const desiredFadeOutSec = isLast
+            ? editData.audio?.fade_out_ms && editData.audio.fade_out_ms > 20
+              ? Math.min(0.25, editData.audio.fade_out_ms / 1000)
+              : 0.14
             : nextTransition?.mode === "audio_crossfade"
               ? Math.min(maxHalfDur, ((nextTransition.crossfade_ms ?? 80) / 1000) / 2)
-              : 0.006;
+              : 0.012;
+
+          // Guarantee no automatic fade-out starts before the detected final spoken word finishes
+          const safeFadeOut = computeSafeSegmentFadeOut(words, seg, {
+            desiredFadeOutSec,
+          });
 
           const fadeInCurve =
             prevTransition?.mode === "audio_crossfade" ? "qsin" : "hsin";
           const fadeOutCurve =
-            nextTransition?.mode === "audio_crossfade" ? "qsin" : "hsin";
-          const fadeOutStart = Math.max(fadeInDur, segDur - fadeOutDur).toFixed(3);
+            isLast || nextTransition?.mode === "audio_crossfade" ? "qsin" : "hsin";
+          const fadeOutFilter = safeFadeOut.applyFade
+            ? `,afade=t=out:st=${Math.max(fadeInDur, safeFadeOut.fadeOutStartSec).toFixed(3)}:d=${safeFadeOut.fadeOutDurSec.toFixed(3)}:curve=${fadeOutCurve}`
+            : "";
           filterParts.push(
-            `[0:a]atrim=start=${s}:end=${e},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=${fadeInDur.toFixed(3)}:curve=${fadeInCurve},afade=t=out:st=${fadeOutStart}:d=${fadeOutDur.toFixed(3)}:curve=${fadeOutCurve}[a${idx}]`,
+            `[0:a]atrim=start=${s}:end=${e},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=${fadeInDur.toFixed(3)}:curve=${fadeInCurve}${fadeOutFilter}[a${idx}]`,
           );
         } else {
           filterParts.push(

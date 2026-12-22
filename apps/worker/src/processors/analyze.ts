@@ -754,7 +754,7 @@ export function snapToWordBoundaries(
   );
   const times = computePaddedTimesFromIndices(words, startIdx, endIdx, {
     leadPadSec: options?.leadPadSec ?? 0.05,
-    tailPadSec: options?.tailPadSec ?? 0.14,
+    tailPadSec: options?.tailPadSec ?? 0.28,
   });
 
   return {
@@ -911,8 +911,9 @@ export function snapSegmentsToWordBoundaries(
     ];
   }
 
-  // Apply stitch-tight padding between internal remix cuts so transitions have
-  // no awkward silent gap while the outer start/end retain clean breathing room.
+  // Give internal remix cuts enough lead/tail room so final consonants and syllables
+  // never clip abruptly (clamped before adjacent spoken words), and give the final
+  // cut of the clip natural vocal decay (~320ms) so the ending settles cleanly.
   const total = snappedEntries.length;
   return snappedEntries.map((entry, idx) => {
     const isFirst = idx === 0;
@@ -922,8 +923,8 @@ export function snapSegmentsToWordBoundaries(
       entry.startIdx,
       entry.endIdx,
       {
-        leadPadSec: isFirst ? 0.04 : 0.01,
-        tailPadSec: isLast ? 0.12 : 0.015,
+        leadPadSec: isFirst ? 0.05 : 0.045,
+        tailPadSec: isLast ? 0.32 : 0.11,
       },
     );
     return {

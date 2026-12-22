@@ -73,6 +73,101 @@ export const DEFAULT_AUDIO_CROSSFADE_MS = 80;
 export const MIN_AUDIO_CROSSFADE_MS = 30;
 export const MAX_AUDIO_CROSSFADE_MS = 200;
 
+export interface SafeSegmentFadeOut {
+  /** Offset in seconds from segment start where the fade-out begins (>= last spoken word end) */
+  fadeOutStartSec: number;
+  /** Duration in seconds of the fade-out (0 if no post-speech room exists) */
+  fadeOutDurSec: number;
+  /** Offset in seconds from segment start where the final detected spoken word finishes */
+  speechEndOffsetSec: number;
+  /** Available audio room in seconds after the final detected spoken word */
+  postSpeechRoomSec: number;
+  /** Whether a fade-out should be applied at all */
+  applyFade: boolean;
+}
+
+/**
+ * Computes a post-speech fade-out envelope for a segment so that NO automatic fade
+ * ever becomes audible before the final detected spoken word finishes.
+ * If post-speech room is too short (< 8ms), disables the fade-out to preserve the
+ * speaker's natural ending at full volume.
+ */
+export function computeSafeSegmentFadeOut(
+  words: WordToken[],
+  seg: ClipSegment,
+  options?: {
+    desiredFadeOutSec?: number;
+    granularityHint?: TranscriptTimingGranularity | null;
+  },
+): SafeSegmentFadeOut {
+  const segDur = Math.max(0, seg.end_sec - seg.start_sec);
+  const desired = Math.max(0, options?.desiredFadeOutSec ?? 0.14);
+
+  if (segDur <= 0.15 || desired <= 0) {
+    return {
+      fadeOutStartSec: segDur,
+      fadeOutDurSec: 0,
+      speechEndOffsetSec: segDur,
+      postSpeechRoomSec: 0,
+      applyFade: false,
+    };
+  }
+
+  const inspection = inspectTranscriptTiming(words, options?.granularityHint);
+  if (!inspection.isValid) {
+    // Without reliable word timings, only apply a minimal de-click (15ms) at the very edge
+    const safeDur = Math.min(0.015, desired, segDur * 0.15);
+    return {
+      fadeOutStartSec: Number(Math.max(0, segDur - safeDur).toFixed(3)),
+      fadeOutDurSec: Number(safeDur.toFixed(3)),
+      speechEndOffsetSec: Number(Math.max(0, segDur - safeDur).toFixed(3)),
+      postSpeechRoomSec: Number(safeDur.toFixed(3)),
+      applyFade: safeDur >= 0.008,
+    };
+  }
+
+  const { endIdx } = findWordSpanForRange(words, seg.start_sec, seg.end_sec);
+  if (endIdx === -1) {
+    const safeDur = Math.min(desired, segDur * 0.25);
+    return {
+      fadeOutStartSec: Number(Math.max(0, segDur - safeDur).toFixed(3)),
+      fadeOutDurSec: Number(safeDur.toFixed(3)),
+      speechEndOffsetSec: 0,
+      postSpeechRoomSec: Number(segDur.toFixed(3)),
+      applyFade: safeDur >= 0.008,
+    };
+  }
+
+  const lastWord = words[endIdx]!;
+  // Strictly anchor fade start at or after the final spoken word's end timestamp
+  const speechEndOffsetSec = Math.min(
+    segDur,
+    Math.max(0, lastWord.e - seg.start_sec),
+  );
+  const postSpeechRoomSec = Math.max(0, segDur - speechEndOffsetSec);
+
+  if (postSpeechRoomSec < 0.008) {
+    return {
+      fadeOutStartSec: Number(segDur.toFixed(3)),
+      fadeOutDurSec: 0,
+      speechEndOffsetSec: Number(speechEndOffsetSec.toFixed(3)),
+      postSpeechRoomSec: Number(postSpeechRoomSec.toFixed(3)),
+      applyFade: false,
+    };
+  }
+
+  const fadeOutDurSec = Math.min(desired, postSpeechRoomSec);
+  const fadeOutStartSec = Math.max(speechEndOffsetSec, segDur - fadeOutDurSec);
+
+  return {
+    fadeOutStartSec: Number(fadeOutStartSec.toFixed(3)),
+    fadeOutDurSec: Number(fadeOutDurSec.toFixed(3)),
+    speechEndOffsetSec: Number(speechEndOffsetSec.toFixed(3)),
+    postSpeechRoomSec: Number(postSpeechRoomSec.toFixed(3)),
+    applyFade: fadeOutDurSec >= 0.008,
+  };
+}
+
 function normalizeToken(raw: string): string {
   return raw.replace(/^[^a-zA-Z0-9']+|[^a-zA-Z0-9']+$/g, "").toLowerCase();
 }

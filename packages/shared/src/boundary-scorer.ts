@@ -194,10 +194,24 @@ const UNRESOLVED_SETUP_END_PHRASES = [
   "here is why",
   "here's how",
   "here is how",
+  "here's the thing",
+  "here is the thing",
+  "the thing is",
+  "the reason is",
   "let me explain",
+  "let me tell you",
   "watch this",
   "listen to this",
+  "check this out",
+  "look at this",
   "think about it",
+  "for example",
+  "for instance",
+  "first of all",
+  "number one",
+  "number two",
+  "number three",
+  "guess what",
 ];
 
 // Spoken transcripts from Whisper often have no punctuation or capitalization,
@@ -379,6 +393,26 @@ function normalizeToken(raw: string): string {
   return raw.replace(/^[^a-zA-Z0-9']+|[^a-zA-Z0-9']+$/g, "").toLowerCase();
 }
 
+const ABBREVIATIONS_WITH_PERIOD = new Set([
+  "mr.",
+  "mrs.",
+  "ms.",
+  "dr.",
+  "prof.",
+  "sr.",
+  "jr.",
+  "st.",
+  "vs.",
+  "etc.",
+  "e.g.",
+  "i.e.",
+  "u.s.",
+  "u.k.",
+  "inc.",
+  "ltd.",
+  "no.",
+]);
+
 function endsWithTerminalPunct(raw: string): boolean {
   return /[.!?]["')\]]*$/.test(raw.trim());
 }
@@ -389,6 +423,43 @@ function endsWithClausePunct(raw: string): boolean {
 
 function startsWithLowercase(raw: string): boolean {
   return /^[a-z]/.test(raw.trim());
+}
+
+/**
+ * Detects false/stray periods in ASR transcripts (e.g. abbreviations like "Dr.",
+ * or a period immediately followed by a lowercase word within 0.45s like
+ * "If you want to grow. you need consistency.").
+ */
+export function isFalseTerminalPunctuation(
+  words: WordToken[],
+  idx: number,
+): boolean {
+  if (idx < 0 || idx >= words.length) return false;
+  const raw = words[idx]!.w.trim();
+  if (!endsWithTerminalPunct(raw)) return false;
+
+  const lower = raw.replace(/["')\]]+$/, "").toLowerCase();
+  if (ABBREVIATIONS_WITH_PERIOD.has(lower)) {
+    return true;
+  }
+
+  // Only suspect a stray period ('.'), not '?' or '!'
+  if (raw.endsWith(".") && idx < words.length - 1) {
+    const next = words[idx + 1]!;
+    const gap = next.s - words[idx]!.e;
+    if (startsWithLowercase(next.w) && gap < 0.45) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasRealTerminalPunct(words: WordToken[], idx: number): boolean {
+  if (idx < 0 || idx >= words.length) return false;
+  return (
+    endsWithTerminalPunct(words[idx]!.w) &&
+    !isFalseTerminalPunctuation(words, idx)
+  );
 }
 
 /**
@@ -434,7 +505,7 @@ export function scoreBoundaryCandidate(
 
   if (prevWord) {
     const gapBefore = firstWord.s - prevWord.e;
-    const prevTerminal = endsWithTerminalPunct(prevWord.w);
+    const prevTerminal = hasRealTerminalPunct(words, startIdx - 1);
     const prevClausePunct = !prevTerminal && endsWithClausePunct(prevWord.w);
     const localPunct = hasLocalTerminalPunct(words, startIdx);
     const midSentenceLowerStart =
@@ -496,7 +567,7 @@ export function scoreBoundaryCandidate(
   const lastWord = words[endIdx]!;
   const nextWord = endIdx < words.length - 1 ? words[endIdx + 1]! : null;
   const lastNorm = normalizeToken(lastWord.w);
-  const lastTerminal = endsWithTerminalPunct(lastWord.w);
+  const lastTerminal = hasRealTerminalPunct(words, endIdx);
   const lastClausePunct = !lastTerminal && endsWithClausePunct(lastWord.w);
 
   if (lastTerminal) {
@@ -754,7 +825,7 @@ export function expandToCompleteSentenceBounds(
       const gap = prev ? words[cand]!.s - prev.e : 1;
       const cleanBreak =
         !prev ||
-        endsWithTerminalPunct(prev.w) ||
+        hasRealTerminalPunct(words, cand - 1) ||
         (!endsWithClausePunct(prev.w) && gap >= 0.45);
       const badOpen = candEval.penalties.some(
         (p) =>
@@ -801,7 +872,7 @@ export function expandToCompleteSentenceBounds(
   const nextWordAtEnd = e < words.length - 1 ? words[e + 1]! : null;
   const unpunctuatedBeforeLowerNext =
     localPunctAtEnd &&
-    !endsWithTerminalPunct(lastWordAtEnd.w) &&
+    !hasRealTerminalPunct(words, e) &&
     Boolean(nextWordAtEnd && startsWithLowercase(nextWordAtEnd.w));
 
   const hasEndIssue =
@@ -836,7 +907,7 @@ export function expandToCompleteSentenceBounds(
       );
       if (badClose) continue;
 
-      if (endsWithTerminalPunct(last.w)) {
+      if (hasRealTerminalPunct(words, cand)) {
         foundTerminalEnd = cand;
         break;
       }
