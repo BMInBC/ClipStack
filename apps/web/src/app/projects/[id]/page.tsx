@@ -17,7 +17,6 @@ import {
   type ClipStatus,
   computeRestorePauseBounds,
   computeSentenceExpansionBounds,
-  computeWordExpansionBounds,
   type CropKeyframe,
   type CutTransitionSetting,
   DEFAULT_AUDIO_CROSSFADE_MS,
@@ -362,6 +361,10 @@ export default function ProjectStudioPage() {
   const [clipsViewMode, setClipsViewMode] = useState<ClipsViewMode>("list");
   const [playerMode, setPlayerMode] = useState<"proxy" | "rendered">("proxy");
   const [isPlaying, setIsPlaying] = useState(false);
+  const isPlayingRef = useRef(false);
+  useEffect(() => {
+    isPlayingRef.current = isPlaying;
+  }, [isPlaying]);
   const [isMuted, setIsMuted] = useState(false);
   const [loopClip, setLoopClip] = useState(false);
   const [clipBoundedMode, setClipBoundedMode] = useState(true);
@@ -804,19 +807,24 @@ export default function ProjectStudioPage() {
 
       if (canInstantSwap && standby) {
         const outgoing = getActiveVideo();
+        const nextDeck: 0 | 1 = activeDeckRef.current === 0 ? 1 : 0;
+        // Update activeDeckRef BEFORE pausing outgoing / playing standby so
+        // outgoing's onPause is ignored and standby's onPlay is accepted.
+        activeDeckRef.current = nextDeck;
+        activeSegmentIndexRef.current = segIdx;
+        seekingTargetRef.current = null;
+        setActiveDeck(nextDeck);
+
         standby.muted = isMuted;
         if (autoPlay) {
+          isPlayingRef.current = true;
+          setIsPlaying(true);
           void standby.play().catch(() => {});
         }
         if (outgoing && outgoing !== standby) {
           outgoing.pause();
           outgoing.muted = true;
         }
-        const nextDeck: 0 | 1 = activeDeckRef.current === 0 ? 1 : 0;
-        activeDeckRef.current = nextDeck;
-        setActiveDeck(nextDeck);
-        activeSegmentIndexRef.current = segIdx;
-        seekingTargetRef.current = null;
         setCurrentTime(standby.currentTime);
 
         const nextPreload = getNextPreloadTime(segIdx);
@@ -843,6 +851,8 @@ export default function ProjectStudioPage() {
       if (!video) return;
       video.currentTime = targetTime;
       if (autoPlay) {
+        isPlayingRef.current = true;
+        setIsPlaying(true);
         void video.play().catch(() => {});
       }
       preloadStandbyAt(getNextPreloadTime(segIdx));
@@ -935,8 +945,8 @@ export default function ProjectStudioPage() {
       const elapsedMs = performance.now() - target.startedAt;
       if (
         Math.abs(t - target.targetTime) <= 0.35 ||
-        (!video.seeking && elapsedMs > 250) ||
-        elapsedMs > 1500
+        (!video.seeking && elapsedMs > 300) ||
+        elapsedMs > 8000
       ) {
         seekingTargetRef.current = null;
       } else {
@@ -954,6 +964,7 @@ export default function ProjectStudioPage() {
       return;
     }
 
+    const shouldKeepPlaying = isPlayingRef.current || !video.paused;
     let segIdx = activeSegmentIndexRef.current;
     const tracked = activeSegments[segIdx];
     if (!tracked || t < tracked.start_sec - 0.15 || t > tracked.end_sec + 0.35) {
@@ -970,7 +981,7 @@ export default function ProjectStudioPage() {
         seekProxyToSegment(
           jumpIdx,
           activeSegments[jumpIdx]!.start_sec,
-          !video.paused,
+          shouldKeepPlaying,
         );
         return;
       }
@@ -982,7 +993,7 @@ export default function ProjectStudioPage() {
     const cutTriggerOffset = nextSeg ? 0.015 : 0.03;
     if (t >= currentSeg.end_sec - cutTriggerOffset) {
       if (nextSeg) {
-        seekProxyToSegment(segIdx + 1, nextSeg.start_sec, !video.paused);
+        seekProxyToSegment(segIdx + 1, nextSeg.start_sec, shouldKeepPlaying);
         return;
       }
 
@@ -990,6 +1001,8 @@ export default function ProjectStudioPage() {
         seekProxyToSegment(0, activeSegments[0]!.start_sec, true);
       } else {
         video.pause();
+        isPlayingRef.current = false;
+        setIsPlaying(false);
         seekingTargetRef.current = null;
         video.currentTime = currentSeg.end_sec;
         setCurrentTime(currentSeg.end_sec);
@@ -1740,41 +1753,6 @@ export default function ProjectStudioPage() {
     }
   };
 
-  const handleExpandWord = (direction: "preceding" | "following") => {
-    if (!activeClip || activeSegments.length === 0 || !timingInspection.isValid) return;
-    const targetCutIdx = Math.min(
-      Math.max(0, activeCutIndex),
-      activeSegments.length - 1,
-    );
-    const targetSeg = activeSegments[targetCutIdx]!;
-    const expanded = computeWordExpansionBounds(
-      words,
-      targetSeg.start_sec,
-      targetSeg.end_sec,
-      direction,
-      {
-        sourceDurationSec: project?.duration_sec,
-        granularityHint: transcriptGranularity,
-      },
-    );
-    if (!expanded) return;
-    const nextSegs = activeSegments.map((s, sIdx) =>
-      sIdx === targetCutIdx
-        ? { start_sec: expanded.startSec, end_sec: expanded.endSec }
-        : s,
-    );
-    void patchClip(activeClip.id, { segments: nextSegs });
-    if (direction === "preceding") {
-      seekProxyToSegment(targetCutIdx, expanded.startSec, false);
-    } else {
-      seekProxyToSegment(
-        targetCutIdx,
-        Math.max(expanded.startSec, expanded.endSec - 3),
-        false,
-      );
-    }
-  };
-
   const handleResetBoundaries = () => {
     if (!activeClip) return;
     void patchClip(activeClip.id, { reset_boundaries: true });
@@ -2112,50 +2090,6 @@ export default function ProjectStudioPage() {
       },
     );
   }, [activeCutSegment, words, project?.duration_sec, transcriptGranularity]);
-
-  const canExpandPreceding = useMemo(() => {
-    if (!activeCutSegment || !timingInspection.isValid) return false;
-    return (
-      computeWordExpansionBounds(
-        words,
-        activeCutSegment.start_sec,
-        activeCutSegment.end_sec,
-        "preceding",
-        {
-          sourceDurationSec: project?.duration_sec,
-          granularityHint: transcriptGranularity,
-        },
-      ) !== null
-    );
-  }, [
-    activeCutSegment,
-    timingInspection.isValid,
-    words,
-    project?.duration_sec,
-    transcriptGranularity,
-  ]);
-
-  const canExpandFollowing = useMemo(() => {
-    if (!activeCutSegment || !timingInspection.isValid) return false;
-    return (
-      computeWordExpansionBounds(
-        words,
-        activeCutSegment.start_sec,
-        activeCutSegment.end_sec,
-        "following",
-        {
-          sourceDurationSec: project?.duration_sec,
-          granularityHint: transcriptGranularity,
-        },
-      ) !== null
-    );
-  }, [
-    activeCutSegment,
-    timingInspection.isValid,
-    words,
-    project?.duration_sec,
-    transcriptGranularity,
-  ]);
 
   const activeClipHasModifiedBounds = useMemo(
     () => hasModifiedClipBoundaries(activeClip?.edit_data),
@@ -2757,19 +2691,27 @@ export default function ProjectStudioPage() {
                               !seekingTargetRef.current
                             ) {
                               const t = v.currentTime;
-                              const insideIdx = activeSegments.findIndex(
-                                (s) =>
-                                  t >= s.start_sec - 0.12 &&
-                                  t < s.end_sec - 0.08,
-                              );
-                              if (insideIdx === -1) {
-                                seekProxyToSegment(
-                                  0,
-                                  activeSegments[0]!.start_sec,
-                                  true,
+                              const curTracked =
+                                activeSegments[activeSegmentIndexRef.current];
+                              const staysInTracked =
+                                Boolean(curTracked) &&
+                                t >= curTracked!.start_sec - 0.12 &&
+                                t < curTracked!.end_sec - 0.08;
+                              if (!staysInTracked) {
+                                const insideIdx = activeSegments.findIndex(
+                                  (s) =>
+                                    t >= s.start_sec - 0.12 &&
+                                    t < s.end_sec - 0.08,
                                 );
-                              } else {
-                                activeSegmentIndexRef.current = insideIdx;
+                                if (insideIdx === -1) {
+                                  seekProxyToSegment(
+                                    0,
+                                    activeSegments[0]!.start_sec,
+                                    true,
+                                  );
+                                } else {
+                                  activeSegmentIndexRef.current = insideIdx;
+                                }
                               }
                             }
                           }}
@@ -2845,19 +2787,27 @@ export default function ProjectStudioPage() {
                                 !seekingTargetRef.current
                               ) {
                                 const t = v.currentTime;
-                                const insideIdx = activeSegments.findIndex(
-                                  (s) =>
-                                    t >= s.start_sec - 0.12 &&
-                                    t < s.end_sec - 0.08,
-                                );
-                                if (insideIdx === -1) {
-                                  seekProxyToSegment(
-                                    0,
-                                    activeSegments[0]!.start_sec,
-                                    true,
+                                const curTracked =
+                                  activeSegments[activeSegmentIndexRef.current];
+                                const staysInTracked =
+                                  Boolean(curTracked) &&
+                                  t >= curTracked!.start_sec - 0.12 &&
+                                  t < curTracked!.end_sec - 0.08;
+                                if (!staysInTracked) {
+                                  const insideIdx = activeSegments.findIndex(
+                                    (s) =>
+                                      t >= s.start_sec - 0.12 &&
+                                      t < s.end_sec - 0.08,
                                   );
-                                } else {
-                                  activeSegmentIndexRef.current = insideIdx;
+                                  if (insideIdx === -1) {
+                                    seekProxyToSegment(
+                                      0,
+                                      activeSegments[0]!.start_sec,
+                                      true,
+                                    );
+                                  } else {
+                                    activeSegmentIndexRef.current = insideIdx;
+                                  }
                                 }
                               }
                             }}
@@ -3594,24 +3544,6 @@ export default function ProjectStudioPage() {
                   {activeClip && words.length > 0 && timingInspection.isValid && (
                     <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#deded9] bg-[#f8f8f6] px-3 py-2">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          disabled={!canExpandPreceding}
-                          onClick={() => handleExpandWord("preceding")}
-                          title="Include the previous word"
-                          className="font-geist inline-flex items-center gap-1 rounded-full border border-[#deded9] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#111111] transition hover:border-[#111111] hover:bg-[#ececea] disabled:cursor-not-allowed disabled:opacity-40"
-                        >
-                          + Previous word
-                        </button>
-                        <button
-                          type="button"
-                          disabled={!canExpandFollowing}
-                          onClick={() => handleExpandWord("following")}
-                          title="Include the next word"
-                          className="font-geist inline-flex items-center gap-1 rounded-full border border-[#deded9] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#111111] transition hover:border-[#111111] hover:bg-[#ececea] disabled:cursor-not-allowed disabled:opacity-40"
-                        >
-                          + Next word
-                        </button>
                         <button
                           type="button"
                           onClick={handlePreviewClipEnding}
