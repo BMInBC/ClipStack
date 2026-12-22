@@ -6,8 +6,10 @@ import {
   type ClipEditData,
   type ClipSegment,
   type ClipViralityScore,
+  computePlatformFit,
   computePaddedTimesFromIndices,
   expandToCompleteSentenceBounds,
+  getSegmentsTotalDuration,
   type LayoutMode,
   type LlmAnalysisResult,
   llmAnalysisResultSchema,
@@ -715,7 +717,7 @@ export function snapToWordIndices(
     words,
     refined.startIdx,
     refined.endIdx,
-    { maxBackWords: 26, maxForwardWords: 32 },
+    { maxBackWords: 26, maxForwardWords: 45 },
   );
 
   return {
@@ -1084,6 +1086,16 @@ function buildMockAnalysis(
             payoff: 8.1,
             reason: "Strong contrarian opener with a clear transcript-first takeaway.",
           },
+          platform_fit: {
+            best_platform: "youtube_shorts",
+            scores: {
+              youtube_shorts: 88,
+              tiktok: 81,
+              instagram_reels: 79,
+            },
+            reason:
+              "Clear searchable workflow takeaway under 60s fits YouTube Shorts best.",
+          },
         },
         {
           title: "One Video Into a Week of Vertical Clips",
@@ -1097,6 +1109,16 @@ function buildMockAnalysis(
             completeness: 8.2,
             payoff: 8.0,
             reason: "Concrete step-by-step payoff that stands alone cleanly.",
+          },
+          platform_fit: {
+            best_platform: "instagram_reels",
+            scores: {
+              youtube_shorts: 78,
+              tiktok: 74,
+              instagram_reels: 85,
+            },
+            reason:
+              "Actionable save-worthy framework works well on Instagram Reels.",
           },
         },
       ],
@@ -1116,6 +1138,16 @@ function buildMockAnalysis(
           completeness: 8.6,
           payoff: 8.8,
           reason: "Fast-paced hook-to-payoff stitch with zero filler.",
+        },
+        platform_fit: {
+          best_platform: "tiktok",
+          scores: {
+            youtube_shorts: 82,
+            tiktok: 91,
+            instagram_reels: 84,
+          },
+          reason:
+            "Fast multi-cut hook-to-payoff pacing is tailor-made for TikTok.",
         },
       },
     ],
@@ -1219,6 +1251,15 @@ Analyze the timestamped transcript and return ONLY valid JSON matching this exac
         "completeness": 8.1,
         "payoff": 8.0,
         "reason": "One-line estimate reason covering hook strength and payoff."
+      },
+      "platform_fit": {
+        "best_platform": "youtube_shorts",
+        "scores": {
+          "youtube_shorts": 88,
+          "tiktok": 80,
+          "instagram_reels": 78
+        },
+        "reason": "One-line reason explaining why this clip best fits YouTube Shorts, TikTok, or Instagram Reels."
       }
     }
   ]
@@ -1234,7 +1275,8 @@ Rules:
 - Start and end every clip on complete spoken sentences without mid-thought openers ("and", "so", "but", unbound pronouns) or dangling trailing words.
 - Every start_sec and end_sec MUST come from the provided transcript timestamps. Never invent timestamps beyond the transcript.
 - ALWAYS include "start_phrase" (exact verbatim first 4-6 words of the clip) and "end_phrase" (exact verbatim last 4-6 words of the clip) copied directly from the transcript so we snap to the exact spoken word even if the sentence starts/ends mid-line.
-- score is a structured quality estimate: value (0-100), hook (0-10), completeness (0-10), payoff (0-10), and a concise 1-line reason.`;
+- score is a structured quality estimate: value (0-100), hook (0-10), completeness (0-10), payoff (0-10), and a concise 1-line reason.
+- platform_fit scores how well the clip fits each short-form platform (0-100 for youtube_shorts, tiktok, instagram_reels) and picks best_platform ("youtube_shorts" for searchable insights/tutorials under 60s; "tiktok" for fast hooks, contrarian takes, raw energy; "instagram_reels" for saveable frameworks, relatable advice, polished storytelling) with a 1-line reason.`;
 
         const userPrompt = `Project Title: ${project.title}
 Editorial Lens: ${describeLens(project.lens, project.custom_prompt)}
@@ -1264,7 +1306,12 @@ Return ONLY valid JSON matching this exact shape:
       "segments": [
         { "start_sec": 12.4, "end_sec": 24.8, "start_phrase": "exact first 4-6 words", "end_phrase": "exact last 4-6 words" },
         { "start_sec": 134.2, "end_sec": 152.0, "start_phrase": "exact first 4-6 words", "end_phrase": "exact last 4-6 words" }
-      ]
+      ],
+      "platform_fit": {
+        "best_platform": "tiktok",
+        "scores": { "youtube_shorts": 80, "tiktok": 90, "instagram_reels": 82 },
+        "reason": "One-line reason explaining why this stitched remix best fits TikTok, YouTube Shorts, or Instagram Reels."
+      }
     }
   ]
 }
@@ -1504,7 +1551,12 @@ Return ONLY valid JSON matching this exact shape:
       "segments": [
         { "start_sec": 12.4, "end_sec": 24.8, "start_phrase": "exact first 4-6 words", "end_phrase": "exact last 4-6 words" },
         { "start_sec": 134.2, "end_sec": 152.0, "start_phrase": "exact first 4-6 words", "end_phrase": "exact last 4-6 words" }
-      ]
+      ],
+      "platform_fit": {
+        "best_platform": "tiktok",
+        "scores": { "youtube_shorts": 80, "tiktok": 90, "instagram_reels": 82 },
+        "reason": "One-line reason explaining why this stitched remix best fits TikTok, YouTube Shorts, or Instagram Reels."
+      }
     }
   ]
 }
@@ -1596,8 +1648,21 @@ ${momentsListText}`;
         clip.hook_reason,
         singleSegment,
       );
+      const clipTranscriptSnippet = words
+        .filter((w) => w.e > firstSeg.start_sec && w.s < lastSeg.end_sec)
+        .map((w) => w.w)
+        .join(" ");
+      const platformFit = computePlatformFit({
+        durationSec: getSegmentsTotalDuration(singleSegment),
+        segmentCount: singleSegment.length,
+        title: clip.title,
+        hookReason: clip.hook_reason,
+        transcriptText: clipTranscriptSnippet,
+        score: clipScore,
+        raw: clip.platform_fit,
+      });
       const editData = normalizeClipEditData({
-        raw: { score: clipScore },
+        raw: { score: clipScore, platform_fit: platformFit },
         startSec: firstSeg.start_sec,
         endSec: lastSeg.end_sec,
         segments: singleSegment,
@@ -1640,8 +1705,23 @@ ${momentsListText}`;
         rClip.hook_reason,
         snappedSegments,
       );
+      const remixTranscriptSnippet = snappedSegments
+        .flatMap((seg) =>
+          words.filter((w) => w.e > seg.start_sec && w.s < seg.end_sec),
+        )
+        .map((w) => w.w)
+        .join(" ");
+      const platformFit = computePlatformFit({
+        durationSec: getSegmentsTotalDuration(snappedSegments),
+        segmentCount: snappedSegments.length,
+        title: rClip.title,
+        hookReason: rClip.hook_reason,
+        transcriptText: remixTranscriptSnippet,
+        score: clipScore,
+        raw: rClip.platform_fit,
+      });
       const editData = normalizeClipEditData({
-        raw: { score: clipScore },
+        raw: { score: clipScore, platform_fit: platformFit },
         startSec: firstSeg.start_sec,
         endSec: lastSeg.end_sec,
         segments: snappedSegments,

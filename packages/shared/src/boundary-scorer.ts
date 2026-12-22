@@ -387,6 +387,27 @@ function endsWithClausePunct(raw: string): boolean {
   return /[,;:\-—–]["')\]]*$/.test(raw.trim());
 }
 
+function startsWithLowercase(raw: string): boolean {
+  return /^[a-z]/.test(raw.trim());
+}
+
+/**
+ * Checks whether the transcript around [startIdx, endIdx] uses terminal punctuation
+ * (as Groq Whisper usually outputs) vs. raw unpunctuated speech.
+ */
+function hasLocalTerminalPunct(
+  words: WordToken[],
+  centerIdx: number,
+  radius = 40,
+): boolean {
+  const lo = Math.max(0, centerIdx - radius);
+  const hi = Math.min(words.length - 1, centerIdx + radius);
+  for (let i = lo; i <= hi; i++) {
+    if (endsWithTerminalPunct(words[i]!.w)) return true;
+  }
+  return false;
+}
+
 export interface BoundaryScoreResult {
   score: number;
   startScore: number;
@@ -415,11 +436,21 @@ export function scoreBoundaryCandidate(
     const gapBefore = firstWord.s - prevWord.e;
     const prevTerminal = endsWithTerminalPunct(prevWord.w);
     const prevClausePunct = !prevTerminal && endsWithClausePunct(prevWord.w);
+    const localPunct = hasLocalTerminalPunct(words, startIdx);
+    const midSentenceLowerStart =
+      !prevTerminal &&
+      localPunct &&
+      startsWithLowercase(firstWord.w) &&
+      gapBefore < 1.2;
+
     if (prevTerminal) {
       startScore += 30;
     } else if (prevClausePunct) {
       startScore -= 38;
       penalties.push("start_after_clause_punctuation");
+    } else if (midSentenceLowerStart) {
+      startScore -= 30;
+      penalties.push("start_mid_sentence");
     } else if (gapBefore >= 0.45) {
       startScore += 22;
     } else {
@@ -475,7 +506,15 @@ export function scoreBoundaryCandidate(
     penalties.push("end_on_clause_punctuation");
   } else if (nextWord) {
     const gapAfter = nextWord.s - lastWord.e;
-    if (gapAfter >= 0.48) {
+    const localPunct = hasLocalTerminalPunct(words, endIdx);
+    const continuesSentenceLower =
+      localPunct && startsWithLowercase(nextWord.w) && gapAfter < 1.2;
+
+    if (continuesSentenceLower) {
+      // Mid-sentence breath pause in punctuated speech — do not transition before the sentence finishes
+      endScore -= 32;
+      penalties.push("end_before_thought_finished");
+    } else if (gapAfter >= 0.48) {
       endScore += 22;
     } else if (gapAfter >= 0.28) {
       endScore += 10;
@@ -692,7 +731,7 @@ export function expandToCompleteSentenceBounds(
   let s = Math.max(0, Math.min(words.length - 1, startIdx));
   let e = Math.max(s, Math.min(words.length - 1, endIdx));
   const maxBack = options?.maxBackWords ?? 18;
-  const maxFwd = options?.maxForwardWords ?? 26;
+  const maxFwd = options?.maxForwardWords ?? 40;
 
   const startCheck = scoreBoundaryCandidate(words, s, e);
   const hasStartIssue = startCheck.penalties.some(
@@ -757,29 +796,36 @@ export function expandToCompleteSentenceBounds(
   }
 
   const endCheck = scoreBoundaryCandidate(words, s, e);
-  const hasEndIssue = endCheck.penalties.some(
-    (p) =>
-      p.startsWith("end_before_thought_finished") ||
-      p.startsWith("end_on_clause_punctuation") ||
-      p.startsWith("end_dangling_") ||
-      p.startsWith("end_unresolved_setup") ||
-      p.startsWith("end_continues_into_next_clause"),
-  );
+  const localPunctAtEnd = hasLocalTerminalPunct(words, e);
+  const lastWordAtEnd = words[e]!;
+  const nextWordAtEnd = e < words.length - 1 ? words[e + 1]! : null;
+  const unpunctuatedBeforeLowerNext =
+    localPunctAtEnd &&
+    !endsWithTerminalPunct(lastWordAtEnd.w) &&
+    Boolean(nextWordAtEnd && startsWithLowercase(nextWordAtEnd.w));
+
+  const hasEndIssue =
+    unpunctuatedBeforeLowerNext ||
+    endCheck.penalties.some(
+      (p) =>
+        p.startsWith("end_before_thought_finished") ||
+        p.startsWith("end_on_clause_punctuation") ||
+        p.startsWith("end_dangling_") ||
+        p.startsWith("end_unresolved_setup") ||
+        p.startsWith("end_continues_into_next_clause"),
+    );
 
   if (hasEndIssue && e < words.length - 1) {
-    // Prefer scanning forward up to maxFwd words so the speaker completes their point
-    let foundCleanEnd: number | null = null;
+    // Prefer scanning forward up to maxFwd words so the speaker finishes their sentence/idea
+    // before any transition. When punctuation exists, strongly prefer a real terminal mark (. ! ?).
+    let foundTerminalEnd: number | null = null;
+    let foundPauseEnd: number | null = null;
     for (let step = 1; step <= maxFwd && e + step < words.length; step++) {
       const cand = e + step;
       const candEval = scoreBoundaryCandidate(words, s, cand);
       const last = words[cand]!;
       const next = cand < words.length - 1 ? words[cand + 1]! : null;
-      // Don't let the final word of the transcript masquerade as a clean end
-      // in unpunctuated speech; otherwise dangling cuts stretch to video end.
       const gap = next ? next.s - last.e : 0;
-      const cleanEnd =
-        endsWithTerminalPunct(last.w) ||
-        (!endsWithClausePunct(last.w) && gap >= 0.45);
       const badClose = candEval.penalties.some(
         (p) =>
           p.startsWith("end_dangling_") ||
@@ -788,11 +834,23 @@ export function expandToCompleteSentenceBounds(
           p.startsWith("end_continues_into_next_clause") ||
           p.startsWith("end_before_thought_finished"),
       );
-      if (cleanEnd && !badClose) {
-        foundCleanEnd = cand;
+      if (badClose) continue;
+
+      if (endsWithTerminalPunct(last.w)) {
+        foundTerminalEnd = cand;
         break;
       }
+      if (
+        foundPauseEnd === null &&
+        !endsWithClausePunct(last.w) &&
+        gap >= 0.45 &&
+        (!localPunctAtEnd || !next || !startsWithLowercase(next.w))
+      ) {
+        foundPauseEnd = cand;
+        if (!localPunctAtEnd) break;
+      }
     }
+    const foundCleanEnd = foundTerminalEnd ?? foundPauseEnd;
     if (foundCleanEnd !== null) {
       e = foundCleanEnd;
     } else {

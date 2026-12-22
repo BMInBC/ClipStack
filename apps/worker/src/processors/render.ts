@@ -18,6 +18,7 @@ import {
   getPlanConfig,
   getResolutionDimensions,
   getSegmentsTotalDuration,
+  getTransitionSettingForJoin,
   hasPlanFeature,
   type LayoutMode,
   type LogoOverlayPosition,
@@ -429,13 +430,37 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
           `[0:v]trim=start=${s}:end=${e},setpts=PTS-STARTPTS[v${idx}]`,
         );
         if (segDur > 0.15) {
-          // Keep internal stitch fades ultra-short (8ms half-sine de-click) so voices snap cleanly
-          // from one point to the next without an audible volume dip, pop, or pause.
-          const fadeInDur = isFirst ? 0.02 : 0.008;
-          const fadeOutDur = isLast ? 0.045 : 0.008;
+          // Distinguish hard cuts (crisp 6ms de-click) from short audio crossfades
+          // (smooth equal-power qsin audio fade on outgoing tail & incoming head).
+          // Video always stays a crisp cut — never video crossfade — so A/V and captions stay 100% synced.
+          const prevTransition =
+            !isFirst
+              ? getTransitionSettingForJoin(editData.transitions, idx - 1)
+              : null;
+          const nextTransition =
+            !isLast
+              ? getTransitionSettingForJoin(editData.transitions, idx)
+              : null;
+
+          const maxHalfDur = Math.max(0.01, segDur / 3);
+          const fadeInDur = isFirst
+            ? 0.02
+            : prevTransition?.mode === "audio_crossfade"
+              ? Math.min(maxHalfDur, ((prevTransition.crossfade_ms ?? 80) / 1000) / 2)
+              : 0.006;
+          const fadeOutDur = isLast
+            ? 0.045
+            : nextTransition?.mode === "audio_crossfade"
+              ? Math.min(maxHalfDur, ((nextTransition.crossfade_ms ?? 80) / 1000) / 2)
+              : 0.006;
+
+          const fadeInCurve =
+            prevTransition?.mode === "audio_crossfade" ? "qsin" : "hsin";
+          const fadeOutCurve =
+            nextTransition?.mode === "audio_crossfade" ? "qsin" : "hsin";
           const fadeOutStart = Math.max(fadeInDur, segDur - fadeOutDur).toFixed(3);
           filterParts.push(
-            `[0:a]atrim=start=${s}:end=${e},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=${fadeInDur.toFixed(3)}:curve=hsin,afade=t=out:st=${fadeOutStart}:d=${fadeOutDur.toFixed(3)}:curve=hsin[a${idx}]`,
+            `[0:a]atrim=start=${s}:end=${e},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=${fadeInDur.toFixed(3)}:curve=${fadeInCurve},afade=t=out:st=${fadeOutStart}:d=${fadeOutDur.toFixed(3)}:curve=${fadeOutCurve}[a${idx}]`,
           );
         } else {
           filterParts.push(

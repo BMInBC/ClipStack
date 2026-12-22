@@ -4,11 +4,17 @@ import {
   type ClipEditData,
   type ClipPackagingData,
   type ClipSegment,
+  computePlatformFit,
   getCreditsConfig,
+  getSegmentsTotalDuration,
   hasPlanFeature,
   type LayoutMode,
   normalizeClipEditData,
   normalizeClipSegments,
+  packagingRequestSchema,
+  PLATFORM_CONFIGS,
+  type PlatformPackagingVariant,
+  type TargetPlatform,
   type WordToken,
 } from "@clipstack/shared";
 import { requireAuthenticatedUser } from "@/lib/auth";
@@ -22,13 +28,42 @@ import {
 const llmPackagingSchema = z.object({
   title: z.string().trim().min(1).max(160),
   description: z.string().trim().min(1).max(600),
+  cta: z.string().trim().max(180).optional(),
   hashtags: z.array(z.string().trim().min(1).max(40)).min(2).max(10),
 });
 
+function buildPlatformSystemPrompt(platform: TargetPlatform): string {
+  switch (platform) {
+    case "tiktok":
+      return [
+        "Generate TikTok-native social packaging from the clip transcript.",
+        "Tone: punchy, conversational, scroll-stopping.",
+        'Return ONLY valid JSON: { "title": "Punchy on-screen hook line under 60 chars", "description": "1-2 conversational sentences that spark comments", "cta": "Short comment-driving CTA (e.g. Agree or disagree?)", "hashtags": ["#tag1", "#tag2", "#tag3", "#tag4", "#tag5"] }',
+        "Do NOT include #shorts. Prefer 4-5 niche + discovery TikTok hashtags.",
+      ].join(" ");
+    case "instagram_reels":
+      return [
+        "Generate Instagram Reels-native social packaging from the clip transcript.",
+        "Tone: polished, value-packed, saveable and shareable.",
+        'Return ONLY valid JSON: { "title": "Clean cover headline under 70 chars", "description": "1-2 crisp, readable sentences summarizing the takeaway", "cta": "Short save/share CTA (e.g. Save this for later or send to a friend)", "hashtags": ["#tag1", "#tag2", "#tag3", "#tag4", "#tag5"] }',
+        "Do NOT include #shorts. Prefer 4-6 relevant Instagram Reels hashtags.",
+      ].join(" ");
+    case "youtube_shorts":
+    default:
+      return [
+        "Generate YouTube Shorts-native social packaging from the clip transcript.",
+        "Tone: clear, searchable, curiosity-driven.",
+        'Return ONLY valid JSON: { "title": "Searchable hook title under 70 chars", "description": "1-2 concise sentences summarizing the clip takeaway for YouTube viewers", "cta": "Short YouTube CTA (e.g. Subscribe for more breakdowns)", "hashtags": ["#shorts", "#tag2", "#tag3", "#tag4", "#tag5"] }',
+        "Always include #shorts plus 3-5 searchable topic hashtags.",
+      ].join(" ");
+  }
+}
+
 function buildMockPackaging(
+  platform: TargetPlatform,
   clipTitle: string,
   transcriptSnippet: string,
-): { title: string; description: string; hashtags: string[] } {
+): { title: string; description: string; cta: string; hashtags: string[] } {
   const words = transcriptSnippet
     .replace(/[^a-zA-Z0-9\s]/g, " ")
     .split(/\s+/)
@@ -36,16 +71,39 @@ function buildMockPackaging(
     .slice(0, 4)
     .map((w) => `#${w.toLowerCase()}`);
 
-  const hashtags = Array.from(
-    new Set(["#shorts", "#creator", "#clipstack", ...words]),
-  ).slice(0, 6);
+  const baseDesc =
+    transcriptSnippet.slice(0, 200).trim() ||
+    `Key takeaway from "${clipTitle}".`;
+
+  if (platform === "tiktok") {
+    return {
+      title: clipTitle.slice(0, 60),
+      description: `${baseDesc} What's your take on this?`,
+      cta: "Drop your take in the comments.",
+      hashtags: Array.from(
+        new Set(["#tiktoktips", "#creator", "#fyp", ...words]),
+      ).slice(0, 5),
+    };
+  }
+
+  if (platform === "instagram_reels") {
+    return {
+      title: clipTitle.slice(0, 70),
+      description: baseDesc,
+      cta: "Save this for later and share it with someone who needs it.",
+      hashtags: Array.from(
+        new Set(["#reels", "#creatorlife", "#tips", ...words]),
+      ).slice(0, 6),
+    };
+  }
 
   return {
-    title: clipTitle.slice(0, 100),
-    description:
-      transcriptSnippet.slice(0, 220).trim() ||
-      `Key takeaway from "${clipTitle}".`,
-    hashtags,
+    title: clipTitle.slice(0, 70),
+    description: baseDesc,
+    cta: "Subscribe for more concise breakdowns.",
+    hashtags: Array.from(
+      new Set(["#shorts", "#youtubeshorts", "#creator", ...words]),
+    ).slice(0, 5),
   };
 }
 
@@ -56,6 +114,27 @@ export async function POST(
   try {
     const auth = await requireAuthenticatedUser(request);
     if (auth.response) return auth.response;
+
+    let rawBody: unknown = undefined;
+    try {
+      const text = await request.text();
+      if (text.trim().length > 0) {
+        rawBody = JSON.parse(text);
+      }
+    } catch {
+      return NextResponse.json(
+        { error: "Invalid JSON request body" },
+        { status: 400 },
+      );
+    }
+
+    const parsedReq = packagingRequestSchema.safeParse(rawBody);
+    if (!parsedReq.success) {
+      return NextResponse.json(
+        { error: "Invalid target platform" },
+        { status: 400 },
+      );
+    }
 
     const { id } = await context.params;
     const clipRes = await pool.query<{
@@ -137,13 +216,33 @@ export async function POST(
       .join(" ")
       .trim();
 
-    let generated: { title: string; description: string; hashtags: string[] };
+    const platformFit =
+      editData.platform_fit ??
+      computePlatformFit({
+        durationSec: getSegmentsTotalDuration(segments),
+        segmentCount: segments.length,
+        title: clip.title,
+        hookReason: clip.hook_reason,
+        transcriptText: snippet,
+        score: editData.score,
+      });
+
+    const targetPlatform: TargetPlatform =
+      parsedReq.data?.platform ?? platformFit.best_platform;
+
+    let generated: {
+      title: string;
+      description: string;
+      cta?: string;
+      hashtags: string[];
+    };
     const apiKey = process.env.GROQ_API_KEY?.trim();
 
     if (process.env.DEV_MOCK_AI === "true" || !apiKey) {
-      generated = buildMockPackaging(clip.title, snippet);
+      generated = buildMockPackaging(targetPlatform, clip.title, snippet);
     } else {
       const model = process.env.GROQ_LLM_MODEL || "openai/gpt-oss-120b";
+      const platformCfg = PLATFORM_CONFIGS[targetPlatform];
       const groqRes = await fetch(
         "https://api.groq.com/openai/v1/chat/completions",
         {
@@ -159,12 +258,11 @@ export async function POST(
             messages: [
               {
                 role: "system",
-                content:
-                  'Generate short-form social packaging from the clip transcript. Return ONLY valid JSON: { "title": "Punchy hook title under 90 chars", "description": "1-2 concise sentences summarizing the clip", "hashtags": ["#tag1", "#tag2", "#tag3", "#tag4", "#tag5"] }',
+                content: buildPlatformSystemPrompt(targetPlatform),
               },
               {
                 role: "user",
-                content: `Clip Working Title: ${clip.title}\nHook Context: ${clip.hook_reason}\nAttempt #${currentCount + 1}\n\nTranscript:\n${snippet || clip.title}`,
+                content: `Target Platform: ${platformCfg.label}\nClip Working Title: ${clip.title}\nHook Context: ${clip.hook_reason}\nAttempt #${currentCount + 1}\n\nTranscript:\n${snippet || clip.title}`,
               },
             ],
           }),
@@ -173,7 +271,9 @@ export async function POST(
 
       if (!groqRes.ok) {
         const errText = await groqRes.text();
-        throw new Error(`Packaging LLM error (${groqRes.status}): ${errText.slice(0, 200)}`);
+        throw new Error(
+          `Packaging LLM error (${groqRes.status}): ${errText.slice(0, 200)}`,
+        );
       }
 
       const json = (await groqRes.json()) as {
@@ -194,16 +294,32 @@ export async function POST(
       };
     }
 
+    const nowIso = new Date().toISOString();
+    const variant: PlatformPackagingVariant = {
+      platform: targetPlatform,
+      title: generated.title,
+      caption: generated.description,
+      ...(generated.cta ? { cta: generated.cta } : {}),
+      hashtags: generated.hashtags,
+      updated_at: nowIso,
+    };
+
     const nextPackaging: ClipPackagingData = {
       title: generated.title,
       description: generated.description,
       hashtags: generated.hashtags,
+      platform: targetPlatform,
+      by_platform: {
+        ...(editData.packaging?.by_platform ?? {}),
+        [targetPlatform]: variant,
+      },
       regenerations_used: currentCount + 1,
-      updated_at: new Date().toISOString(),
+      updated_at: nowIso,
     };
 
     const nextEditData: ClipEditData = {
       ...editData,
+      platform_fit: platformFit,
       packaging: nextPackaging,
     };
 
@@ -215,6 +331,7 @@ export async function POST(
     await syncWebProjectEditTimeline(clip.project_id);
 
     return NextResponse.json({
+      platform: targetPlatform,
       packaging: nextPackaging,
       maxRegenerations: maxRegens,
       creditsCharged: 0,

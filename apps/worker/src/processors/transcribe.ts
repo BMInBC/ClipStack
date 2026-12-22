@@ -5,6 +5,7 @@ import path from "node:path";
 import Groq from "groq-sdk";
 import {
   type TranscribeJobPayload,
+  type TranscriptTimingGranularity,
   type WordToken,
 } from "@clipstack/shared";
 import { downloadObjectToFile } from "@clipstack/shared/storage";
@@ -33,7 +34,14 @@ function buildMockTranscript(durationSec: number): {
   const words: WordToken[] = allWords.map((w, idx) => {
     const s = Number((1 + idx * step).toFixed(3));
     const e = Number((s + step * 0.85).toFixed(3));
-    return { w, s, e };
+    return {
+      w,
+      s,
+      e,
+      startMs: Math.round(s * 1000),
+      endMs: Math.round(e * 1000),
+      granularity: "word",
+    };
   });
 
   return {
@@ -92,12 +100,14 @@ export async function processTranscribeJob(
     let language = "en";
     let fullText = "";
     let words: WordToken[] = [];
+    let timingGranularity: TranscriptTimingGranularity = "none";
 
     if (process.env.DEV_MOCK_AI === "true") {
       const mock = buildMockTranscript(durationSec);
       language = mock.language;
       fullText = mock.fullText;
       words = mock.words;
+      timingGranularity = words.length > 0 ? "word" : "none";
     } else {
       const apiKey = process.env.GROQ_API_KEY?.trim();
       if (!apiKey) {
@@ -132,41 +142,53 @@ export async function processTranscribeJob(
               typeof token.word === "string" &&
               token.word.trim().length > 0 &&
               typeof token.start === "number" &&
-              typeof token.end === "number",
+              typeof token.end === "number" &&
+              Number.isFinite(token.start) &&
+              Number.isFinite(token.end),
           )
-          .map((token) => ({
-            w: token.word!.trim(),
-            s: Number(Math.max(0, token.start!).toFixed(3)),
-            e: Number(
-              Math.max(token.start! + 0.02, token.end!).toFixed(3),
-            ),
-          }));
-      } else if (Array.isArray(response.segments)) {
-        // Fallback: interpolate word timings from segments if Whisper omits words
+          .map((token) => {
+            const s = Number(Math.max(0, token.start!).toFixed(3));
+            const e = Number(Math.max(s + 0.02, token.end!).toFixed(3));
+            return {
+              w: token.word!.trim(),
+              s,
+              e,
+              startMs: Math.round(s * 1000),
+              endMs: Math.round(e * 1000),
+              granularity: "word" as const,
+            };
+          });
+        timingGranularity = words.length > 0 ? "word" : "none";
+      } else if (Array.isArray(response.segments) && response.segments.length > 0) {
+        // Keep honest sentence/segment granularity instead of inventing fake word timestamps
         for (const seg of response.segments) {
-          const segWords = (seg.text || "").trim().split(/\s+/).filter(Boolean);
-          if (segWords.length === 0) continue;
-          const start = seg.start ?? 0;
-          const end = Math.max(start + 0.1, seg.end ?? start + 1);
-          const perWord = (end - start) / segWords.length;
-          segWords.forEach((w, idx) => {
-            words.push({
-              w,
-              s: Number((start + idx * perWord).toFixed(3)),
-              e: Number((start + (idx + 1) * perWord).toFixed(3)),
-            });
+          const segText = (seg.text || "").trim();
+          if (!segText) continue;
+          if (typeof seg.start !== "number" || typeof seg.end !== "number") {
+            continue;
+          }
+          const s = Number(Math.max(0, seg.start).toFixed(3));
+          const e = Number(Math.max(s + 0.1, seg.end).toFixed(3));
+          words.push({
+            w: segText,
+            s,
+            e,
+            startMs: Math.round(s * 1000),
+            endMs: Math.round(e * 1000),
+            granularity: "segment",
           });
         }
+        timingGranularity = words.length > 0 ? "segment" : "none";
       }
     }
 
-    await emitTranscribeProgress(90, "Saving word timestamps...");
+    await emitTranscribeProgress(90, "Saving transcript timestamps...");
     await pool.query(
-      `INSERT INTO transcripts (project_id, language, full_text, words)
-       VALUES ($1, $2, $3, $4::jsonb)
+      `INSERT INTO transcripts (project_id, language, full_text, words, timing_granularity)
+       VALUES ($1, $2, $3, $4::jsonb, $5)
        ON CONFLICT (project_id)
-       DO UPDATE SET language = EXCLUDED.language, full_text = EXCLUDED.full_text, words = EXCLUDED.words`,
-      [projectId, language, fullText, JSON.stringify(words)],
+       DO UPDATE SET language = EXCLUDED.language, full_text = EXCLUDED.full_text, words = EXCLUDED.words, timing_granularity = EXCLUDED.timing_granularity`,
+      [projectId, language, fullText, JSON.stringify(words), timingGranularity],
     );
 
     await pool.query(

@@ -1,4 +1,13 @@
 import type { AspectRatio, ExportResolution } from "./plans.js";
+import type {
+  ClipPlatformFit,
+  PlatformPackagingVariant,
+  TargetPlatform,
+} from "./platforms.js";
+import {
+  type CutTransitionSetting,
+  normalizeCutTransitions,
+} from "./transition-review.js";
 import type { ClipSegment, LayoutMode, WordToken } from "./types.js";
 
 export interface NormalizedCropBox {
@@ -25,6 +34,8 @@ export interface ClipPackagingData {
   title: string;
   description: string;
   hashtags: string[];
+  platform?: TargetPlatform;
+  by_platform?: Partial<Record<TargetPlatform, PlatformPackagingVariant>>;
   regenerations_used: number;
   updated_at: string;
 }
@@ -63,6 +74,8 @@ export interface TimelineWordToken {
 export interface ClipEditData {
   source_range: TimelineSourceRangeMs;
   segments: TimelineSourceRangeMs[];
+  original_source_range?: TimelineSourceRangeMs;
+  original_segments?: TimelineSourceRangeMs[];
   output: {
     aspect: AspectRatio;
     resolution?: ExportResolution;
@@ -79,7 +92,9 @@ export interface ClipEditData {
   };
   overlays: TimelineOverlay[];
   audio: TimelineAudioSettings;
+  transitions?: CutTransitionSetting[];
   score: ClipViralityScore | null;
+  platform_fit?: ClipPlatformFit | null;
   packaging: ClipPackagingData | null;
 }
 
@@ -105,7 +120,9 @@ export interface TimelineClip {
   };
   overlays: TimelineOverlay[];
   audio: TimelineAudioSettings;
+  transitions?: CutTransitionSetting[];
   score: ClipViralityScore | null;
+  platform_fit?: ClipPlatformFit | null;
   packaging: ClipPackagingData | null;
 }
 
@@ -180,6 +197,31 @@ export function normalizeClipEditData(input: {
   const minStartMs = Math.min(...segList.map((s) => s.start_ms));
   const maxEndMs = Math.max(...segList.map((s) => s.end_ms));
 
+  const originalSegments: TimelineSourceRangeMs[] =
+    Array.isArray(raw.original_segments) && raw.original_segments.length > 0
+      ? raw.original_segments.map((s) => ({
+          start_ms: Math.max(0, Math.round(s.start_ms)),
+          end_ms: Math.max(Math.round(s.start_ms) + 200, Math.round(s.end_ms)),
+        }))
+      : segList.map((s) => ({ ...s }));
+
+  const originalSourceRange: TimelineSourceRangeMs =
+    raw.original_source_range &&
+    Number.isFinite(raw.original_source_range.start_ms) &&
+    Number.isFinite(raw.original_source_range.end_ms) &&
+    raw.original_source_range.end_ms > raw.original_source_range.start_ms
+      ? {
+          start_ms: Math.max(0, Math.round(raw.original_source_range.start_ms)),
+          end_ms: Math.max(
+            Math.round(raw.original_source_range.start_ms) + 200,
+            Math.round(raw.original_source_range.end_ms),
+          ),
+        }
+      : {
+          start_ms: Math.min(...originalSegments.map((s) => s.start_ms)),
+          end_ms: Math.max(...originalSegments.map((s) => s.end_ms)),
+        };
+
   const crops = cloneDefaultCrops(fallbackX);
   if (raw.reframe?.crops) {
     for (const aspect of ["9:16", "1:1", "16:9"] as const) {
@@ -210,6 +252,8 @@ export function normalizeClipEditData(input: {
       end_ms: maxEndMs,
     },
     segments: segList,
+    original_source_range: originalSourceRange,
+    original_segments: originalSegments,
     output: {
       aspect,
       ...(raw.output?.resolution ? { resolution: raw.output.resolution } : {}),
@@ -244,7 +288,9 @@ export function normalizeClipEditData(input: {
       fade_out_ms:
         typeof raw.audio?.fade_out_ms === "number" ? raw.audio.fade_out_ms : 20,
     },
+    transitions: normalizeCutTransitions(raw.transitions, segList.length),
     score: raw.score ?? null,
+    platform_fit: raw.platform_fit ?? null,
     packaging: raw.packaging ?? null,
   };
 }
@@ -345,7 +391,9 @@ export function buildProjectEditTimeline(input: {
       },
       overlays: edit.overlays,
       audio: edit.audio,
+      transitions: edit.transitions,
       score: edit.score,
+      platform_fit: edit.platform_fit ?? null,
       packaging: edit.packaging,
     };
   });

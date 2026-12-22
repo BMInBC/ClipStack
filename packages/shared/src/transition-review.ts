@@ -1,0 +1,565 @@
+import { scoreBoundaryCandidate } from "./boundary-scorer.js";
+import {
+  buildClipReviewContext,
+  evaluateClipContextReview,
+  findWordSpanForRange,
+  inspectTranscriptTiming,
+} from "./context-review.js";
+import type {
+  ClipSegment,
+  TranscriptTimingGranularity,
+  WordToken,
+} from "./types.js";
+
+export type TransitionMode = "hard_cut" | "audio_crossfade";
+
+export interface CutTransitionSetting {
+  /** Join between segments[cut_index] and segments[cut_index + 1] */
+  cut_index: number;
+  mode: TransitionMode;
+  /** Audio crossfade duration in ms when mode === "audio_crossfade" (30..200ms) */
+  crossfade_ms?: number;
+}
+
+export type TransitionIssueCode =
+  | "unreliable_timing"
+  | "mid_word_cut"
+  | "mid_sentence_out"
+  | "mid_sentence_in"
+  | "missing_setup_in"
+  | "abrupt_audio_jump"
+  | "repeated_take"
+  | "topic_change";
+
+export interface TransitionIssue {
+  code: TransitionIssueCode;
+  severity: "review" | "info";
+  label: string;
+  detail: string;
+  suggestedAction?:
+    | "extend_outgoing_sentence"
+    | "extend_incoming_preceding_sentence"
+    | "restore_outgoing_pause"
+    | "use_audio_crossfade"
+    | "use_hard_cut";
+}
+
+export interface SegmentTransitionEvaluation {
+  cutIndex: number;
+  status: "clean" | "review" | "unverified";
+  granularity: TranscriptTimingGranularity;
+  timingValid: boolean;
+  timingReason?: string;
+  issues: TransitionIssue[];
+  recommendedMode: TransitionMode;
+  recommendedCrossfadeMs: number;
+  outgoingTailText: string;
+  outgoingExcludedAfterText: string;
+  incomingExcludedBeforeText: string;
+  incomingHeadText: string;
+  sourceGapSec: number;
+  canRestoreOutgoingPause: boolean;
+}
+
+export interface ClipSegmentsValidationResult {
+  valid: boolean;
+  timingValid: boolean;
+  granularity: TranscriptTimingGranularity;
+  errors: string[];
+  midWordCutIndices: number[];
+}
+
+export const DEFAULT_AUDIO_CROSSFADE_MS = 80;
+export const MIN_AUDIO_CROSSFADE_MS = 30;
+export const MAX_AUDIO_CROSSFADE_MS = 200;
+
+function normalizeToken(raw: string): string {
+  return raw.replace(/^[^a-zA-Z0-9']+|[^a-zA-Z0-9']+$/g, "").toLowerCase();
+}
+
+export function clampCrossfadeMs(ms?: number | null): number {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) {
+    return DEFAULT_AUDIO_CROSSFADE_MS;
+  }
+  return Math.min(
+    MAX_AUDIO_CROSSFADE_MS,
+    Math.max(MIN_AUDIO_CROSSFADE_MS, Math.round(ms)),
+  );
+}
+
+export function normalizeCutTransitions(
+  transitions: CutTransitionSetting[] | null | undefined,
+  segmentCount: number,
+): CutTransitionSetting[] {
+  const maxJoinCount = Math.max(0, segmentCount - 1);
+  if (maxJoinCount === 0 || !Array.isArray(transitions)) {
+    return [];
+  }
+  const byIdx = new Map<number, CutTransitionSetting>();
+  for (const t of transitions) {
+    if (
+      !t ||
+      typeof t.cut_index !== "number" ||
+      !Number.isInteger(t.cut_index) ||
+      t.cut_index < 0 ||
+      t.cut_index >= maxJoinCount
+    ) {
+      continue;
+    }
+    const mode: TransitionMode =
+      t.mode === "audio_crossfade" ? "audio_crossfade" : "hard_cut";
+    byIdx.set(t.cut_index, {
+      cut_index: t.cut_index,
+      mode,
+      ...(mode === "audio_crossfade"
+        ? { crossfade_ms: clampCrossfadeMs(t.crossfade_ms) }
+        : {}),
+    });
+  }
+  return Array.from(byIdx.values()).sort((a, b) => a.cut_index - b.cut_index);
+}
+
+export function getTransitionSettingForJoin(
+  transitions: CutTransitionSetting[] | null | undefined,
+  cutIndex: number,
+): CutTransitionSetting {
+  const found = transitions?.find((t) => t.cut_index === cutIndex);
+  if (found && found.mode === "audio_crossfade") {
+    return {
+      cut_index: cutIndex,
+      mode: "audio_crossfade",
+      crossfade_ms: clampCrossfadeMs(found.crossfade_ms),
+    };
+  }
+  return {
+    cut_index: cutIndex,
+    mode: "hard_cut",
+  };
+}
+
+/**
+ * Checks whether a timestamp slices inside a detected spoken word (beyond a small
+ * 35ms edge tolerance) when reliable word-level timings exist.
+ */
+export function isMidWordBoundary(
+  words: WordToken[],
+  timeSec: number,
+  edgeToleranceSec = 0.035,
+): WordToken | null {
+  for (const token of words) {
+    if (!Number.isFinite(token.s) || !Number.isFinite(token.e)) continue;
+    const dur = token.e - token.s;
+    if (dur <= edgeToleranceSec * 2) continue;
+    if (
+      timeSec > token.s + edgeToleranceSec &&
+      timeSec < token.e - edgeToleranceSec
+    ) {
+      return token;
+    }
+  }
+  return null;
+}
+
+/**
+ * Validates that segment boundaries are inside the source, in valid order (start < end),
+ * and checks whether any cut slices through a detected spoken word when word timings are reliable.
+ */
+export function validateClipSegmentsForTransitions(
+  words: WordToken[],
+  segments: ClipSegment[],
+  options?: {
+    sourceDurationSec?: number | null;
+    granularityHint?: TranscriptTimingGranularity | null;
+  },
+): ClipSegmentsValidationResult {
+  const inspection = inspectTranscriptTiming(words, options?.granularityHint);
+  const errors: string[] = [];
+  const midWordCutIndices: number[] = [];
+
+  if (!Array.isArray(segments) || segments.length === 0) {
+    return {
+      valid: false,
+      timingValid: inspection.isValid,
+      granularity: inspection.granularity,
+      errors: ["Clip must contain at least one segment."],
+      midWordCutIndices,
+    };
+  }
+
+  const maxDur =
+    typeof options?.sourceDurationSec === "number" &&
+    Number.isFinite(options.sourceDurationSec) &&
+    options.sourceDurationSec > 0
+      ? options.sourceDurationSec
+      : null;
+
+  segments.forEach((seg, idx) => {
+    if (!Number.isFinite(seg.start_sec) || !Number.isFinite(seg.end_sec)) {
+      errors.push(`Cut ${idx + 1} has non-finite timestamps.`);
+      return;
+    }
+    if (seg.start_sec < 0) {
+      errors.push(`Cut ${idx + 1} starts before 0s.`);
+    }
+    if (seg.end_sec <= seg.start_sec) {
+      errors.push(`Cut ${idx + 1} end must be after start.`);
+    }
+    if (maxDur !== null && seg.end_sec > maxDur + 0.25) {
+      errors.push(
+        `Cut ${idx + 1} ends after source duration (${maxDur.toFixed(2)}s).`,
+      );
+    }
+
+    if (inspection.isValid && inspection.granularity === "word") {
+      if (
+        isMidWordBoundary(words, seg.start_sec) ||
+        isMidWordBoundary(words, seg.end_sec)
+      ) {
+        midWordCutIndices.push(idx);
+      }
+    }
+  });
+
+  return {
+    valid: errors.length === 0,
+    timingValid: inspection.isValid,
+    granularity: inspection.granularity,
+    errors,
+    midWordCutIndices,
+  };
+}
+
+/**
+ * Computes bounds that restore a natural breath pause (up to 0.45s) at the end or start
+ * of a segment without bleeding into the adjacent spoken word.
+ * Returns null if no pause exists to restore or timing is unreliable.
+ */
+export function computeRestorePauseBounds(
+  words: WordToken[],
+  seg: ClipSegment,
+  side: "start" | "end",
+  options?: {
+    sourceDurationSec?: number | null;
+    granularityHint?: TranscriptTimingGranularity | null;
+    maxRestoreSec?: number;
+  },
+): { startSec: number; endSec: number; startMs: number; endMs: number } | null {
+  const inspection = inspectTranscriptTiming(words, options?.granularityHint);
+  if (!inspection.isValid || words.length === 0) return null;
+
+  const { startIdx, endIdx } = findWordSpanForRange(
+    words,
+    seg.start_sec,
+    seg.end_sec,
+  );
+  if (startIdx === -1 || endIdx === -1) return null;
+
+  const maxRestoreSec = Math.min(0.8, Math.max(0.15, options?.maxRestoreSec ?? 0.42));
+  const maxMediaEnd =
+    typeof options?.sourceDurationSec === "number" &&
+    Number.isFinite(options.sourceDurationSec) &&
+    options.sourceDurationSec > 0
+      ? options.sourceDurationSec
+      : words[words.length - 1]!.e + maxRestoreSec;
+
+  if (side === "end") {
+    const lastWord = words[endIdx]!;
+    const nextWord = endIdx < words.length - 1 ? words[endIdx + 1]! : null;
+    const availableUntil = nextWord
+      ? Math.max(seg.end_sec, nextWord.s - 0.03)
+      : Math.min(maxMediaEnd, lastWord.e + maxRestoreSec);
+    const targetEnd = Math.min(
+      availableUntil,
+      maxMediaEnd,
+      lastWord.e + maxRestoreSec,
+    );
+    if (targetEnd <= seg.end_sec + 0.08) {
+      return null;
+    }
+    const startSec = Number(seg.start_sec.toFixed(3));
+    const endSec = Number(targetEnd.toFixed(3));
+    return {
+      startSec,
+      endSec,
+      startMs: Math.round(startSec * 1000),
+      endMs: Math.round(endSec * 1000),
+    };
+  }
+
+  // side === "start"
+  const firstWord = words[startIdx]!;
+  const prevWord = startIdx > 0 ? words[startIdx - 1]! : null;
+  const availableFrom = prevWord
+    ? Math.min(seg.start_sec, prevWord.e + 0.03)
+    : Math.max(0, firstWord.s - maxRestoreSec);
+  const targetStart = Math.max(
+    0,
+    availableFrom,
+    firstWord.s - maxRestoreSec,
+  );
+  if (targetStart >= seg.start_sec - 0.08) {
+    return null;
+  }
+  const startSec = Number(targetStart.toFixed(3));
+  const endSec = Number(seg.end_sec.toFixed(3));
+  return {
+    startSec,
+    endSec,
+    startMs: Math.round(startSec * 1000),
+    endMs: Math.round(endSec * 1000),
+  };
+}
+
+/**
+ * Evaluates a join between two adjacent segments (`outgoingSeg` -> `incomingSeg`).
+ * Treats automatic smoothing as an advisory suggestion, never a guarantee.
+ */
+export function evaluateSegmentTransition(
+  words: WordToken[],
+  outgoingSeg: ClipSegment,
+  incomingSeg: ClipSegment,
+  cutIndex: number,
+  options?: {
+    sourceDurationSec?: number | null;
+    granularityHint?: TranscriptTimingGranularity | null;
+    contextWindowSec?: number;
+  },
+): SegmentTransitionEvaluation {
+  const inspection = inspectTranscriptTiming(words, options?.granularityHint);
+  const sourceGapSec = Number(
+    Math.abs(incomingSeg.start_sec - outgoingSeg.end_sec).toFixed(3),
+  );
+
+  if (!inspection.isValid) {
+    return {
+      cutIndex,
+      status: "unverified",
+      granularity: inspection.granularity,
+      timingValid: false,
+      timingReason:
+        inspection.reason ??
+        "Transcript timing is missing or unreliable — review this transition manually.",
+      issues: [
+        {
+          code: "unreliable_timing",
+          severity: "review",
+          label: "Transition unverified (missing/unreliable timing)",
+          detail:
+            inspection.reason ??
+            "Original cut boundaries were kept without automatic smoothing. Audition manually before exporting.",
+        },
+      ],
+      recommendedMode: "hard_cut",
+      recommendedCrossfadeMs: DEFAULT_AUDIO_CROSSFADE_MS,
+      outgoingTailText: "",
+      outgoingExcludedAfterText: "",
+      incomingExcludedBeforeText: "",
+      incomingHeadText: "",
+      sourceGapSec,
+      canRestoreOutgoingPause: false,
+    };
+  }
+
+  const contextWindowSec = options?.contextWindowSec ?? 6;
+  const outCtx = buildClipReviewContext(
+    words,
+    outgoingSeg.start_sec,
+    outgoingSeg.end_sec,
+    {
+      contextWindowSec,
+      sourceDurationSec: options?.sourceDurationSec,
+      granularityHint: inspection.granularity,
+    },
+  );
+  const inCtx = buildClipReviewContext(
+    words,
+    incomingSeg.start_sec,
+    incomingSeg.end_sec,
+    {
+      contextWindowSec,
+      sourceDurationSec: options?.sourceDurationSec,
+      granularityHint: inspection.granularity,
+    },
+  );
+
+  const outgoingTailText = outCtx.selected.words
+    .slice(-10)
+    .map((w) => w.w)
+    .join(" ");
+  const outgoingExcludedAfterText = outCtx.afterContext.words
+    .slice(0, 8)
+    .map((w) => w.w)
+    .join(" ");
+  const incomingExcludedBeforeText = inCtx.beforeContext.words
+    .slice(-8)
+    .map((w) => w.w)
+    .join(" ");
+  const incomingHeadText = inCtx.selected.words
+    .slice(0, 10)
+    .map((w) => w.w)
+    .join(" ");
+
+  const issues: TransitionIssue[] = [];
+
+  // 1. Mid-word cut check (when reliable word-level timings exist)
+  if (inspection.granularity === "word") {
+    const slicedOut = isMidWordBoundary(words, outgoingSeg.end_sec);
+    const slicedIn = isMidWordBoundary(words, incomingSeg.start_sec);
+    if (slicedOut || slicedIn) {
+      issues.push({
+        code: "mid_word_cut",
+        severity: "review",
+        label: "Cut slices inside a spoken word",
+        detail: slicedOut
+          ? `Cut ${cutIndex + 1} ends mid-word on "${slicedOut.w}".`
+          : `Cut ${cutIndex + 2} starts mid-word on "${slicedIn!.w}".`,
+        suggestedAction: slicedOut
+          ? "extend_outgoing_sentence"
+          : "extend_incoming_preceding_sentence",
+      });
+    }
+  }
+
+  // 2. Mid-sentence outgoing / incoming checks
+  if (
+    inspection.granularity === "word" &&
+    outCtx.selected.startIdx !== -1 &&
+    outCtx.selected.endIdx !== -1
+  ) {
+    const outScore = scoreBoundaryCandidate(
+      words,
+      outCtx.selected.startIdx,
+      outCtx.selected.endIdx,
+    );
+    const hasOutCutoff = outScore.penalties.some(
+      (p) =>
+        p.startsWith("end_before_thought_finished") ||
+        p.startsWith("end_on_clause_punctuation") ||
+        p.startsWith("end_dangling_") ||
+        p.startsWith("end_continues_into_next_clause") ||
+        p.startsWith("end_unresolved_setup"),
+    );
+    if (hasOutCutoff) {
+      issues.push({
+        code: "mid_sentence_out",
+        severity: "review",
+        label: `Cut ${cutIndex + 1} may end mid-sentence`,
+        detail: `Ends on "${outCtx.selected.words[outCtx.selected.words.length - 1]?.w ?? ""}" before a natural sentence pause.`,
+        suggestedAction: "extend_outgoing_sentence",
+      });
+    }
+  }
+
+  // 3. Incoming segment context & setup check
+  const inReview = evaluateClipContextReview(
+    words,
+    incomingSeg.start_sec,
+    incomingSeg.end_sec,
+    {
+      contextWindowSec: 10,
+      sourceDurationSec: options?.sourceDurationSec,
+      granularityHint: inspection.granularity,
+    },
+  );
+  const inCutoff = inReview.warnings.find((w) => w.code === "cutoff_start");
+  if (inCutoff) {
+    issues.push({
+      code: "mid_sentence_in",
+      severity: "review",
+      label: `Cut ${cutIndex + 2} may start mid-sentence`,
+      detail: inCutoff.detail,
+      suggestedAction: "extend_incoming_preceding_sentence",
+    });
+  }
+  const inMissingSetup = inReview.warnings.find(
+    (w) =>
+      w.code === "response_or_continuation_start" ||
+      w.code === "unresolved_reference" ||
+      w.code === "setup_outside_start",
+  );
+  if (inMissingSetup) {
+    issues.push({
+      code: "missing_setup_in",
+      severity: "review",
+      label: `Cut ${cutIndex + 2} may need setup context`,
+      detail: inMissingSetup.detail,
+      suggestedAction: "extend_incoming_preceding_sentence",
+    });
+  }
+
+  // 4. Repeated take check (overlapping opening words between outgoing tail & incoming head)
+  const outTailNorms = outCtx.selected.words
+    .slice(-5)
+    .map((w) => normalizeToken(w.w))
+    .filter(Boolean);
+  const inHeadNorms = inCtx.selected.words
+    .slice(0, 5)
+    .map((w) => normalizeToken(w.w))
+    .filter(Boolean);
+  if (outTailNorms.length >= 2 && inHeadNorms.length >= 2) {
+    const outPhrase = outTailNorms.slice(-3).join(" ");
+    const inPhrase = inHeadNorms.slice(0, 3).join(" ");
+    const repeatedBigram =
+      outTailNorms.slice(-2).join(" ") === inHeadNorms.slice(0, 2).join(" ");
+    if (outPhrase === inPhrase || repeatedBigram) {
+      issues.push({
+        code: "repeated_take",
+        severity: "review",
+        label: "Possible repeated take across the cut",
+        detail: `Cut ${cutIndex + 2} repeats words from the end of Cut ${cutIndex + 1}.`,
+      });
+    }
+  }
+
+  // 5. Abrupt audio / room-tone jump vs intentional topic change
+  const canRestoreOutgoingPause =
+    computeRestorePauseBounds(words, outgoingSeg, "end", {
+      sourceDurationSec: options?.sourceDurationSec,
+      granularityHint: inspection.granularity,
+    }) !== null;
+
+  const isDistantJump = sourceGapSec >= 12;
+  const hasTightOutgoingEdge =
+    outCtx.selected.endIdx !== -1 &&
+    outgoingSeg.end_sec - words[outCtx.selected.endIdx]!.e < 0.08;
+  const hasTightIncomingEdge =
+    inCtx.selected.startIdx !== -1 &&
+    words[inCtx.selected.startIdx]!.s - incomingSeg.start_sec < 0.04;
+
+  let recommendedMode: TransitionMode = "hard_cut";
+  if (isDistantJump && (hasTightOutgoingEdge || hasTightIncomingEdge)) {
+    recommendedMode = "audio_crossfade";
+    issues.push({
+      code: "abrupt_audio_jump",
+      severity: "info",
+      label: "Distant jump — short audio crossfade may smooth room tone",
+      detail: `Jumps ${Math.round(sourceGapSec)}s across the source with tight speech edges. A short 80ms audio crossfade can soften clicks without adding a video fade.`,
+      suggestedAction: "use_audio_crossfade",
+    });
+  } else if (isDistantJump && issues.length === 0) {
+    issues.push({
+      code: "topic_change",
+      severity: "info",
+      label: "Intentional topic jump",
+      detail: `Clean cut jumping ${Math.round(sourceGapSec)}s forward. Keep as a crisp hard cut unless audio tone shifts.`,
+      suggestedAction: "use_hard_cut",
+    });
+  }
+
+  const hasReviewIssue = issues.some((i) => i.severity === "review");
+  return {
+    cutIndex,
+    status: hasReviewIssue ? "review" : "clean",
+    granularity: inspection.granularity,
+    timingValid: true,
+    issues,
+    recommendedMode,
+    recommendedCrossfadeMs: DEFAULT_AUDIO_CROSSFADE_MS,
+    outgoingTailText,
+    outgoingExcludedAfterText,
+    incomingExcludedBeforeText,
+    incomingHeadText,
+    sourceGapSec,
+    canRestoreOutgoingPause,
+  };
+}

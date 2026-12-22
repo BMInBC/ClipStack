@@ -1,8 +1,11 @@
 import Groq from "groq-sdk";
 import { z } from "zod";
 import {
+  type ClipPlatformFit,
   type ClipSegment,
   type ClipViralityScore,
+  computePlatformFit,
+  getSegmentsTotalDuration,
   type LlmRemixResult,
   llmRemixResultSchema,
   normalizeClipEditData,
@@ -324,6 +327,7 @@ ${momentsListText}`;
       hook_reason: string;
       segments: ClipSegment[];
       score?: ClipViralityScore;
+      platform_fit?: ClipPlatformFit;
     }> = [];
 
     for (const clip of result.clips) {
@@ -349,6 +353,7 @@ ${momentsListText}`;
         hook_reason: clip.hook_reason,
         segments: snappedSegments,
         score: clip.score,
+        platform_fit: clip.platform_fit,
       });
     }
 
@@ -369,8 +374,23 @@ ${momentsListText}`;
         clip.hook_reason,
         clip.segments,
       );
+      const remixSnippet = clip.segments
+        .flatMap((seg) =>
+          words.filter((w) => w.e > seg.start_sec && w.s < seg.end_sec),
+        )
+        .map((w) => w.w)
+        .join(" ");
+      const platformFit = computePlatformFit({
+        durationSec: getSegmentsTotalDuration(clip.segments),
+        segmentCount: clip.segments.length,
+        title: clip.title,
+        hookReason: clip.hook_reason,
+        transcriptText: remixSnippet,
+        score: clipScore,
+        raw: clip.platform_fit,
+      });
       const editData = normalizeClipEditData({
-        raw: { score: clipScore },
+        raw: { score: clipScore, platform_fit: platformFit },
         startSec: firstSeg.start_sec,
         endSec: lastSeg.end_sec,
         segments: clip.segments,

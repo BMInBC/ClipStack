@@ -62,10 +62,17 @@ export type CaptionPresetId =
   | "bold_amber"
   | "emerald_box";
 
+export type TranscriptTimingGranularity = "word" | "segment" | "none";
+
 export interface WordToken {
   w: string;
   s: number;
   e: number;
+  startMs?: number;
+  endMs?: number;
+  speakerId?: string;
+  confidence?: number;
+  granularity?: "word" | "segment";
 }
 
 export interface BrandCaptionStyle {

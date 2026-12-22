@@ -123,7 +123,8 @@ CREATE TABLE IF NOT EXISTS transcripts (
   project_id UUID UNIQUE NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   language TEXT NOT NULL DEFAULT 'en',
   full_text TEXT NOT NULL,
-  words JSONB NOT NULL DEFAULT '[]'::jsonb
+  words JSONB NOT NULL DEFAULT '[]'::jsonb,
+  timing_granularity TEXT NOT NULL DEFAULT 'word' CHECK (timing_granularity IN ('word', 'segment', 'none'))
 );
 
 CREATE TABLE IF NOT EXISTS clips (

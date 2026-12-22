@@ -1,7 +1,9 @@
 import { NextResponse } from "next/server";
 import {
+  computePlatformFit,
   DEFAULT_BRAND_KIT,
   getPlanConfig,
+  getSegmentsTotalDuration,
   hasPlanFeature,
   normalizeClipEditData,
   normalizeClipSegments,
@@ -35,7 +37,7 @@ export async function GET(
 
     const [transcriptRes, clipsRes, kitRes] = await Promise.all([
       pool.query(
-        "SELECT id, language, full_text, words FROM transcripts WHERE project_id = $1",
+        "SELECT id, language, full_text, words, timing_granularity FROM transcripts WHERE project_id = $1",
         [id],
       ),
       pool.query(
@@ -104,8 +106,19 @@ export async function GET(
           captionPreset: clip.caption_preset,
         });
 
+        const platformFit =
+          editData.platform_fit ??
+          computePlatformFit({
+            durationSec: getSegmentsTotalDuration(segs),
+            segmentCount: segs.length,
+            title: String(clip.title ?? ""),
+            hookReason: String(clip.hook_reason ?? ""),
+            score: editData.score,
+          });
+
         const gatedEditData = {
           ...editData,
+          platform_fit: platformFit,
           score: viralityAllowed ? editData.score : null,
           packaging: packagingAllowed ? editData.packaging : null,
         };
@@ -150,6 +163,11 @@ export async function GET(
             language: transcriptRow.language,
             full_text: transcriptRow.full_text,
             words: Array.isArray(transcriptRow.words) ? transcriptRow.words : [],
+            timing_granularity:
+              transcriptRow.timing_granularity === "segment" ||
+              transcriptRow.timing_granularity === "none"
+                ? transcriptRow.timing_granularity
+                : "word",
           }
         : null,
       clips,

@@ -31,11 +31,20 @@ export async function PATCH(
     }
 
     const cleanedWords = parsed.data.words
-      .map((token) => ({
-        w: token.w.trim(),
-        s: Number(token.s.toFixed(3)),
-        e: Number(Math.max(token.s + 0.02, token.e).toFixed(3)),
-      }))
+      .map((token) => {
+        const s = Number(token.s.toFixed(3));
+        const e = Number(Math.max(s + 0.02, token.e).toFixed(3));
+        return {
+          w: token.w.trim(),
+          s,
+          e,
+          startMs: token.startMs ?? Math.round(s * 1000),
+          endMs: token.endMs ?? Math.round(e * 1000),
+          ...(token.speakerId !== undefined ? { speakerId: token.speakerId } : {}),
+          ...(token.confidence !== undefined ? { confidence: token.confidence } : {}),
+          ...(token.granularity !== undefined ? { granularity: token.granularity } : {}),
+        };
+      })
       .filter((token) => token.w.length > 0);
 
     if (cleanedWords.length === 0) {

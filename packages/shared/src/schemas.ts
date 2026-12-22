@@ -8,6 +8,11 @@ export const wordTokenSchema = z.object({
   w: z.string(),
   s: z.number().nonnegative(),
   e: z.number().nonnegative(),
+  startMs: z.number().int().nonnegative().optional(),
+  endMs: z.number().int().nonnegative().optional(),
+  speakerId: z.string().trim().max(64).optional(),
+  confidence: z.number().min(0).max(1).optional(),
+  granularity: z.enum(["word", "segment"]).optional(),
 });
 
 export const transcriptUpdateSchema = z.object({
@@ -194,6 +199,17 @@ export const clipUpdateSchema = z
     crop_config: cropConfigSchema.optional(),
     caption_preset: z.string().trim().min(1).max(64).optional(),
     style_id: z.string().trim().min(1).max(64).optional(),
+    reset_boundaries: z.boolean().optional(),
+    transitions: z
+      .array(
+        z.object({
+          cut_index: z.number().int().nonnegative().max(18),
+          mode: z.enum(["hard_cut", "audio_crossfade"]),
+          crossfade_ms: z.number().int().min(30).max(200).optional(),
+        }),
+      )
+      .max(19)
+      .optional(),
   })
   .refine(
     (data) => {
@@ -208,10 +224,44 @@ export const clipUpdateSchema = z
     { message: "end_sec / end_ms must be greater than start_sec / start_ms" },
   );
 
+export const manualClipCreateSchema = z
+  .object({
+    title: z.string().trim().min(1).max(180).optional(),
+    hook_reason: z.string().trim().max(500).optional(),
+    start_sec: z.number().nonnegative(),
+    end_sec: z.number().positive(),
+    segments: z.array(clipSegmentSchema).min(1).max(20).optional(),
+  })
+  .refine((d) => d.end_sec > d.start_sec + 0.5, {
+    message: "Clip must be at least 0.5 seconds long",
+  });
+
 export const renderRequestSchema = z
   .object({
     resolution: z.enum(["720p", "1080p", "4k"]).optional(),
     aspect_ratio: z.enum(["9:16", "1:1", "16:9"]).optional(),
+  })
+  .optional();
+
+export const targetPlatformSchema = z.enum([
+  "youtube_shorts",
+  "tiktok",
+  "instagram_reels",
+]);
+
+export const clipPlatformFitSchema = z.object({
+  best_platform: targetPlatformSchema,
+  scores: z.object({
+    youtube_shorts: z.number().min(0).max(100),
+    tiktok: z.number().min(0).max(100),
+    instagram_reels: z.number().min(0).max(100),
+  }),
+  reason: z.string().trim().min(1).max(240),
+});
+
+export const packagingRequestSchema = z
+  .object({
+    platform: targetPlatformSchema.optional(),
   })
   .optional();
 
@@ -253,6 +303,7 @@ export const llmAnalysisResultSchema = z.object({
         end_phrase: z.string().trim().max(200).optional(),
         segments: z.array(clipSegmentSchema).min(1).max(20).optional(),
         score: clipViralityScoreSchema.optional(),
+        platform_fit: clipPlatformFitSchema.optional(),
       }),
     )
     .min(1)
@@ -285,6 +336,7 @@ export const llmRemixResultSchema = z.object({
         end_sec: z.number().positive().optional(),
         segments: z.array(clipSegmentSchema).min(1).max(20).optional(),
         score: clipViralityScoreSchema.optional(),
+        platform_fit: clipPlatformFitSchema.optional(),
       }),
     )
     .min(1)

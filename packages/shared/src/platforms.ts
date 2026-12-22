@@ -1,0 +1,239 @@
+import type { ClipViralityScore } from "./timeline.js";
+
+export const TARGET_PLATFORMS = [
+  "youtube_shorts",
+  "tiktok",
+  "instagram_reels",
+] as const;
+
+export type TargetPlatform = (typeof TARGET_PLATFORMS)[number];
+
+export interface PlatformConfig {
+  id: TargetPlatform;
+  label: string;
+  shortLabel: string;
+  maxDurationSec: number;
+  idealMinSec: number;
+  idealMaxSec: number;
+  summary: string;
+  titleLabel: string;
+  captionLabel: string;
+}
+
+export const PLATFORM_CONFIGS: Record<TargetPlatform, PlatformConfig> = {
+  youtube_shorts: {
+    id: "youtube_shorts",
+    label: "YouTube Shorts",
+    shortLabel: "Shorts",
+    maxDurationSec: 60,
+    idealMinSec: 25,
+    idealMaxSec: 58,
+    summary: "Searchable insights, tutorials, and complete takeaways under 60s.",
+    titleLabel: "Shorts Title",
+    captionLabel: "Description",
+  },
+  tiktok: {
+    id: "tiktok",
+    label: "TikTok",
+    shortLabel: "TikTok",
+    maxDurationSec: 180,
+    idealMinSec: 15,
+    idealMaxSec: 45,
+    summary: "Fast-paced hooks, contrarian takes, conversational energy, and remixes.",
+    titleLabel: "Hook Line",
+    captionLabel: "Caption",
+  },
+  instagram_reels: {
+    id: "instagram_reels",
+    label: "Instagram Reels",
+    shortLabel: "Reels",
+    maxDurationSec: 90,
+    idealMinSec: 20,
+    idealMaxSec: 60,
+    summary: "Saveable frameworks, relatable advice, and share-worthy storytelling.",
+    titleLabel: "Cover Headline",
+    captionLabel: "Caption",
+  },
+};
+
+export interface ClipPlatformFit {
+  best_platform: TargetPlatform;
+  scores: Record<TargetPlatform, number>;
+  reason: string;
+}
+
+export interface PlatformPackagingVariant {
+  platform: TargetPlatform;
+  title: string;
+  caption: string;
+  cta?: string;
+  hashtags: string[];
+  updated_at: string;
+}
+
+export function isTargetPlatform(value: unknown): value is TargetPlatform {
+  return (
+    value === "youtube_shorts" ||
+    value === "tiktok" ||
+    value === "instagram_reels"
+  );
+}
+
+function clampScore(v: number): number {
+  if (!Number.isFinite(v)) return 70;
+  return Math.round(Math.min(99, Math.max(25, v)));
+}
+
+const SHORTS_KEYWORDS =
+  /\b(how to|step|steps|tutorial|guide|why|explained|lesson|tip|tips|secret|strategy|mistake|mistakes|learn|build|make|system|framework)\b/i;
+const TIKTOK_KEYWORDS =
+  /\b(unpopular|contrarian|nobody|stop|truth|hot take|crazy|insane|myth|lie|wrong|pov|wait|actually|honestly|rant|hack|secret)\b/i;
+const REELS_KEYWORDS =
+  /\b(mindset|habit|habits|life|relationship|advice|share|save|remember|growth|routine|daily|discipline|consistency|career|wealth|health|peace)\b/i;
+
+function pickBestPlatform(
+  scores: Record<TargetPlatform, number>,
+  preferred?: TargetPlatform,
+): TargetPlatform {
+  let best: TargetPlatform = preferred ?? "youtube_shorts";
+  let bestVal = scores[best];
+  for (const p of TARGET_PLATFORMS) {
+    if (scores[p] > bestVal) {
+      best = p;
+      bestVal = scores[p];
+    }
+  }
+  return best;
+}
+
+function buildFallbackReason(
+  best: TargetPlatform,
+  durationSec: number,
+  segmentCount: number,
+): string {
+  const dur = Math.round(durationSec);
+  if (best === "tiktok") {
+    return segmentCount > 1
+      ? `Fast-paced ${segmentCount}-cut remix (${dur}s) built for quick TikTok retention.`
+      : `Punchy ${dur}s hook and conversational pacing fit TikTok feeds well.`;
+  }
+  if (best === "instagram_reels") {
+    return `Saveable, share-friendly ${dur}s takeaway suited for Instagram Reels.`;
+  }
+  return dur <= 60
+    ? `Clear, self-contained ${dur}s insight fits YouTube Shorts' searchable format.`
+    : `Structured takeaway fits YouTube Shorts (trim under 60s for optimal Shorts reach).`;
+}
+
+export function computePlatformFit(input: {
+  durationSec: number;
+  segmentCount?: number;
+  title?: string;
+  hookReason?: string;
+  transcriptText?: string;
+  score?: ClipViralityScore | null;
+  raw?: Partial<ClipPlatformFit> | null;
+}): ClipPlatformFit {
+  const durationSec = Math.max(1, Number.isFinite(input.durationSec) ? input.durationSec : 30);
+  const segmentCount = Math.max(1, input.segmentCount ?? 1);
+  const combinedText = `${input.title ?? ""} ${input.hookReason ?? ""} ${input.transcriptText ?? ""}`;
+
+  // Base heuristic scores (0-100) from duration, pacing, virality subscores, and content cues
+  const baseVal = input.score ? Math.min(88, Math.max(62, input.score.value)) : 76;
+  const hookBoost = input.score ? (input.score.hook - 7.5) * 3 : 0;
+  const completeBoost = input.score ? (input.score.completeness - 7.5) * 3 : 0;
+  const payoffBoost = input.score ? (input.score.payoff - 7.5) * 3 : 0;
+
+  let shorts = baseVal + completeBoost * 1.1 + payoffBoost * 0.6;
+  let tiktok = baseVal + hookBoost * 1.3 + (segmentCount > 1 ? 6 : 0);
+  let reels = baseVal + payoffBoost * 1.0 + completeBoost * 0.5;
+
+  // Duration fitness adjustments
+  if (durationSec >= 22 && durationSec <= 58) {
+    shorts += 6;
+  } else if (durationSec > 60 && durationSec <= 75) {
+    shorts -= 10;
+  } else if (durationSec > 75) {
+    shorts -= 18;
+  } else if (durationSec < 15) {
+    shorts -= 4;
+  }
+
+  if (durationSec >= 12 && durationSec <= 45) {
+    tiktok += 6;
+  } else if (durationSec > 65) {
+    tiktok -= 5;
+  }
+
+  if (durationSec >= 20 && durationSec <= 65) {
+    reels += 5;
+  } else if (durationSec > 90) {
+    reels -= 12;
+  }
+
+  // Content signal nudges
+  if (SHORTS_KEYWORDS.test(combinedText)) shorts += 5;
+  if (TIKTOK_KEYWORDS.test(combinedText)) tiktok += 6;
+  if (REELS_KEYWORDS.test(combinedText)) reels += 5;
+
+  const heuristicScores: Record<TargetPlatform, number> = {
+    youtube_shorts: clampScore(shorts),
+    tiktok: clampScore(tiktok),
+    instagram_reels: clampScore(reels),
+  };
+
+  // Blend with LLM-provided platform_fit when present
+  const raw = input.raw;
+  if (raw && raw.scores) {
+    const blended: Record<TargetPlatform, number> = {
+      youtube_shorts: clampScore(
+        (Number.isFinite(raw.scores.youtube_shorts)
+          ? raw.scores.youtube_shorts
+          : heuristicScores.youtube_shorts) *
+          0.75 +
+          heuristicScores.youtube_shorts * 0.25,
+      ),
+      tiktok: clampScore(
+        (Number.isFinite(raw.scores.tiktok)
+          ? raw.scores.tiktok
+          : heuristicScores.tiktok) *
+          0.75 +
+          heuristicScores.tiktok * 0.25,
+      ),
+      instagram_reels: clampScore(
+        (Number.isFinite(raw.scores.instagram_reels)
+          ? raw.scores.instagram_reels
+          : heuristicScores.instagram_reels) *
+          0.75 +
+          heuristicScores.instagram_reels * 0.25,
+      ),
+    };
+
+    // Guardrail: clips over 62s shouldn't beat other platforms on Shorts unless Shorts is still dominant
+    if (durationSec > 62) {
+      blended.youtube_shorts = clampScore(Math.min(blended.youtube_shorts, 72));
+    }
+
+    const best = pickBestPlatform(
+      blended,
+      isTargetPlatform(raw.best_platform) ? raw.best_platform : undefined,
+    );
+    const reason =
+      typeof raw.reason === "string" && raw.reason.trim().length > 0
+        ? raw.reason.trim().slice(0, 240)
+        : buildFallbackReason(best, durationSec, segmentCount);
+
+    return {
+      best_platform: best,
+      scores: blended,
+      reason,
+    };
+  }
+
+  const best = pickBestPlatform(heuristicScores);
+  return {
+    best_platform: best,
+    scores: heuristicScores,
+    reason: buildFallbackReason(best, durationSec, segmentCount),
+  };
+}

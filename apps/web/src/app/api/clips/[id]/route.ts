@@ -11,6 +11,7 @@ import {
   type LayoutMode,
   normalizeClipEditData,
   normalizeClipSegments,
+  normalizeCutTransitions,
   updateClipRangeMs,
 } from "@clipstack/shared";
 import { requireAuthenticatedUser } from "@/lib/auth";
@@ -51,10 +52,14 @@ export async function PATCH(
       crop_config: { xOffsetRatio?: number; autoTrack?: boolean } | null;
       caption_preset: string;
       edit_data: Partial<ClipEditData> | null;
+      project_duration_sec: string | null;
     }>(
-      `SELECT id, project_id, title, start_sec, end_sec, segments, layout_mode, crop_config, caption_preset, edit_data
-       FROM clips
-       WHERE id = $1`,
+      `SELECT c.id, c.project_id, c.title, c.start_sec, c.end_sec, c.segments,
+              c.layout_mode, c.crop_config, c.caption_preset, c.edit_data,
+              p.duration_sec AS project_duration_sec
+       FROM clips c
+       JOIN projects p ON p.id = c.project_id
+       WHERE c.id = $1`,
       [id],
     );
 
@@ -146,8 +151,33 @@ export async function PATCH(
     let nextSegments = [...currentSegments];
     let nextStartSec = currentStartSec;
     let nextEndSec = currentEndSec;
+    const maxDurationSec =
+      current.project_duration_sec !== null
+        ? Number.parseFloat(current.project_duration_sec)
+        : null;
+    const hasMaxDuration =
+      maxDurationSec !== null && Number.isFinite(maxDurationSec) && maxDurationSec > 0;
 
-    if (updates.segments !== undefined) {
+    if (updates.reset_boundaries) {
+      const origSegs =
+        nextEditData.original_segments && nextEditData.original_segments.length > 0
+          ? nextEditData.original_segments
+          : nextEditData.segments;
+      nextSegments = origSegs.map((s) => ({
+        start_sec: Number((s.start_ms / 1000).toFixed(3)),
+        end_sec: Number((s.end_ms / 1000).toFixed(3)),
+      }));
+      nextStartSec = Math.min(...nextSegments.map((s) => s.start_sec));
+      nextEndSec = Math.max(...nextSegments.map((s) => s.end_sec));
+      nextEditData = {
+        ...nextEditData,
+        source_range: {
+          start_ms: Math.round(nextStartSec * 1000),
+          end_ms: Math.round(nextEndSec * 1000),
+        },
+        segments: origSegs.map((s) => ({ ...s })),
+      };
+    } else if (updates.segments !== undefined) {
       nextSegments = updates.segments;
       nextStartSec =
         updates.start_sec ?? Math.min(...updates.segments.map((s) => s.start_sec));
@@ -214,6 +244,29 @@ export async function PATCH(
       );
     }
 
+    // Validate all segments are within [0, sourceDurationSec] and start < end
+    for (const seg of nextSegments) {
+      if (
+        !Number.isFinite(seg.start_sec) ||
+        !Number.isFinite(seg.end_sec) ||
+        seg.start_sec < 0 ||
+        seg.end_sec <= seg.start_sec
+      ) {
+        return NextResponse.json(
+          { error: "Clip boundaries must have start < end and start >= 0." },
+          { status: 400 },
+        );
+      }
+      if (hasMaxDuration && seg.end_sec > maxDurationSec! + 0.25) {
+        return NextResponse.json(
+          {
+            error: `Clip end (${seg.end_sec.toFixed(2)}s) exceeds source video duration (${maxDurationSec!.toFixed(2)}s).`,
+          },
+          { status: 400 },
+        );
+      }
+    }
+
     const nextLayoutMode = updates.layout_mode ?? current.layout_mode;
     const nextAspect = updates.aspect_ratio ?? nextEditData.output.aspect;
     const nextResolution = updates.resolution ?? nextEditData.output.resolution;
@@ -266,6 +319,10 @@ export async function PATCH(
       captions: {
         style_id: nextCaptionPreset,
       },
+      transitions: normalizeCutTransitions(
+        updates.transitions ?? nextEditData.transitions,
+        nextSegments.length,
+      ),
     };
 
     const nextTitle = updates.title ?? current.title;

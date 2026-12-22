@@ -7,6 +7,7 @@ import { Icon } from "@iconify/react";
 import {
   type AspectRatio,
   type BrandKit,
+  buildClipReviewContext,
   canUseAspectRatio,
   canUseExportResolution,
   CAPTION_PRESETS,
@@ -14,20 +15,40 @@ import {
   type ClipEditData,
   type ClipSegment,
   type ClipStatus,
+  computeRestorePauseBounds,
+  computeSentenceExpansionBounds,
   type CropKeyframe,
+  type CutTransitionSetting,
+  DEFAULT_AUDIO_CROSSFADE_MS,
   DEFAULT_BRAND_KIT,
+  evaluateClipContextReview,
+  evaluateSegmentTransition,
+  expandToCompleteSentenceBounds,
   type ExportResolution,
+  cleanClipSilencesAndFillers,
+  findTranscriptMatches,
   getCreditsConfig,
   getPlanConfig,
   getSegmentsTotalDuration,
+  getTransitionSettingForJoin,
+  hasModifiedClipBoundaries,
   hasPlanFeature,
+  inspectTranscriptTiming,
   interpolateTrackX,
+  isFillerWord,
   type LayoutMode,
   normalizeClipSegments,
+  normalizeCutTransitions,
+  PLATFORM_CONFIGS,
   type PlanDefinition,
   type PlanTier,
   type ProjectStatus,
+  snapManualBoundaryEdit,
+  TARGET_PLATFORMS,
+  type TargetPlatform,
   type TeamRole,
+  type TranscriptTimingGranularity,
+  type TransitionMode,
   type WordToken,
 } from "@clipstack/shared";
 import { useAuth } from "@/components/AuthProvider";
@@ -39,6 +60,35 @@ import { StudioNav } from "@/components/StudioNav";
 import { formatTimecode } from "@/lib/format";
 
 const CAPTION_PREVIEW_LEAD_SEC = 0.12;
+
+const PLATFORM_UI_META: Record<
+  TargetPlatform,
+  {
+    icon: string;
+    pillClass: string;
+    activeTabClass: string;
+    scoreDotClass: string;
+  }
+> = {
+  youtube_shorts: {
+    icon: "solar:play-stream-bold",
+    pillClass: "border-red-200 bg-red-50 text-red-700",
+    activeTabClass: "bg-red-600 text-white border-red-600",
+    scoreDotClass: "bg-red-500",
+  },
+  tiktok: {
+    icon: "solar:music-note-bold",
+    pillClass: "border-[#111111]/20 bg-[#111111] text-white",
+    activeTabClass: "bg-[#111111] text-white border-[#111111]",
+    scoreDotClass: "bg-[#111111]",
+  },
+  instagram_reels: {
+    icon: "solar:camera-minimalistic-bold",
+    pillClass: "border-pink-200 bg-pink-50 text-pink-700",
+    activeTabClass: "bg-pink-600 text-white border-pink-600",
+    scoreDotClass: "bg-pink-500",
+  },
+};
 
 interface ProjectDetail {
   id: string;
@@ -97,6 +147,8 @@ interface ClipPatch {
   crop_config?: { xOffsetRatio: number; autoTrack?: boolean };
   caption_preset?: string;
   style_id?: string;
+  reset_boundaries?: boolean;
+  transitions?: CutTransitionSetting[];
 }
 
 function applyOptimisticClipPatch(clip: ClipItem, patch: ClipPatch): ClipItem {
@@ -106,7 +158,14 @@ function applyOptimisticClipPatch(clip: ClipItem, patch: ClipPatch): ClipItem {
     (s) => ({ ...s }),
   );
 
-  if (patch.segments) {
+  if (patch.reset_boundaries && clip.edit_data?.original_segments?.length) {
+    segments = clip.edit_data.original_segments.map((s) => ({
+      start_sec: Number((s.start_ms / 1000).toFixed(3)),
+      end_sec: Number((s.end_ms / 1000).toFixed(3)),
+    }));
+    startSec = Math.min(...segments.map((s) => s.start_sec));
+    endSec = Math.max(...segments.map((s) => s.end_sec));
+  } else if (patch.segments) {
     segments = patch.segments.map((s) => ({ ...s }));
     startSec = patch.start_sec ?? Math.min(...segments.map((s) => s.start_sec));
     endSec = patch.end_sec ?? Math.max(...segments.map((s) => s.end_sec));
@@ -200,6 +259,10 @@ function applyOptimisticClipPatch(clip: ClipItem, patch: ClipPatch): ClipItem {
           ...edit.captions,
           style_id: nextCaptionPreset,
         },
+        transitions: normalizeCutTransitions(
+          patch.transitions ?? edit.transitions,
+          segments.length,
+        ),
       }
     : edit;
 
@@ -276,6 +339,15 @@ export default function ProjectStudioPage() {
   const [packagingBusyClipId, setPackagingBusyClipId] = useState<string | null>(
     null,
   );
+  const [packagingPlatformByClip, setPackagingPlatformByClip] = useState<
+    Record<string, TargetPlatform>
+  >({});
+  const [copiedPackagingKey, setCopiedPackagingKey] = useState<string | null>(
+    null,
+  );
+  const [platformFilter, setPlatformFilter] = useState<"all" | TargetPlatform>(
+    "all",
+  );
   const [clipActionError, setClipActionError] = useState<
     Record<string, string>
   >({});
@@ -296,11 +368,33 @@ export default function ProjectStudioPage() {
   const [rightTab, setRightTab] = useState<"single" | "remixed">("single");
   const [currentTime, setCurrentTime] = useState(0);
   const [trimMode, setTrimMode] = useState<
-    "seek" | "set_start" | "set_end" | "add_cut" | "edit_words"
+    "seek" | "set_start" | "set_end" | "add_cut" | "edit_words" | "new_clip"
   >("seek");
+  const [transcriptSearchQuery, setTranscriptSearchQuery] = useState("");
+  const [activeSearchMatchIdx, setActiveSearchMatchIdx] = useState(0);
+  const [newClipRange, setNewClipRange] = useState<{
+    startIdx: number;
+    endIdx: number | null;
+  } | null>(null);
+  const [newClipTitle, setNewClipTitle] = useState("");
+  const [newClipTitleEdited, setNewClipTitleEdited] = useState(false);
+  const [isCreatingClip, setIsCreatingClip] = useState(false);
+  const [newClipError, setNewClipError] = useState<string | null>(null);
+  const [cleanUndoByClipId, setCleanUndoByClipId] = useState<
+    Record<string, { prevSegments: ClipSegment[]; summary: string }>
+  >({});
+  const [isCleaningClip, setIsCleaningClip] = useState(false);
   const [editingWordIdx, setEditingWordIdx] = useState<number | null>(null);
   const [editingWordText, setEditingWordText] = useState("");
   const [transcriptSaveState, setTranscriptSaveState] = useState<
+    "idle" | "saving" | "saved"
+  >("idle");
+  const [transcriptGranularity, setTranscriptGranularity] =
+    useState<TranscriptTimingGranularity>("word");
+  const [transcriptViewMode, setTranscriptViewMode] = useState<
+    "context" | "full"
+  >("context");
+  const [boundarySaveState, setBoundarySaveState] = useState<
     "idle" | "saving" | "saved"
   >("idle");
   const wordEditCancelRef = useRef(false);
@@ -352,7 +446,10 @@ export default function ProjectStudioPage() {
       }
       const data = (await res.json()) as {
         project: ProjectDetail;
-        transcript: { words: WordToken[] } | null;
+        transcript: {
+          words: WordToken[];
+          timing_granularity?: TranscriptTimingGranularity;
+        } | null;
         clips: ClipItem[];
         brandKit?: BrandKit;
         access?: StudioAccessInfo;
@@ -372,6 +469,10 @@ export default function ProjectStudioPage() {
         setStudioAccess(data.access);
       }
       setWords(data.transcript?.words ?? []);
+      setTranscriptGranularity(
+        data.transcript?.timing_granularity ??
+          (data.transcript?.words?.length ? "word" : "none"),
+      );
       const loadedClips = data.clips ?? [];
       setClips(loadedClips);
 
@@ -1087,7 +1188,19 @@ export default function ProjectStudioPage() {
       );
     }
 
+    const isBoundaryPatch =
+      patch.segments !== undefined ||
+      patch.start_sec !== undefined ||
+      patch.end_sec !== undefined ||
+      patch.start_ms !== undefined ||
+      patch.end_ms !== undefined ||
+      patch.reset_boundaries === true ||
+      patch.transitions !== undefined;
+
     setSavingClipId(clipId);
+    if (isBoundaryPatch) {
+      setBoundarySaveState("saving");
+    }
     setClipActionError((prev) => {
       const next = { ...prev };
       delete next[clipId];
@@ -1105,12 +1218,18 @@ export default function ProjectStudioPage() {
         setClips((prev) =>
           prev.map((c) => (c.id === clipId ? { ...c, ...data.clip } : c)),
         );
+        if (isBoundaryPatch) {
+          setBoundarySaveState("saved");
+        }
       } else {
         const err = (await res.json().catch(() => ({}))) as { error?: string };
         if (snapshot) {
           setClips((prev) =>
             prev.map((c) => (c.id === clipId ? snapshot : c)),
           );
+        }
+        if (isBoundaryPatch) {
+          setBoundarySaveState("idle");
         }
         if (err.error) {
           setClipActionError((prev) => ({ ...prev, [clipId]: err.error! }));
@@ -1121,6 +1240,9 @@ export default function ProjectStudioPage() {
         setClips((prev) =>
           prev.map((c) => (c.id === clipId ? snapshot : c)),
         );
+        if (isBoundaryPatch) {
+          setBoundarySaveState("idle");
+        }
         setClipActionError((prev) => ({
           ...prev,
           [clipId]: "Failed to save clip update. Please try again.",
@@ -1140,14 +1262,12 @@ export default function ProjectStudioPage() {
     const trimmed = rawText.trim();
     const existing = words[idx];
     if (!existing) return;
-    if (trimmed === existing.w) return;
+    // Never silently delete a timestamped token when correcting transcript wording
+    if (trimmed.length === 0 || trimmed === existing.w) return;
 
-    const nextWords =
-      trimmed.length === 0
-        ? words.filter((_, i) => i !== idx)
-        : words.map((token, i) =>
-            i === idx ? { ...token, w: trimmed } : token,
-          );
+    const nextWords = words.map((token, i) =>
+      i === idx ? { ...token, w: trimmed } : token,
+    );
 
     if (nextWords.length === 0) return;
 
@@ -1180,13 +1300,25 @@ export default function ProjectStudioPage() {
       Number(Math.min(rawStartSec, Math.max(0, maxMediaEnd - 1)).toFixed(3)),
     );
     const desiredEnd = Math.min(maxMediaEnd, startSec + 10);
-    const snappedEndWord = words.find((w) => w.e >= desiredEnd);
-    const fallbackWord = [...words]
-      .reverse()
-      .find((w) => w.e > startSec + 1.5 && w.e <= maxMediaEnd);
-    const rawEnd = snappedEndWord?.e ?? fallbackWord?.e ?? desiredEnd;
+    const startIdx = Math.max(
+      0,
+      words.findIndex((w) => w.e > startSec),
+    );
+    let endIdx = words.findIndex((w) => w.e >= desiredEnd);
+    if (endIdx === -1) endIdx = words.length - 1;
+    if (endIdx < startIdx) endIdx = startIdx;
+
+    // Expand to a complete sentence boundary so manual cuts never transition mid-sentence
+    const expanded =
+      words.length > 0 && timingInspection.isValid
+        ? expandToCompleteSentenceBounds(words, startIdx, endIdx, {
+            maxBackWords: 0,
+            maxForwardWords: 40,
+          })
+        : { startIdx, endIdx };
+    const rawEnd = words[expanded.endIdx]?.e ?? desiredEnd;
     const endSec = Number(
-      Math.min(maxMediaEnd, Math.max(startSec + 2.0, rawEnd)).toFixed(3),
+      Math.min(maxMediaEnd, Math.max(startSec + 2.0, rawEnd + 0.08)).toFixed(3),
     );
 
     const nextSegments = [
@@ -1220,7 +1352,269 @@ export default function ProjectStudioPage() {
     }
   };
 
+  const searchMatches = useMemo(
+    () => findTranscriptMatches(words, transcriptSearchQuery),
+    [words, transcriptSearchQuery],
+  );
+
+  const searchMatchWordSet = useMemo(() => {
+    const set = new Set<number>();
+    for (const m of searchMatches) {
+      for (let i = m.startIndex; i <= m.endIndex; i += 1) {
+        set.add(i);
+      }
+    }
+    return set;
+  }, [searchMatches]);
+
+  const activeSearchWordSet = useMemo(() => {
+    const set = new Set<number>();
+    const match = searchMatches[activeSearchMatchIdx];
+    if (!match) return set;
+    for (let i = match.startIndex; i <= match.endIndex; i += 1) {
+      set.add(i);
+    }
+    return set;
+  }, [searchMatches, activeSearchMatchIdx]);
+
+  useEffect(() => {
+    setActiveSearchMatchIdx(0);
+  }, [transcriptSearchQuery]);
+
+  const jumpToSearchMatch = useCallback(
+    (nextIdx: number) => {
+      if (searchMatches.length === 0) return;
+      const wrapped =
+        ((nextIdx % searchMatches.length) + searchMatches.length) %
+        searchMatches.length;
+      setActiveSearchMatchIdx(wrapped);
+      const match = searchMatches[wrapped]!;
+      const targetWord = words[match.startIndex];
+      if (!targetWord) return;
+
+      const container = transcriptContainerRef.current;
+      const el = container?.querySelector<HTMLElement>(
+        `[data-word-idx="${match.startIndex}"]`,
+      );
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+
+      const matchSegIdx = activeSegments.findIndex(
+        (s) =>
+          targetWord.s >= s.start_sec - 0.05 &&
+          targetWord.e <= s.end_sec + 0.05,
+      );
+      const withinActive = matchSegIdx !== -1;
+
+      if (effectivePlayerMode === "rendered") {
+        setClipBoundedMode(withinActive);
+        pendingSeekRef.current = { time: targetWord.s, autoPlay: false };
+        setPlayerMode("proxy");
+        setCurrentTime(targetWord.s);
+      } else if (getActiveVideo()) {
+        const activeVideo = getActiveVideo()!;
+        setClipBoundedMode(withinActive);
+        if (withinActive) {
+          seekProxyToSegment(matchSegIdx, targetWord.s, !activeVideo.paused);
+        } else {
+          seekingTargetRef.current = null;
+          activeVideo.currentTime = targetWord.s;
+          setCurrentTime(targetWord.s);
+        }
+      } else {
+        setCurrentTime(targetWord.s);
+      }
+    },
+    [
+      searchMatches,
+      words,
+      activeSegments,
+      effectivePlayerMode,
+      getActiveVideo,
+      seekProxyToSegment,
+    ],
+  );
+
+  const activeClipCleanPreview = useMemo(
+    () =>
+      activeClip && words.length > 0
+        ? cleanClipSilencesAndFillers(words, activeSegments)
+        : null,
+    [activeClip, words, activeSegments],
+  );
+
+  const handleCreateManualClip = async () => {
+    if (!newClipRange || newClipRange.endIdx === null || isCreatingClip) return;
+    const startWord = words[newClipRange.startIdx];
+    const endWord = words[newClipRange.endIdx];
+    if (!startWord || !endWord) return;
+
+    const startSec = Number(startWord.s.toFixed(3));
+    const endSec = Number(endWord.e.toFixed(3));
+    if (endSec - startSec < 0.6) {
+      setNewClipError("Select at least 0.6 seconds of speech for a new clip.");
+      return;
+    }
+
+    const autoTitle = words
+      .slice(newClipRange.startIdx, Math.min(newClipRange.endIdx + 1, newClipRange.startIdx + 7))
+      .map((w) => w.w)
+      .join(" ")
+      .replace(/[,.;:!?]+$/g, "")
+      .trim()
+      .slice(0, 80);
+
+    setIsCreatingClip(true);
+    setNewClipError(null);
+    try {
+      const res = await fetch(`/api/projects/${projectId}/clips`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: newClipTitle.trim() || autoTitle || "Manual Clip",
+          start_sec: startSec,
+          end_sec: endSec,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        clip?: ClipItem;
+        error?: string;
+      };
+      if (!res.ok || !data.clip) {
+        throw new Error(data.error || "Failed to create clip");
+      }
+      const created = data.clip;
+      setClips((prev) =>
+        [...prev, created].sort((a, b) => a.start_sec - b.start_sec),
+      );
+      lastSyncedClipIdRef.current = created.id;
+      setSelectedClipId(created.id);
+      setRightTab("single");
+      setClipBoundedMode(true);
+      setTrimMode("seek");
+      setNewClipRange(null);
+      setNewClipTitle("");
+      setNewClipTitleEdited(false);
+      if (effectivePlayerMode === "rendered") {
+        pendingSeekRef.current = { time: startSec, autoPlay: false };
+        setPlayerMode("proxy");
+        setCurrentTime(startSec);
+      } else {
+        seekProxyToSegment(0, startSec, false);
+      }
+    } catch (err) {
+      setNewClipError(
+        err instanceof Error ? err.message : "Failed to create clip",
+      );
+    } finally {
+      setIsCreatingClip(false);
+    }
+  };
+
+  const handleCleanActiveClip = async () => {
+    if (!activeClip || !activeClipCleanPreview?.changed || isCleaningClip) return;
+    const clipId = activeClip.id;
+    const prevSegments = activeSegments.map((s) => ({ ...s }));
+    const parts: string[] = [];
+    if (activeClipCleanPreview.removedFillers > 0) {
+      parts.push(
+        `${activeClipCleanPreview.removedFillers} filler${activeClipCleanPreview.removedFillers === 1 ? "" : "s"}`,
+      );
+    }
+    if (activeClipCleanPreview.removedPauses > 0) {
+      parts.push(
+        `${activeClipCleanPreview.removedPauses} pause${activeClipCleanPreview.removedPauses === 1 ? "" : "s"}`,
+      );
+    }
+    const summary = `Removed ${parts.join(" & ")} (-${activeClipCleanPreview.removedSec.toFixed(1)}s) · 0 credits`;
+
+    setIsCleaningClip(true);
+    try {
+      setCleanUndoByClipId((prev) => ({
+        ...prev,
+        [clipId]: { prevSegments, summary },
+      }));
+      if (activeClipCleanPreview.segments.length > 1) {
+        setRightTab("remixed");
+      }
+      await patchClip(clipId, { segments: activeClipCleanPreview.segments });
+      const firstStart = activeClipCleanPreview.segments[0]?.start_sec;
+      if (firstStart !== undefined) {
+        seekProxyToSegment(0, firstStart, false);
+      }
+    } finally {
+      setIsCleaningClip(false);
+    }
+  };
+
+  const handleUndoCleanClip = async (clipId: string) => {
+    const entry = cleanUndoByClipId[clipId];
+    if (!entry || isCleaningClip) return;
+    setIsCleaningClip(true);
+    try {
+      setRightTab(entry.prevSegments.length > 1 ? "remixed" : "single");
+      await patchClip(clipId, { segments: entry.prevSegments });
+      setCleanUndoByClipId((prev) => {
+        const next = { ...prev };
+        delete next[clipId];
+        return next;
+      });
+      const firstStart = entry.prevSegments[0]?.start_sec;
+      if (firstStart !== undefined) {
+        seekProxyToSegment(0, firstStart, false);
+      }
+    } finally {
+      setIsCleaningClip(false);
+    }
+  };
+
   const handleWordClick = (token: WordToken, idx: number) => {
+    if (trimMode === "new_clip") {
+      if (newClipRange === null || newClipRange.endIdx !== null) {
+        setNewClipRange({ startIdx: idx, endIdx: null });
+        setNewClipError(null);
+        setNewClipTitle("");
+        setNewClipTitleEdited(false);
+        return;
+      }
+      const lo = Math.min(newClipRange.startIdx, idx);
+      const hi = Math.max(newClipRange.startIdx, idx);
+      const startWord = words[lo];
+      const endWord = words[hi];
+      if (!startWord || !endWord) return;
+      if (endWord.e - startWord.s < 0.6) {
+        setNewClipError("Selection is too short. Pick an ending word at least 0.6s away.");
+        return;
+      }
+      setNewClipError(null);
+      setNewClipRange({ startIdx: lo, endIdx: hi });
+      if (!newClipTitleEdited) {
+        const suggested = words
+          .slice(lo, Math.min(hi + 1, lo + 7))
+          .map((w) => w.w)
+          .join(" ")
+          .replace(/[,.;:!?]+$/g, "")
+          .trim()
+          .slice(0, 80);
+        setNewClipTitle(suggested);
+      }
+      if (effectivePlayerMode === "rendered") {
+        setClipBoundedMode(false);
+        pendingSeekRef.current = { time: startWord.s, autoPlay: false };
+        setPlayerMode("proxy");
+        setCurrentTime(startWord.s);
+      } else if (getActiveVideo()) {
+        setClipBoundedMode(false);
+        seekingTargetRef.current = null;
+        getActiveVideo()!.currentTime = startWord.s;
+        setCurrentTime(startWord.s);
+      } else {
+        setCurrentTime(startWord.s);
+      }
+      return;
+    }
+
     if (trimMode === "edit_words") {
       wordEditCancelRef.current = false;
       setEditingWordIdx(idx);
@@ -1268,19 +1662,36 @@ export default function ProjectStudioPage() {
     const targetSeg = activeSegments[targetCutIdx]!;
 
     if (trimMode === "set_start") {
-      if (token.s < targetSeg.end_sec - 0.5) {
-        const nextSegs = activeSegments.map((s, sIdx) =>
-          sIdx === targetCutIdx ? { ...s, start_sec: token.s } : s,
-        );
-        void patchClip(activeClip.id, { segments: nextSegs });
+      if (timingInspection.isValid && token.s < targetSeg.end_sec - 0.5) {
+        const snapped = snapManualBoundaryEdit(words, token.s, targetSeg.end_sec, {
+          sourceDurationSec: project?.duration_sec,
+          granularityHint: transcriptGranularity,
+        });
+        if (snapped && snapped.endSec > snapped.startSec + 0.4) {
+          const nextSegs = activeSegments.map((s, sIdx) =>
+            sIdx === targetCutIdx
+              ? { start_sec: snapped.startSec, end_sec: snapped.endSec }
+              : s,
+          );
+          void patchClip(activeClip.id, { segments: nextSegs });
+          seekProxyToSegment(targetCutIdx, snapped.startSec, false);
+        }
       }
       setTrimMode("seek");
     } else if (trimMode === "set_end") {
-      if (token.e > targetSeg.start_sec + 0.5) {
-        const nextSegs = activeSegments.map((s, sIdx) =>
-          sIdx === targetCutIdx ? { ...s, end_sec: token.e } : s,
-        );
-        void patchClip(activeClip.id, { segments: nextSegs });
+      if (timingInspection.isValid && token.e > targetSeg.start_sec + 0.5) {
+        const snapped = snapManualBoundaryEdit(words, targetSeg.start_sec, token.e, {
+          sourceDurationSec: project?.duration_sec,
+          granularityHint: transcriptGranularity,
+        });
+        if (snapped && snapped.endSec > snapped.startSec + 0.4) {
+          const nextSegs = activeSegments.map((s, sIdx) =>
+            sIdx === targetCutIdx
+              ? { start_sec: snapped.startSec, end_sec: snapped.endSec }
+              : s,
+          );
+          void patchClip(activeClip.id, { segments: nextSegs });
+        }
       }
       setTrimMode("seek");
     }
@@ -1289,7 +1700,7 @@ export default function ProjectStudioPage() {
   const handleDropTranscriptHandle = (token: WordToken) => {
     const mode = dragHandleMode;
     setDragHandleMode(null);
-    if (!mode || !activeClip || activeSegments.length === 0) return;
+    if (!mode || !activeClip || activeSegments.length === 0 || !timingInspection.isValid) return;
 
     const targetCutIdx = Math.min(
       Math.max(0, activeCutIndex),
@@ -1297,21 +1708,174 @@ export default function ProjectStudioPage() {
     );
     const targetSeg = activeSegments[targetCutIdx]!;
     if (mode === "start" && token.s < targetSeg.end_sec - 0.5) {
-      void patchClip(activeClip.id, {
-        start_ms: Math.round(token.s * 1000),
-        end_ms: Math.round(targetSeg.end_sec * 1000),
-        segment_index: targetCutIdx,
+      const snapped = snapManualBoundaryEdit(words, token.s, targetSeg.end_sec, {
+        sourceDurationSec: project?.duration_sec,
+        granularityHint: transcriptGranularity,
       });
+      if (snapped) {
+        void patchClip(activeClip.id, {
+          start_ms: snapped.startMs,
+          end_ms: snapped.endMs,
+          segment_index: targetCutIdx,
+        });
+        seekProxyToSegment(targetCutIdx, snapped.startSec, false);
+      }
     } else if (mode === "end" && token.e > targetSeg.start_sec + 0.5) {
-      void patchClip(activeClip.id, {
-        start_ms: Math.round(targetSeg.start_sec * 1000),
-        end_ms: Math.round(token.e * 1000),
-        segment_index: targetCutIdx,
+      const snapped = snapManualBoundaryEdit(words, targetSeg.start_sec, token.e, {
+        sourceDurationSec: project?.duration_sec,
+        granularityHint: transcriptGranularity,
       });
+      if (snapped) {
+        void patchClip(activeClip.id, {
+          start_ms: snapped.startMs,
+          end_ms: snapped.endMs,
+          segment_index: targetCutIdx,
+        });
+      }
     }
   };
 
-  const handleGeneratePackaging = async (clipId: string) => {
+  const handleExpandSentence = (direction: "preceding" | "following") => {
+    if (!activeClip || activeSegments.length === 0 || !timingInspection.isValid) return;
+    const targetCutIdx = Math.min(
+      Math.max(0, activeCutIndex),
+      activeSegments.length - 1,
+    );
+    const targetSeg = activeSegments[targetCutIdx]!;
+    const expanded = computeSentenceExpansionBounds(
+      words,
+      targetSeg.start_sec,
+      targetSeg.end_sec,
+      direction,
+      {
+        sourceDurationSec: project?.duration_sec,
+        granularityHint: transcriptGranularity,
+      },
+    );
+    if (!expanded) return;
+    const nextSegs = activeSegments.map((s, sIdx) =>
+      sIdx === targetCutIdx
+        ? { start_sec: expanded.startSec, end_sec: expanded.endSec }
+        : s,
+    );
+    void patchClip(activeClip.id, { segments: nextSegs });
+    if (direction === "preceding") {
+      seekProxyToSegment(targetCutIdx, expanded.startSec, false);
+    } else {
+      seekProxyToSegment(
+        targetCutIdx,
+        Math.max(expanded.startSec, expanded.endSec - 3),
+        false,
+      );
+    }
+  };
+
+  const handleResetBoundaries = () => {
+    if (!activeClip) return;
+    void patchClip(activeClip.id, { reset_boundaries: true });
+    const origStartMs = activeClip.edit_data?.original_segments?.[0]?.start_ms;
+    if (origStartMs !== undefined) {
+      seekProxyToSegment(0, origStartMs / 1000, false);
+    }
+  };
+
+  const handleSetTransitionMode = (cutIndex: number, mode: TransitionMode) => {
+    if (!activeClip || activeSegments.length < 2) return;
+    const existing = normalizeCutTransitions(
+      activeClip.edit_data?.transitions,
+      activeSegments.length,
+    ).filter((t) => t.cut_index !== cutIndex);
+    const updatedEntry: CutTransitionSetting =
+      mode === "audio_crossfade"
+        ? {
+            cut_index: cutIndex,
+            mode: "audio_crossfade",
+            crossfade_ms: DEFAULT_AUDIO_CROSSFADE_MS,
+          }
+        : { cut_index: cutIndex, mode: "hard_cut" };
+    const next: CutTransitionSetting[] = [...existing, updatedEntry].sort(
+      (a, b) => a.cut_index - b.cut_index,
+    );
+    void patchClip(activeClip.id, { transitions: next });
+  };
+
+  const handleAuditionTransition = (cutIndex: number) => {
+    if (!activeClip || cutIndex < 0 || cutIndex >= activeSegments.length - 1) {
+      return;
+    }
+    const outSeg = activeSegments[cutIndex]!;
+    const previewStart = Math.max(
+      outSeg.start_sec,
+      Number((outSeg.end_sec - 2.5).toFixed(3)),
+    );
+    setClipBoundedMode(true);
+    if (effectivePlayerMode === "rendered") {
+      pendingSeekRef.current = { time: previewStart, autoPlay: true };
+      setPlayerMode("proxy");
+      setCurrentTime(previewStart);
+      return;
+    }
+    const video = getActiveVideo();
+    if (video) {
+      video.playbackRate = 1;
+    }
+    seekProxyToSegment(cutIndex, previewStart, true);
+  };
+
+  const handleRestoreOutgoingPause = (cutIndex: number) => {
+    if (!activeClip || !timingInspection.isValid) return;
+    const targetSeg = activeSegments[cutIndex];
+    if (!targetSeg) return;
+    const restored = computeRestorePauseBounds(words, targetSeg, "end", {
+      sourceDurationSec: project?.duration_sec,
+      granularityHint: transcriptGranularity,
+    });
+    if (!restored) return;
+    const nextSegs = activeSegments.map((s, idx) =>
+      idx === cutIndex
+        ? { start_sec: restored.startSec, end_sec: restored.endSec }
+        : s,
+    );
+    void patchClip(activeClip.id, { segments: nextSegs });
+  };
+
+  const handleExpandSentenceForCut = (
+    cutIndex: number,
+    direction: "preceding" | "following",
+  ) => {
+    if (!activeClip || !timingInspection.isValid) return;
+    const targetSeg = activeSegments[cutIndex];
+    if (!targetSeg) return;
+    const expanded = computeSentenceExpansionBounds(
+      words,
+      targetSeg.start_sec,
+      targetSeg.end_sec,
+      direction,
+      {
+        sourceDurationSec: project?.duration_sec,
+        granularityHint: transcriptGranularity,
+      },
+    );
+    if (!expanded) return;
+    const nextSegs = activeSegments.map((s, idx) =>
+      idx === cutIndex
+        ? { start_sec: expanded.startSec, end_sec: expanded.endSec }
+        : s,
+    );
+    void patchClip(activeClip.id, { segments: nextSegs });
+    seekProxyToSegment(
+      cutIndex,
+      direction === "preceding"
+        ? expanded.startSec
+        : Math.max(expanded.startSec, expanded.endSec - 2.5),
+      false,
+    );
+  };
+
+  const handleGeneratePackaging = async (
+    clipId: string,
+    platform?: TargetPlatform,
+  ) => {
     setPackagingBusyClipId(clipId);
     setClipActionError((prev) => {
       const next = { ...prev };
@@ -1321,13 +1885,22 @@ export default function ProjectStudioPage() {
     try {
       const res = await fetch(`/api/clips/${clipId}/packaging`, {
         method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(platform ? { platform } : {}),
       });
       const data = (await res.json()) as {
+        platform?: TargetPlatform;
         packaging?: ClipEditData["packaging"];
         error?: string;
       };
       if (!res.ok || !data.packaging) {
         throw new Error(data.error || "Failed to generate packaging");
+      }
+      if (data.platform) {
+        setPackagingPlatformByClip((prev) => ({
+          ...prev,
+          [clipId]: data.platform!,
+        }));
       }
       setClips((prev) =>
         prev.map((c) =>
@@ -1349,6 +1922,18 @@ export default function ProjectStudioPage() {
       }));
     } finally {
       setPackagingBusyClipId(null);
+    }
+  };
+
+  const handleCopyPackaging = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedPackagingKey(key);
+      window.setTimeout(() => {
+        setCopiedPackagingKey((prev) => (prev === key ? null : prev));
+      }, 1800);
+    } catch {
+      // ignore clipboard failures in restricted contexts
     }
   };
 
@@ -1465,6 +2050,116 @@ export default function ProjectStudioPage() {
     }
     return nearestPastIdx !== -1 ? nearestPastIdx : 0;
   }, [activeSegments, currentTime]);
+
+  const timingInspection = useMemo(
+    () => inspectTranscriptTiming(words, transcriptGranularity),
+    [words, transcriptGranularity],
+  );
+
+  const activeCutSegment = activeSegments[activeCutIndex] ?? null;
+
+  const activeReviewContext = useMemo(() => {
+    if (!activeCutSegment || words.length === 0) return null;
+    return buildClipReviewContext(
+      words,
+      activeCutSegment.start_sec,
+      activeCutSegment.end_sec,
+      {
+        contextWindowSec: 10,
+        sourceDurationSec: project?.duration_sec,
+        granularityHint: transcriptGranularity,
+      },
+    );
+  }, [activeCutSegment, words, project?.duration_sec, transcriptGranularity]);
+
+  const activeContextReview = useMemo(() => {
+    if (!activeCutSegment) return null;
+    return evaluateClipContextReview(
+      words,
+      activeCutSegment.start_sec,
+      activeCutSegment.end_sec,
+      {
+        contextWindowSec: 10,
+        sourceDurationSec: project?.duration_sec,
+        granularityHint: transcriptGranularity,
+      },
+    );
+  }, [activeCutSegment, words, project?.duration_sec, transcriptGranularity]);
+
+  const canExpandPreceding = useMemo(() => {
+    if (!activeCutSegment || !timingInspection.isValid) return false;
+    return (
+      computeSentenceExpansionBounds(
+        words,
+        activeCutSegment.start_sec,
+        activeCutSegment.end_sec,
+        "preceding",
+        {
+          sourceDurationSec: project?.duration_sec,
+          granularityHint: transcriptGranularity,
+        },
+      ) !== null
+    );
+  }, [
+    activeCutSegment,
+    timingInspection.isValid,
+    words,
+    project?.duration_sec,
+    transcriptGranularity,
+  ]);
+
+  const canExpandFollowing = useMemo(() => {
+    if (!activeCutSegment || !timingInspection.isValid) return false;
+    return (
+      computeSentenceExpansionBounds(
+        words,
+        activeCutSegment.start_sec,
+        activeCutSegment.end_sec,
+        "following",
+        {
+          sourceDurationSec: project?.duration_sec,
+          granularityHint: transcriptGranularity,
+        },
+      ) !== null
+    );
+  }, [
+    activeCutSegment,
+    timingInspection.isValid,
+    words,
+    project?.duration_sec,
+    transcriptGranularity,
+  ]);
+
+  const activeClipHasModifiedBounds = useMemo(
+    () => hasModifiedClipBoundaries(activeClip?.edit_data),
+    [activeClip?.edit_data],
+  );
+
+  const activeTransitions = useMemo(() => {
+    if (!activeClip || activeSegments.length < 2) return [];
+    const results = [];
+    for (let i = 0; i < activeSegments.length - 1; i++) {
+      results.push(
+        evaluateSegmentTransition(
+          words,
+          activeSegments[i]!,
+          activeSegments[i + 1]!,
+          i,
+          {
+            sourceDurationSec: project?.duration_sec,
+            granularityHint: transcriptGranularity,
+          },
+        ),
+      );
+    }
+    return results;
+  }, [
+    activeClip,
+    activeSegments,
+    words,
+    project?.duration_sec,
+    transcriptGranularity,
+  ]);
 
   const activeSegmentCaptionLines = useMemo(() => {
     if (!activeClip || activeSegments.length === 0 || words.length === 0) {
@@ -2433,15 +3128,38 @@ export default function ProjectStudioPage() {
                     <div>
                       <div className="flex flex-wrap items-center gap-2">
                         <h2 className="font-geist text-base font-semibold text-[#111111]">
-                          Word-Synced Transcript Trimmer
+                          Transcript Editor
                         </h2>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                            timingInspection.isValid
+                              ? "bg-[#ececea] text-[#6f6f6d]"
+                              : "bg-amber-100 text-amber-900"
+                          }`}
+                        >
+                          {timingInspection.granularity === "word"
+                            ? "Word sync"
+                            : timingInspection.granularity === "segment"
+                              ? "Sentence sync"
+                              : "Sync unavailable"}
+                        </span>
                         {transcriptSaveState === "saving" && (
                           <span className="rounded-full bg-[#ececea] px-2 py-0.5 text-[10px] font-medium text-[#111111]">
-                            Saving transcript...
+                            Saving text...
                           </span>
                         )}
                         {transcriptSaveState === "saved" && (
                           <span className="rounded-full bg-[#ececea] px-2 py-0.5 text-[10px] font-medium text-[#111111]">
+                            Text saved
+                          </span>
+                        )}
+                        {boundarySaveState === "saving" && (
+                          <span className="rounded-full bg-[#fdeae7] px-2 py-0.5 text-[10px] font-medium text-[#d93a2a]">
+                            Saving...
+                          </span>
+                        )}
+                        {boundarySaveState === "saved" && (
+                          <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-800">
                             Saved
                           </span>
                         )}
@@ -2456,11 +3174,11 @@ export default function ProjectStudioPage() {
                           )}
                       </div>
                       <p className="text-xs text-[#6f6f6d]">
-                        Click words to jump playback, drag the{" "}
+                        Click any word to jump, drag{" "}
                         <span className="font-semibold text-[#111111]">
                           [ Start / End ]
                         </span>{" "}
-                        handles to trim `start_ms`/`end_ms`, add a cut, or fix typos
+                        to trim, add a cut, or fix typos
                       </p>
                     </div>
 
@@ -2482,11 +3200,12 @@ export default function ProjectStudioPage() {
                         </button>
                         <button
                           type="button"
+                          disabled={!timingInspection.isValid}
                           onClick={() => {
                             setEditingWordIdx(null);
                             setTrimMode("set_start");
                           }}
-                          className={`font-geist rounded-full px-3 py-1 text-xs font-medium transition ${
+                          className={`font-geist rounded-full px-3 py-1 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
                             trimMode === "set_start"
                               ? "bg-[#111111] text-white"
                               : "text-[#6f6f6d] hover:text-[#111111]"
@@ -2496,11 +3215,12 @@ export default function ProjectStudioPage() {
                         </button>
                         <button
                           type="button"
+                          disabled={!timingInspection.isValid}
                           onClick={() => {
                             setEditingWordIdx(null);
                             setTrimMode("set_end");
                           }}
-                          className={`font-geist rounded-full px-3 py-1 text-xs font-medium transition ${
+                          className={`font-geist rounded-full px-3 py-1 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
                             trimMode === "set_end"
                               ? "bg-[#111111] text-white"
                               : "text-[#6f6f6d] hover:text-[#111111]"
@@ -2540,6 +3260,278 @@ export default function ProjectStudioPage() {
                     )}
                   </div>
 
+                  {words.length > 0 && (
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 pb-3 hairline-b">
+                      <div className="flex min-w-[220px] flex-1 items-center gap-1.5 rounded-full border border-[#deded9] bg-white px-3 py-1.5 focus-within:border-[#111111]">
+                        <Icon
+                          icon="solar:magnifer-linear"
+                          className="h-3.5 w-3.5 shrink-0 text-[#9a9a98]"
+                        />
+                        <input
+                          type="text"
+                          value={transcriptSearchQuery}
+                          onChange={(e) =>
+                            setTranscriptSearchQuery(e.target.value)
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && searchMatches.length > 0) {
+                              e.preventDefault();
+                              jumpToSearchMatch(
+                                e.shiftKey
+                                  ? activeSearchMatchIdx - 1
+                                  : activeSearchMatchIdx + 1,
+                              );
+                            } else if (e.key === "Escape") {
+                              setTranscriptSearchQuery("");
+                            }
+                          }}
+                          placeholder="Search transcript or quote..."
+                          aria-label="Search transcript or quote"
+                          className="w-full bg-transparent text-xs text-[#111111] placeholder:text-[#9a9a98] focus:outline-none"
+                        />
+                        {transcriptSearchQuery.trim().length > 0 && (
+                          <div className="flex shrink-0 items-center gap-1">
+                            <span className="font-mono-tech text-[10px] text-[#6f6f6d]">
+                              {searchMatches.length === 0
+                                ? "0 / 0"
+                                : `${Math.min(activeSearchMatchIdx + 1, searchMatches.length)} / ${searchMatches.length}`}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={searchMatches.length === 0}
+                              onClick={() =>
+                                jumpToSearchMatch(activeSearchMatchIdx - 1)
+                              }
+                              title="Previous match (Shift+Enter)"
+                              aria-label="Previous match"
+                              className="rounded-full p-0.5 text-[#6f6f6d] hover:bg-[#ececea] hover:text-[#111111] disabled:opacity-35"
+                            >
+                              <Icon
+                                icon="solar:alt-arrow-up-linear"
+                                className="h-3 w-3"
+                              />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={searchMatches.length === 0}
+                              onClick={() =>
+                                jumpToSearchMatch(activeSearchMatchIdx + 1)
+                              }
+                              title="Next match (Enter)"
+                              aria-label="Next match"
+                              className="rounded-full p-0.5 text-[#6f6f6d] hover:bg-[#ececea] hover:text-[#111111] disabled:opacity-35"
+                            >
+                              <Icon
+                                icon="solar:alt-arrow-down-linear"
+                                className="h-3 w-3"
+                              />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setTranscriptSearchQuery("")}
+                              title="Clear search"
+                              aria-label="Clear search"
+                              className="rounded-full p-0.5 text-[#9a9a98] hover:bg-[#ececea] hover:text-[#111111]"
+                            >
+                              <Icon
+                                icon="solar:close-circle-linear"
+                                className="h-3.5 w-3.5"
+                              />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingWordIdx(null);
+                            if (trimMode === "new_clip") {
+                              setTrimMode("seek");
+                              setNewClipRange(null);
+                              setNewClipTitle("");
+                              setNewClipTitleEdited(false);
+                              setNewClipError(null);
+                            } else {
+                              setTrimMode("new_clip");
+                              setNewClipRange(null);
+                              setNewClipTitle("");
+                              setNewClipTitleEdited(false);
+                              setNewClipError(null);
+                            }
+                          }}
+                          className={`font-geist inline-flex items-center gap-1 rounded-full border px-3 py-1.5 text-xs font-semibold transition ${
+                            trimMode === "new_clip"
+                              ? "border-[#111111] bg-[#111111] text-white"
+                              : "border-[#deded9] bg-white text-[#111111] hover:border-[#111111] hover:bg-[#ececea]"
+                          }`}
+                        >
+                          <Icon
+                            icon="solar:scissors-square-linear"
+                            className="h-3.5 w-3.5"
+                          />
+                          + New Clip
+                        </button>
+
+                        {activeClip && (
+                          <button
+                            type="button"
+                            disabled={
+                              !activeClipCleanPreview?.changed || isCleaningClip
+                            }
+                            onClick={() => void handleCleanActiveClip()}
+                            title={
+                              activeClipCleanPreview?.changed
+                                ? `Remove ${activeClipCleanPreview.removedFillers} filler${activeClipCleanPreview.removedFillers === 1 ? "" : "s"} & ${activeClipCleanPreview.removedPauses} pause${activeClipCleanPreview.removedPauses === 1 ? "" : "s"} (-${activeClipCleanPreview.removedSec.toFixed(1)}s) · 0 credits`
+                                : "No filler words or long pauses (>0.7s) found in this clip"
+                            }
+                            className={`font-geist inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition ${
+                              activeClipCleanPreview?.changed
+                                ? "border-[#f2503f] bg-[#fdeae7] text-[#111111] hover:bg-[#f2503f] hover:text-white"
+                                : "cursor-not-allowed border-[#deded9] bg-[#f7f7f5] text-[#9a9a98]"
+                            }`}
+                          >
+                            <Icon
+                              icon="solar:magic-stick-3-linear"
+                              className="h-3.5 w-3.5"
+                            />
+                            {isCleaningClip
+                              ? "Cleaning..."
+                              : activeClipCleanPreview?.changed
+                                ? "Clean Pauses & Fillers"
+                                : "Clean (none found)"}
+                            {activeClipCleanPreview?.changed && !isCleaningClip && (
+                              <span className="font-mono-tech rounded-full bg-white/90 px-1.5 py-0.5 text-[10px] font-bold text-[#d93a2a]">
+                                -{activeClipCleanPreview.removedSec.toFixed(1)}s
+                              </span>
+                            )}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {trimMode === "new_clip" && words.length > 0 && (
+                    <div className="mt-3 space-y-2 rounded-xl border border-[#f2503f]/40 bg-[#fdeae7]/70 px-3.5 py-2.5 text-xs text-[#111111]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-medium">
+                          {newClipRange === null
+                            ? "Click the first word of the passage you want to clip."
+                            : newClipRange.endIdx === null
+                              ? `Start at ${formatTimecode(words[newClipRange.startIdx]!.s)} — now click the last word.`
+                              : `Selected ${formatTimecode(words[newClipRange.startIdx]!.s)} – ${formatTimecode(words[newClipRange.endIdx]!.e)} (${Math.max(1, Math.round(words[newClipRange.endIdx]!.e - words[newClipRange.startIdx]!.s))}s)`}
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          {newClipRange !== null && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setNewClipRange(null);
+                                setNewClipTitle("");
+                                setNewClipTitleEdited(false);
+                                setNewClipError(null);
+                              }}
+                              className="rounded-full border border-[#deded9] bg-white px-2.5 py-1 text-[11px] font-medium text-[#6f6f6d] hover:text-[#111111]"
+                            >
+                              Reset
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTrimMode("seek");
+                              setNewClipRange(null);
+                              setNewClipTitle("");
+                              setNewClipTitleEdited(false);
+                              setNewClipError(null);
+                            }}
+                            className="rounded-full border border-[#deded9] bg-white px-2.5 py-1 text-[11px] font-medium text-[#6f6f6d] hover:text-[#111111]"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+
+                      {newClipRange?.endIdx !== null &&
+                        newClipRange !== null && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <input
+                              type="text"
+                              value={newClipTitle}
+                              onChange={(e) => {
+                                setNewClipTitle(e.target.value);
+                                setNewClipTitleEdited(true);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  void handleCreateManualClip();
+                                }
+                              }}
+                              placeholder="Clip title (optional)"
+                              className="min-w-[200px] flex-1 rounded-full border border-[#deded9] bg-white px-3 py-1.5 text-xs text-[#111111] focus:border-[#111111] focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              disabled={isCreatingClip}
+                              onClick={() => void handleCreateManualClip()}
+                              className="font-geist rounded-full bg-[#111111] px-3.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#f2503f] disabled:opacity-50"
+                            >
+                              {isCreatingClip
+                                ? "Creating..."
+                                : "Create Clip (0 cr)"}
+                            </button>
+                          </div>
+                        )}
+
+                      {newClipError && (
+                        <p className="text-[11px] font-medium text-red-700">
+                          {newClipError}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {activeClip && cleanUndoByClipId[activeClip.id] && (
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs text-emerald-950">
+                      <span className="inline-flex items-center gap-1.5 font-medium">
+                        <Icon
+                          icon="solar:check-circle-bold"
+                          className="h-4 w-4 text-emerald-600"
+                        />
+                        {cleanUndoByClipId[activeClip.id]!.summary}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={isCleaningClip}
+                          onClick={() =>
+                            void handleUndoCleanClip(activeClip.id)
+                          }
+                          className="font-geist rounded-full border border-emerald-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50"
+                        >
+                          Undo Clean
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCleanUndoByClipId((prev) => {
+                              const next = { ...prev };
+                              delete next[activeClip.id];
+                              return next;
+                            })
+                          }
+                          title="Dismiss"
+                          aria-label="Dismiss cleanup notice"
+                          className="rounded-full p-0.5 text-emerald-700 hover:bg-emerald-100"
+                        >
+                          ×
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   {trimMode === "add_cut" && activeClip && (
                     <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#e3d5d2] bg-[#ececea] px-3.5 py-2 text-xs text-[#111111]">
                       <span>
@@ -2565,10 +3557,110 @@ export default function ProjectStudioPage() {
                     </div>
                   )}
 
+                  {!timingInspection.isValid && words.length > 0 && (
+                    <div className="mt-3 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950">
+                      <span className="font-semibold">Trimming disabled:</span>{" "}
+                      {timingInspection.reason ?? "Transcript timing is missing or unavailable."}
+                    </div>
+                  )}
+
+                  {activeClip && words.length > 0 && timingInspection.isValid && (
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#deded9] bg-[#f8f8f6] px-3 py-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={!canExpandPreceding}
+                          onClick={() => handleExpandSentence("preceding")}
+                          title="Include the previous sentence"
+                          className="font-geist inline-flex items-center gap-1 rounded-full border border-[#deded9] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#111111] transition hover:border-[#111111] hover:bg-[#ececea] disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          + Previous sentence
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!canExpandFollowing}
+                          onClick={() => handleExpandSentence("following")}
+                          title="Include the next sentence"
+                          className="font-geist inline-flex items-center gap-1 rounded-full border border-[#deded9] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#111111] transition hover:border-[#111111] hover:bg-[#ececea] disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          + Next sentence
+                        </button>
+                        {activeClipHasModifiedBounds && (
+                          <button
+                            type="button"
+                            onClick={handleResetBoundaries}
+                            title="Restore the original clip start and end"
+                            className="font-geist inline-flex items-center gap-1 rounded-full border border-[#e3d5d2] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#6f6f6d] transition hover:border-[#111111] hover:text-[#111111]"
+                          >
+                            Reset
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1 rounded-full border border-[#deded9] bg-[#ececea] p-0.5 text-[10px]">
+                        <button
+                          type="button"
+                          onClick={() => setTranscriptViewMode("context")}
+                          className={`rounded-full px-2.5 py-0.5 font-semibold transition ${
+                            transcriptViewMode === "context"
+                              ? "bg-[#111111] text-white"
+                              : "text-[#6f6f6d] hover:text-[#111111]"
+                          }`}
+                        >
+                          Around Clip (±10s)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setTranscriptViewMode("full")}
+                          className={`rounded-full px-2.5 py-0.5 font-semibold transition ${
+                            transcriptViewMode === "full"
+                              ? "bg-[#111111] text-white"
+                              : "text-[#6f6f6d] hover:text-[#111111]"
+                          }`}
+                        >
+                          Full Transcript
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {activeClip && activeContextReview?.needsReview && (
+                    <div className="mt-3 rounded-xl border border-amber-300/80 bg-amber-50/90 px-3.5 py-2.5 text-xs text-amber-950">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 font-semibold">
+                          <Icon
+                            icon="solar:danger-triangle-linear"
+                            className="h-4 w-4 text-amber-700"
+                          />
+                          Check context before exporting
+                        </span>
+                        <span className="text-[10px] text-amber-800">
+                          Optional — you can still export anytime
+                        </span>
+                      </div>
+                      <ul className="mt-1.5 space-y-1 text-[11px] text-amber-900">
+                        {activeContextReview.warnings.map((w) => (
+                          <li key={w.code}>
+                            <strong className="font-semibold">{w.label}:</strong>{" "}
+                            {w.detail}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {activeClip && activeContextReview?.durationWarning && (
+                    <div className="mt-2 rounded-xl border border-[#deded9] bg-[#f8f8f6] px-3.5 py-2 text-[11px] text-[#6f6f6d]">
+                      <strong className="font-semibold text-[#111111]">
+                        Length note:
+                      </strong>{" "}
+                      {activeContextReview.durationWarning}
+                    </div>
+                  )}
+
                   {words.length === 0 ? (
                     <div className="py-10 text-center text-sm text-[#9a9a98]">
-                      Word-level transcript tokens will populate after Groq
-                      Whisper completes.
+                      Your transcript will appear here once transcription finishes.
                     </div>
                   ) : (
                     <div
@@ -2592,7 +3684,37 @@ export default function ProjectStudioPage() {
                             });
                           }
 
-                          return words.map((token, idx) => {
+                          const useContextWindow =
+                            transcriptViewMode === "context" &&
+                            Boolean(activeClip) &&
+                            Boolean(activeReviewContext) &&
+                            trimMode !== "new_clip" &&
+                            transcriptSearchQuery.trim().length === 0 &&
+                            activeReviewContext!.selected.startIdx !== -1;
+
+                          const visibleIndices: number[] = [];
+                          if (useContextWindow && activeReviewContext) {
+                            const { beforeContext, selected, afterContext } =
+                              activeReviewContext;
+                            const minIdx =
+                              beforeContext.startIdx !== -1
+                                ? beforeContext.startIdx
+                                : selected.startIdx;
+                            const maxIdx =
+                              afterContext.endIdx !== -1
+                                ? afterContext.endIdx
+                                : selected.endIdx;
+                            for (let i = minIdx; i <= maxIdx; i++) {
+                              visibleIndices.push(i);
+                            }
+                          } else {
+                            for (let i = 0; i < words.length; i++) {
+                              visibleIndices.push(i);
+                            }
+                          }
+
+                          return visibleIndices.map((idx) => {
+                            const token = words[idx]!;
                             const transcriptSyncTime = currentTime + 0.08;
                             const isCurrent =
                               transcriptSyncTime >= token.s &&
@@ -2600,6 +3722,25 @@ export default function ProjectStudioPage() {
                             const inActiveClip = activeSegments.some(
                               (s) => token.e > s.start_sec && token.s < s.end_sec,
                             );
+                            const isFirstBeforeContext =
+                              useContextWindow &&
+                              activeReviewContext?.hasBeforeContext &&
+                              idx === activeReviewContext.beforeContext.startIdx;
+                            const isFirstAfterContext =
+                              useContextWindow &&
+                              activeReviewContext?.hasAfterContext &&
+                              idx === activeReviewContext.afterContext.startIdx;
+                            const isActiveSearchMatch =
+                              activeSearchWordSet.has(idx);
+                            const isSearchMatch = searchMatchWordSet.has(idx);
+                            const inNewClipSelection =
+                              trimMode === "new_clip" &&
+                              newClipRange !== null &&
+                              (newClipRange.endIdx === null
+                                ? idx === newClipRange.startIdx
+                                : idx >= newClipRange.startIdx &&
+                                  idx <= newClipRange.endIdx);
+                            const isFiller = isFillerWord(token.w);
 
                             if (editingWordIdx === idx) {
                               return (
@@ -2640,14 +3781,26 @@ export default function ProjectStudioPage() {
                                 key={`${idx}-${token.s}`}
                                 className="inline-flex items-center gap-1"
                               >
-                                {idx === cutFirstIdx && activeClip && (
+                                {isFirstBeforeContext && (
+                                  <span className="font-mono-tech mr-1 rounded border border-dashed border-[#c9c9c4] bg-[#f3f3f0] px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-[#6f6f6d]">
+                                    Before clip
+                                  </span>
+                                )}
+                                {isFirstAfterContext && (
+                                  <span className="font-mono-tech ml-1 mr-1 rounded border border-dashed border-[#c9c9c4] bg-[#f3f3f0] px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-[#6f6f6d]">
+                                    After clip
+                                  </span>
+                                )}
+                                {idx === cutFirstIdx &&
+                                  activeClip &&
+                                  timingInspection.isValid && (
                                   <span
                                     draggable
                                     onDragStart={() =>
                                       setDragHandleMode("start")
                                     }
                                     onDragEnd={() => setDragHandleMode(null)}
-                                    title="Drag onto any word to set clip start_ms"
+                                    title="Drag onto any word to set clip start"
                                     className="font-mono-tech cursor-grab select-none rounded border border-[#d93a2a] bg-[#f2503f] px-1.5 py-0.5 text-[10px] font-bold text-white active:cursor-grabbing"
                                   >
                                     [ Start
@@ -2655,6 +3808,7 @@ export default function ProjectStudioPage() {
                                 )}
                                 <button
                                   type="button"
+                                  data-word-idx={idx}
                                   data-word-start={token.s}
                                   onClick={() => handleWordClick(token, idx)}
                                   onDragOver={(e) => {
@@ -2666,7 +3820,9 @@ export default function ProjectStudioPage() {
                                   title={
                                     trimMode === "edit_words"
                                       ? `Click to edit "${token.w}"`
-                                      : `${token.s.toFixed(2)}s - ${token.e.toFixed(2)}s`
+                                      : isFiller && inActiveClip
+                                        ? `${token.s.toFixed(2)}s - ${token.e.toFixed(2)}s (filler word)`
+                                        : `${token.s.toFixed(2)}s - ${token.e.toFixed(2)}s`
                                   }
                                   className={`rounded-md px-1.5 py-0.5 text-sm transition ${
                                     dragHandleMode
@@ -2675,23 +3831,35 @@ export default function ProjectStudioPage() {
                                   } ${
                                     isCurrent
                                       ? "bg-[#111111] font-semibold text-white shadow-sm"
-                                      : inActiveClip
-                                        ? "bg-[#fdeae7] text-[#111111] hover:bg-[#e8e3df]"
-                                        : "text-[#6f6f6d] hover:bg-[#ececea] hover:text-[#111111]"
+                                      : inNewClipSelection
+                                        ? "bg-[#f2503f] font-medium text-white"
+                                        : isActiveSearchMatch
+                                          ? "bg-amber-300 font-semibold text-[#111111] ring-2 ring-amber-500"
+                                          : isSearchMatch
+                                            ? "bg-amber-100 text-[#111111] ring-1 ring-amber-300"
+                                            : inActiveClip
+                                              ? "bg-[#fdeae7] text-[#111111] hover:bg-[#e8e3df]"
+                                              : "text-[#6f6f6d] hover:bg-[#ececea] hover:text-[#111111]"
                                   } ${
                                     trimMode === "edit_words"
                                       ? "underline decoration-[#f2503f]/40 decoration-dotted underline-offset-4"
-                                      : ""
+                                      : trimMode === "seek" &&
+                                          inActiveClip &&
+                                          isFiller
+                                        ? "underline decoration-amber-500/70 decoration-dashed underline-offset-4"
+                                        : ""
                                   }`}
                                 >
                                   {token.w}
                                 </button>
-                                {idx === cutLastIdx && activeClip && (
+                                {idx === cutLastIdx &&
+                                  activeClip &&
+                                  timingInspection.isValid && (
                                   <span
                                     draggable
                                     onDragStart={() => setDragHandleMode("end")}
                                     onDragEnd={() => setDragHandleMode(null)}
-                                    title="Drag onto any word to set clip end_ms"
+                                    title="Drag onto any word to set clip end"
                                     className="font-mono-tech cursor-grab select-none rounded border border-[#d93a2a] bg-[#f2503f] px-1.5 py-0.5 text-[10px] font-bold text-white active:cursor-grabbing"
                                   >
                                     End ]
@@ -2705,6 +3873,268 @@ export default function ProjectStudioPage() {
                     </div>
                   )}
                 </div>
+
+                {/* Cut-to-Cut Transition Review (Multi-Cut Remixes) */}
+                {activeClip && activeSegments.length > 1 && (
+                  <div className="glass-card rounded-[24px] p-5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-3 hairline-b">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h2 className="font-geist text-base font-semibold text-[#111111]">
+                            Transitions
+                          </h2>
+                          <span className="rounded-full bg-[#ececea] px-2 py-0.5 text-[10px] font-medium text-[#6f6f6d]">
+                            {activeTransitions.length} cut
+                            {activeTransitions.length === 1 ? "" : "s"}
+                          </span>
+                        </div>
+                        <p className="text-xs text-[#6f6f6d]">
+                          Preview each cut, restore pauses, or soften audio between moments.
+                        </p>
+                      </div>
+                      {activeClipHasModifiedBounds && (
+                        <button
+                          type="button"
+                          onClick={handleResetBoundaries}
+                          className="font-geist rounded-full border border-[#deded9] bg-white px-3 py-1 text-[11px] font-semibold text-[#6f6f6d] hover:border-[#111111] hover:text-[#111111]"
+                        >
+                          Reset cuts
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="mt-3 space-y-3">
+                      {activeTransitions.map((tr) => {
+                        const outSeg = activeSegments[tr.cutIndex]!;
+                        const inSeg = activeSegments[tr.cutIndex + 1]!;
+                        const currentSetting = getTransitionSettingForJoin(
+                          activeClip.edit_data?.transitions,
+                          tr.cutIndex,
+                        );
+                        return (
+                          <div
+                            key={`tr-${tr.cutIndex}`}
+                            className="rounded-2xl border border-[#deded9] bg-[#f8f8f6] p-3.5"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-geist text-xs font-semibold text-[#111111]">
+                                  Cut {tr.cutIndex + 1} → Cut {tr.cutIndex + 2}
+                                </span>
+                                <span className="font-mono-tech text-[10px] text-[#6f6f6d]">
+                                  {formatTimecode(outSeg.end_sec)} →{" "}
+                                  {formatTimecode(inSeg.start_sec)}
+                                </span>
+                                <span
+                                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                    tr.status === "unverified"
+                                      ? "bg-amber-100 text-amber-900"
+                                      : tr.status === "review"
+                                        ? "bg-amber-50 text-amber-900 border border-amber-300"
+                                        : "bg-emerald-50 text-emerald-800 border border-emerald-200"
+                                  }`}
+                                >
+                                  {tr.status === "unverified"
+                                    ? "Check manually"
+                                    : tr.status === "review"
+                                      ? "Needs check"
+                                      : "Smooth"}
+                                </span>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleAuditionTransition(tr.cutIndex)
+                                  }
+                                  title="Play 2.5s before and after this cut"
+                                  className="font-geist inline-flex items-center gap-1 rounded-full bg-[#111111] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#f2503f]"
+                                >
+                                  <Icon
+                                    icon="solar:play-bold"
+                                    className="h-3 w-3"
+                                  />
+                                  Preview cut
+                                </button>
+                                <div className="flex items-center rounded-full border border-[#deded9] bg-white p-0.5 text-[10px]">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleSetTransitionMode(
+                                        tr.cutIndex,
+                                        "hard_cut",
+                                      )
+                                    }
+                                    className={`rounded-full px-2 py-0.5 font-semibold transition ${
+                                      currentSetting.mode === "hard_cut"
+                                        ? "bg-[#111111] text-white"
+                                        : "text-[#6f6f6d] hover:text-[#111111]"
+                                    }`}
+                                  >
+                                    Hard Cut
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleSetTransitionMode(
+                                        tr.cutIndex,
+                                        "audio_crossfade",
+                                      )
+                                    }
+                                    title="Soften audio across this cut without fading the video"
+                                    className={`rounded-full px-2 py-0.5 font-semibold transition ${
+                                      currentSetting.mode === "audio_crossfade"
+                                        ? "bg-[#111111] text-white"
+                                        : "text-[#6f6f6d] hover:text-[#111111]"
+                                    }`}
+                                  >
+                                    Soft Audio Blend
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* Outgoing & Incoming Transcript Edges */}
+                            {tr.timingValid && (
+                              <div className="mt-2.5 grid gap-2 text-[11px] sm:grid-cols-2">
+                                <div className="rounded-xl border border-[#e3e3e1] bg-white px-2.5 py-2">
+                                  <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-[#6f6f6d]">
+                                    <span>Cut {tr.cutIndex + 1} End</span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        seekProxyToSegment(
+                                          tr.cutIndex,
+                                          Math.max(
+                                            outSeg.start_sec,
+                                            outSeg.end_sec - 2,
+                                          ),
+                                          false,
+                                        )
+                                      }
+                                      className="text-[#f2503f] hover:underline"
+                                    >
+                                      Trim
+                                    </button>
+                                  </div>
+                                  <p className="mt-1 text-[#111111]">
+                                    …{tr.outgoingTailText || "(no speech)"}
+                                  </p>
+                                  {tr.outgoingExcludedAfterText && (
+                                    <p className="mt-1 text-[10px] italic text-[#9a9a98]">
+                                      Cut out after: {tr.outgoingExcludedAfterText}…
+                                    </p>
+                                  )}
+                                </div>
+
+                                <div className="rounded-xl border border-[#e3e3e1] bg-white px-2.5 py-2">
+                                  <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-[#6f6f6d]">
+                                    <span>Cut {tr.cutIndex + 2} Start</span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        seekProxyToSegment(
+                                          tr.cutIndex + 1,
+                                          inSeg.start_sec,
+                                          false,
+                                        )
+                                      }
+                                      className="text-[#f2503f] hover:underline"
+                                    >
+                                      Trim
+                                    </button>
+                                  </div>
+                                  {tr.incomingExcludedBeforeText && (
+                                    <p className="mt-1 text-[10px] italic text-[#9a9a98]">
+                                      Cut out before: …{tr.incomingExcludedBeforeText}
+                                    </p>
+                                  )}
+                                  <p className="mt-1 text-[#111111]">
+                                    {tr.incomingHeadText || "(no speech)"}…
+                                  </p>
+                                </div>
+                              </div>
+                            )}
+
+                            {/* Classified Issues & Quick Repairs */}
+                            {(tr.issues.length > 0 || tr.canRestoreOutgoingPause) && (
+                              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+                                <div className="space-y-1 text-[11px]">
+                                  {tr.issues.map((issue) => (
+                                    <p
+                                      key={`${tr.cutIndex}-${issue.code}`}
+                                      className={
+                                        issue.severity === "review"
+                                          ? "text-amber-900"
+                                          : "text-[#6f6f6d]"
+                                      }
+                                    >
+                                      <strong className="font-semibold">
+                                        {issue.label}:
+                                      </strong>{" "}
+                                      {issue.detail}
+                                    </p>
+                                  ))}
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {tr.canRestoreOutgoingPause && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleRestoreOutgoingPause(tr.cutIndex)
+                                      }
+                                      className="rounded-full border border-[#deded9] bg-white px-2.5 py-0.5 text-[10px] font-semibold text-[#111111] hover:border-[#111111]"
+                                    >
+                                      + Restore pause
+                                    </button>
+                                  )}
+                                  {tr.issues.some(
+                                    (i) =>
+                                      i.suggestedAction ===
+                                      "extend_outgoing_sentence",
+                                  ) && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleExpandSentenceForCut(
+                                          tr.cutIndex,
+                                          "following",
+                                        )
+                                      }
+                                      className="rounded-full border border-amber-400 bg-white px-2.5 py-0.5 text-[10px] font-semibold text-amber-950 hover:bg-amber-50"
+                                    >
+                                      + Finish Cut {tr.cutIndex + 1} sentence
+                                    </button>
+                                  )}
+                                  {tr.issues.some(
+                                    (i) =>
+                                      i.suggestedAction ===
+                                      "extend_incoming_preceding_sentence",
+                                  ) && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleExpandSentenceForCut(
+                                          tr.cutIndex + 1,
+                                          "preceding",
+                                        )
+                                      }
+                                      className="rounded-full border border-amber-400 bg-white px-2.5 py-0.5 text-[10px] font-semibold text-amber-950 hover:bg-amber-50"
+                                    >
+                                      + Add Cut {tr.cutIndex + 2} setup
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Right 5 Columns: Single Clips | Remixed Tabs */}
@@ -2863,18 +4293,75 @@ export default function ProjectStudioPage() {
                         </form>
                       )}
 
-                      {(rightTab === "remixed" ? remixedClips : singleClips)
-                        .length === 0 ? (
-                        <div className="py-12 text-center text-sm text-[#9a9a98]">
-                          {rightTab === "remixed"
-                            ? "No stitched remixes yet. Describe a highlight mix above to combine multiple moments."
-                            : "Single clips will appear here once analysis finishes."}
-                        </div>
-                      ) : (
-                        (rightTab === "remixed"
-                          ? remixedClips
-                          : singleClips
-                        ).map((clip, clipIdx) => {
+                      {(() => {
+                        const tabClips =
+                          rightTab === "remixed" ? remixedClips : singleClips;
+                        const platformCounts: Record<TargetPlatform, number> = {
+                          youtube_shorts: 0,
+                          tiktok: 0,
+                          instagram_reels: 0,
+                        };
+                        for (const c of tabClips) {
+                          const bp = c.edit_data?.platform_fit?.best_platform;
+                          if (bp) platformCounts[bp] += 1;
+                        }
+                        const filteredClips =
+                          platformFilter === "all"
+                            ? tabClips
+                            : tabClips.filter(
+                                (c) =>
+                                  c.edit_data?.platform_fit?.best_platform ===
+                                  platformFilter,
+                              );
+
+                        return (
+                          <>
+                            {tabClips.length > 0 && (
+                              <div className="flex flex-wrap items-center gap-1.5 pb-1">
+                                <button
+                                  type="button"
+                                  onClick={() => setPlatformFilter("all")}
+                                  className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+                                    platformFilter === "all"
+                                      ? "border-[#111111] bg-[#111111] text-white"
+                                      : "border-[#deded9] bg-white text-[#6f6f6d] hover:text-[#111111]"
+                                  }`}
+                                >
+                                  All Platforms ({tabClips.length})
+                                </button>
+                                {TARGET_PLATFORMS.map((p) => {
+                                  const cfg = PLATFORM_CONFIGS[p];
+                                  const meta = PLATFORM_UI_META[p];
+                                  const isActive = platformFilter === p;
+                                  return (
+                                    <button
+                                      key={p}
+                                      type="button"
+                                      onClick={() => setPlatformFilter(p)}
+                                      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+                                        isActive
+                                          ? meta.activeTabClass
+                                          : "border-[#deded9] bg-white text-[#6f6f6d] hover:text-[#111111]"
+                                      }`}
+                                    >
+                                      <Icon icon={meta.icon} className="h-3 w-3" />
+                                      {cfg.shortLabel} ({platformCounts[p]})
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            {filteredClips.length === 0 ? (
+                              <div className="py-12 text-center text-sm text-[#9a9a98]">
+                                {tabClips.length > 0 && platformFilter !== "all"
+                                  ? `No clips matched ${PLATFORM_CONFIGS[platformFilter].label} as best fit in this tab.`
+                                  : rightTab === "remixed"
+                                    ? "No stitched remixes yet. Describe a highlight mix above to combine multiple moments."
+                                    : "Single clips will appear here once analysis finishes."}
+                              </div>
+                            ) : (
+                              filteredClips.map((clip, clipIdx) => {
                           const isSelected = activeClip?.id === clip.id;
                           const isActivePlaying = isSelected && isPlaying;
                           const progress = renderProgress[clip.id] ?? 0;
@@ -2902,6 +4389,19 @@ export default function ProjectStudioPage() {
                             clip.segments,
                           );
                           const clipTotalSec = getSegmentsTotalDuration(clipSegs);
+                          const clipReview =
+                            words.length > 0 && clipSegs[0]
+                              ? evaluateClipContextReview(
+                                  words,
+                                  clipSegs[0].start_sec,
+                                  clipSegs[0].end_sec,
+                                  {
+                                    contextWindowSec: 10,
+                                    sourceDurationSec: project?.duration_sec,
+                                    granularityHint: transcriptGranularity,
+                                  },
+                                )
+                              : null;
 
                           return (
                             <div
@@ -3048,6 +4548,94 @@ export default function ProjectStudioPage() {
                               <p className="mt-1.5 text-xs leading-relaxed text-[#6f6f6d]">
                                 {clip.hook_reason}
                               </p>
+
+                              {(clip.status === "draft" ||
+                                clipReview?.needsReview ||
+                                clip.edit_data?.platform_fit) && (
+                                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                                  {clip.edit_data?.platform_fit && (() => {
+                                    const best =
+                                      clip.edit_data.platform_fit.best_platform;
+                                    const meta = PLATFORM_UI_META[best];
+                                    return (
+                                      <span
+                                        title={clip.edit_data.platform_fit.reason}
+                                        className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${meta.pillClass}`}
+                                      >
+                                        <Icon
+                                          icon={meta.icon}
+                                          className="h-3 w-3"
+                                        />
+                                        Best for {PLATFORM_CONFIGS[best].label}
+                                      </span>
+                                    );
+                                  })()}
+                                  {clip.status === "draft" && (
+                                    <span className="rounded-full border border-[#deded9] bg-white px-2 py-0.5 text-[10px] font-medium text-[#6f6f6d]">
+                                      Draft for review
+                                    </span>
+                                  )}
+                                  {clipReview?.needsReview && (
+                                    <span
+                                      title={clipReview.warnings
+                                        .map((w) => w.label)
+                                        .join(" • ")}
+                                      className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-900"
+                                    >
+                                      <Icon
+                                        icon="solar:danger-triangle-linear"
+                                        className="h-3 w-3 text-amber-700"
+                                      />
+                                      Context review ({clipReview.warnings.length})
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+
+                              {clip.edit_data?.platform_fit && (
+                                <div
+                                  className="mt-2 rounded-xl border border-[#deded9] bg-white/80 p-2.5"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="text-[10px] font-semibold uppercase tracking-wide text-[#6f6f6d]">
+                                      Platform Fit
+                                    </span>
+                                    <div className="flex flex-wrap items-center gap-2 text-[10px]">
+                                      {TARGET_PLATFORMS.map((p) => {
+                                        const isBest =
+                                          clip.edit_data?.platform_fit
+                                            ?.best_platform === p;
+                                        const scoreVal =
+                                          clip.edit_data?.platform_fit?.scores[
+                                            p
+                                          ] ?? 0;
+                                        return (
+                                          <span
+                                            key={p}
+                                            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 ${
+                                              isBest
+                                                ? "bg-[#ececea] font-semibold text-[#111111]"
+                                                : "text-[#6f6f6d]"
+                                            }`}
+                                          >
+                                            <span
+                                              className={`h-1.5 w-1.5 rounded-full ${PLATFORM_UI_META[p].scoreDotClass}`}
+                                            />
+                                            {PLATFORM_CONFIGS[p].shortLabel}{" "}
+                                            <span className="font-mono-tech">
+                                              {Math.round(scoreVal)}
+                                            </span>
+                                          </span>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                  <p className="mt-1 text-[11px] text-[#6f6f6d]">
+                                    {clip.edit_data.platform_fit.reason}
+                                  </p>
+                                </div>
+                              )}
 
                               {/* Section E: Virality Score Estimate (Starter & Pro) */}
                               <div
@@ -3551,52 +5139,210 @@ export default function ProjectStudioPage() {
                                       </span>
                                     </div>
                                   ) : (
-                                    <div className="space-y-2">
-                                      <div className="flex items-center justify-between gap-2">
-                                        <span className="text-[11px] font-semibold text-[#111111]">
-                                          Social Packaging
-                                        </span>
-                                        <button
-                                          type="button"
-                                          disabled={
-                                            packagingBusyClipId === clip.id ||
-                                            (clip.edit_data?.packaging
-                                              ?.regenerations_used ?? 0) >=
-                                              getCreditsConfig()
-                                                .packagingMaxRegenerationsPerClip
-                                          }
-                                          onClick={() =>
-                                            void handleGeneratePackaging(clip.id)
-                                          }
-                                          className="font-geist rounded-full border border-[#e3d5d2] bg-[#ececea] px-2.5 py-0.5 text-[10px] font-semibold text-[#111111] hover:bg-[#e3e3e1] disabled:opacity-45"
-                                        >
-                                          {packagingBusyClipId === clip.id
-                                            ? "Generating..."
-                                            : clip.edit_data?.packaging
-                                              ? `Regenerate (${clip.edit_data.packaging.regenerations_used}/${getCreditsConfig().packagingMaxRegenerationsPerClip})`
-                                              : "Generate Copy"}
-                                        </button>
-                                      </div>
-
-                                      {clip.edit_data?.packaging && (
-                                        <div className="space-y-1 text-[11px] text-[#6f6f6d]">
-                                          <p className="font-semibold text-[#111111]">
-                                            {clip.edit_data.packaging.title}
-                                          </p>
-                                          <p>
-                                            {
-                                              clip.edit_data.packaging
-                                                .description
+                                    (() => {
+                                      const bestPlatform: TargetPlatform =
+                                        clip.edit_data?.platform_fit
+                                          ?.best_platform ?? "youtube_shorts";
+                                      const activePkgPlatform: TargetPlatform =
+                                        packagingPlatformByClip[clip.id] ??
+                                        clip.edit_data?.packaging?.platform ??
+                                        bestPlatform;
+                                      const activePkgCfg =
+                                        PLATFORM_CONFIGS[activePkgPlatform];
+                                      const variant =
+                                        clip.edit_data?.packaging?.by_platform?.[
+                                          activePkgPlatform
+                                        ] ??
+                                        (clip.edit_data?.packaging &&
+                                        (!clip.edit_data.packaging.platform ||
+                                          clip.edit_data.packaging.platform ===
+                                            activePkgPlatform)
+                                          ? {
+                                              platform: activePkgPlatform,
+                                              title:
+                                                clip.edit_data.packaging.title,
+                                              caption:
+                                                clip.edit_data.packaging
+                                                  .description,
+                                              hashtags:
+                                                clip.edit_data.packaging
+                                                  .hashtags,
+                                              updated_at:
+                                                clip.edit_data.packaging
+                                                  .updated_at,
                                             }
-                                          </p>
-                                          <p className="font-medium text-[#111111]">
-                                            {clip.edit_data.packaging.hashtags.join(
-                                              " ",
-                                            )}
-                                          </p>
+                                          : null);
+                                      const copyKey = `${clip.id}:${activePkgPlatform}`;
+                                      const copyText = variant
+                                        ? [
+                                            variant.title,
+                                            variant.caption,
+                                            variant.cta,
+                                            variant.hashtags.join(" "),
+                                          ]
+                                            .filter(Boolean)
+                                            .join("\n\n")
+                                        : "";
+                                      const maxRegens =
+                                        getCreditsConfig()
+                                          .packagingMaxRegenerationsPerClip;
+                                      const usedRegens =
+                                        clip.edit_data?.packaging
+                                          ?.regenerations_used ?? 0;
+
+                                      return (
+                                        <div className="space-y-2.5">
+                                          <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <span className="text-[11px] font-semibold text-[#111111]">
+                                              Social Packaging
+                                            </span>
+                                            <div className="flex items-center gap-1.5">
+                                              {variant && (
+                                                <button
+                                                  type="button"
+                                                  onClick={() =>
+                                                    void handleCopyPackaging(
+                                                      copyKey,
+                                                      copyText,
+                                                    )
+                                                  }
+                                                  className="font-geist inline-flex items-center gap-1 rounded-full border border-[#deded9] bg-white px-2.5 py-0.5 text-[10px] font-semibold text-[#111111] hover:bg-[#ececea]"
+                                                >
+                                                  <Icon
+                                                    icon={
+                                                      copiedPackagingKey ===
+                                                      copyKey
+                                                        ? "solar:check-circle-bold"
+                                                        : "solar:copy-linear"
+                                                    }
+                                                    className="h-3 w-3"
+                                                  />
+                                                  {copiedPackagingKey === copyKey
+                                                    ? "Copied"
+                                                    : "Copy All"}
+                                                </button>
+                                              )}
+                                              <button
+                                                type="button"
+                                                disabled={
+                                                  packagingBusyClipId ===
+                                                    clip.id ||
+                                                  usedRegens >= maxRegens
+                                                }
+                                                onClick={() =>
+                                                  void handleGeneratePackaging(
+                                                    clip.id,
+                                                    activePkgPlatform,
+                                                  )
+                                                }
+                                                className="font-geist rounded-full border border-[#e3d5d2] bg-[#ececea] px-2.5 py-0.5 text-[10px] font-semibold text-[#111111] hover:bg-[#e3e3e1] disabled:opacity-45"
+                                              >
+                                                {packagingBusyClipId === clip.id
+                                                  ? "Generating..."
+                                                  : variant
+                                                    ? `Regenerate (${usedRegens}/${maxRegens})`
+                                                    : `Generate for ${activePkgCfg.shortLabel}`}
+                                              </button>
+                                            </div>
+                                          </div>
+
+                                          <div className="flex flex-wrap items-center gap-1">
+                                            {TARGET_PLATFORMS.map((p) => {
+                                              const isSelectedTab =
+                                                activePkgPlatform === p;
+                                              const isBest = p === bestPlatform;
+                                              const hasGenerated = Boolean(
+                                                clip.edit_data?.packaging
+                                                  ?.by_platform?.[p],
+                                              );
+                                              return (
+                                                <button
+                                                  key={p}
+                                                  type="button"
+                                                  onClick={() =>
+                                                    setPackagingPlatformByClip(
+                                                      (prev) => ({
+                                                        ...prev,
+                                                        [clip.id]: p,
+                                                      }),
+                                                    )
+                                                  }
+                                                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium transition ${
+                                                    isSelectedTab
+                                                      ? PLATFORM_UI_META[p]
+                                                          .activeTabClass
+                                                      : "border-[#deded9] bg-white text-[#6f6f6d] hover:text-[#111111]"
+                                                  }`}
+                                                >
+                                                  <Icon
+                                                    icon={
+                                                      PLATFORM_UI_META[p].icon
+                                                    }
+                                                    className="h-2.5 w-2.5"
+                                                  />
+                                                  {PLATFORM_CONFIGS[p].shortLabel}
+                                                  {isBest && (
+                                                    <span
+                                                      className={`rounded-full px-1 text-[9px] font-semibold ${
+                                                        isSelectedTab
+                                                          ? "bg-white/20 text-white"
+                                                          : "bg-[#ececea] text-[#111111]"
+                                                      }`}
+                                                    >
+                                                      Best
+                                                    </span>
+                                                  )}
+                                                  {hasGenerated && !isBest && (
+                                                    <span
+                                                      className={`h-1.5 w-1.5 rounded-full ${
+                                                        isSelectedTab
+                                                          ? "bg-white"
+                                                          : "bg-emerald-500"
+                                                      }`}
+                                                    />
+                                                  )}
+                                                </button>
+                                              );
+                                            })}
+                                          </div>
+
+                                          {variant ? (
+                                            <div className="space-y-1.5 rounded-lg border border-[#deded9] bg-[#f8f8f6] p-2 text-[11px] text-[#6f6f6d]">
+                                              <div>
+                                                <span className="text-[9px] font-semibold uppercase tracking-wide text-[#9a9a98]">
+                                                  {activePkgCfg.titleLabel}
+                                                </span>
+                                                <p className="font-semibold text-[#111111]">
+                                                  {variant.title}
+                                                </p>
+                                              </div>
+                                              <div>
+                                                <span className="text-[9px] font-semibold uppercase tracking-wide text-[#9a9a98]">
+                                                  {activePkgCfg.captionLabel}
+                                                </span>
+                                                <p>{variant.caption}</p>
+                                              </div>
+                                              {variant.cta && (
+                                                <p className="text-[10px] font-medium text-[#111111]">
+                                                  CTA: {variant.cta}
+                                                </p>
+                                              )}
+                                              <p className="font-medium text-[#111111]">
+                                                {variant.hashtags.join(" ")}
+                                              </p>
+                                            </div>
+                                          ) : (
+                                            <p className="text-[10px] text-[#9a9a98]">
+                                              Generate {activePkgCfg.label}-ready{" "}
+                                              {activePkgCfg.titleLabel.toLowerCase()}
+                                              ,{" "}
+                                              {activePkgCfg.captionLabel.toLowerCase()}
+                                              , and hashtags.
+                                            </p>
+                                          )}
                                         </div>
-                                      )}
-                                    </div>
+                                      );
+                                    })()
                                   )}
                                 </div>
 
@@ -3788,6 +5534,9 @@ export default function ProjectStudioPage() {
                           );
                         })
                       )}
+                          </>
+                        );
+                      })()}
                   </div>
                 </div>
               </div>

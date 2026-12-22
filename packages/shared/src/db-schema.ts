@@ -79,6 +79,9 @@ ALTER TABLE projects
 ALTER TABLE clips
   ADD COLUMN IF NOT EXISTS edit_data JSONB NOT NULL DEFAULT '{}'::jsonb;
 
+ALTER TABLE transcripts
+  ADD COLUMN IF NOT EXISTS timing_granularity TEXT NOT NULL DEFAULT 'word';
+
 CREATE TABLE IF NOT EXISTS credit_ledger (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,

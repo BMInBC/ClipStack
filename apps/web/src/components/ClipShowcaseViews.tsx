@@ -16,7 +16,9 @@ import {
   interpolateTrackX,
   type LayoutMode,
   normalizeClipSegments,
+  PLATFORM_CONFIGS,
   type PlanTier,
+  type TargetPlatform,
   type WordToken,
 } from "@clipstack/shared";
 
@@ -41,6 +43,24 @@ export interface ShowcaseClipItem {
 }
 
 const CAPTION_PREVIEW_LEAD_SEC = 0.12;
+
+const PLATFORM_BADGE_STYLES: Record<
+  TargetPlatform,
+  { badgeClass: string; icon: string }
+> = {
+  youtube_shorts: {
+    badgeClass: "bg-red-600/90 text-white",
+    icon: "solar:play-stream-bold",
+  },
+  tiktok: {
+    badgeClass: "bg-[#111111]/85 text-white",
+    icon: "solar:music-note-bold",
+  },
+  instagram_reels: {
+    badgeClass: "bg-pink-600/90 text-white",
+    icon: "solar:camera-minimalistic-bold",
+  },
+};
 
 const ORIENTATION_OPTIONS: Array<{
   id: AspectRatio;
@@ -615,6 +635,18 @@ function GridClipCard({
                 {segments.length} Cuts
               </span>
             )}
+            {clip.edit_data?.platform_fit && (() => {
+              const best = clip.edit_data.platform_fit.best_platform;
+              const style = PLATFORM_BADGE_STYLES[best];
+              return (
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold shadow-sm backdrop-blur-sm ${style.badgeClass}`}
+                >
+                  <Icon icon={style.icon} className="h-2.5 w-2.5" />
+                  {PLATFORM_CONFIGS[best].shortLabel}
+                </span>
+              );
+            })()}
           </div>
           <div className="flex items-center gap-1">
             {!clip.score_locked && clip.edit_data?.score && (
