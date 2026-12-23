@@ -137,7 +137,7 @@ CREATE TABLE IF NOT EXISTS clips (
   start_sec NUMERIC(10, 3) NOT NULL,
   end_sec NUMERIC(10, 3) NOT NULL,
   segments JSONB NOT NULL DEFAULT '[]'::jsonb,
-  layout_mode TEXT NOT NULL DEFAULT 'crop_9_16' CHECK (layout_mode IN ('crop_9_16', 'fit_blur')),
+  layout_mode TEXT NOT NULL DEFAULT 'crop_9_16' CHECK (layout_mode IN ('crop_9_16', 'fit_blur', 'split_screen')),
   crop_config JSONB NOT NULL DEFAULT '{"xOffsetRatio": 0.5}'::jsonb,
   caption_preset TEXT NOT NULL DEFAULT 'karaoke_lime',
   edit_data JSONB NOT NULL DEFAULT '{}'::jsonb,

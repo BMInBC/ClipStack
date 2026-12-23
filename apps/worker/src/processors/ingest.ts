@@ -14,7 +14,7 @@ import { runFfmpeg, runFfprobe } from "../ffmpeg.js";
 import { mediaFastQueue, publishProjectEvent } from "../redis.js";
 
 const MAX_DURATION_SEC = Number.parseInt(
-  process.env.MAX_VIDEO_DURATION_SEC || "3600",
+  process.env.MAX_VIDEO_DURATION_SEC || "10800",
   10,
 );
 
@@ -103,7 +103,7 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
         "pipe:1",
         proxyPath,
       ],
-      timeoutMs: 10 * 60 * 1000,
+      timeoutMs: 25 * 60 * 1000,
       onProgressUs: (outTimeUs) => {
         const pct = Math.min(68, 20 + Math.round((outTimeUs / totalUs) * 48));
         if (pct >= lastProxyEmit + 4) {
@@ -129,7 +129,7 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
         "64k",
         audioPath,
       ],
-      timeoutMs: 5 * 60 * 1000,
+      timeoutMs: 10 * 60 * 1000,
     });
 
     const proxyKey = `proxies/${projectId}/proxy.mp4`;

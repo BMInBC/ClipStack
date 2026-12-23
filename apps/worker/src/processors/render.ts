@@ -389,6 +389,15 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
           `[fg]scale=${outW}:${outH}:force_original_aspect_ratio=decrease[sharp]`,
           `[blurred][sharp]overlay=(W-w)/2:(H-h)/2[framed]`,
         );
+      } else if (editData.output.layout_mode === "split_screen") {
+        const halfH = Math.max(2, Math.floor(outH / 2) - (Math.floor(outH / 2) % 2));
+        const bottomH = outH - halfH;
+        filterParts.push(
+          `[0:v]setpts=PTS-STARTPTS,split=2[leftsrc][rightsrc]`,
+          `[leftsrc]crop=w='floor(iw/2)':h=ih:x=0:y=0,scale=${outW}:${halfH}:force_original_aspect_ratio=increase,crop=${outW}:${halfH}[tophalf]`,
+          `[rightsrc]crop=w='floor(iw/2)':h=ih:x='floor(iw/2)':y=0,scale=${outW}:${bottomH}:force_original_aspect_ratio=increase,crop=${outW}:${bottomH}[bothalf]`,
+          `[tophalf][bothalf]vstack=inputs=2[framed]`,
+        );
       } else {
         filterParts.push(
           `[0:v]setpts=PTS-STARTPTS,crop=w='min(iw,ih*${aspectExpr})':h='min(ih,iw/(${aspectExpr}))':x='${cropXExpr}':y='${cropYExpr}',scale=${outW}:${outH}:flags=lanczos[framed]`,
@@ -423,7 +432,7 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
           ? `,afade=t=out:st=${safeFadeOut.fadeOutStartSec.toFixed(3)}:d=${safeFadeOut.fadeOutDurSec.toFixed(3)}:curve=qsin`
           : "";
         filterParts.push(
-          `[0:a]asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.025:curve=hsin${fadeOutFilter}[aout]`,
+          `[0:a]asetpts=PTS-STARTPTS,loudnorm=I=-16:TP=-1.5:LRA=11,afade=t=in:st=0:d=0.025:curve=hsin${fadeOutFilter}[aout]`,
         );
         args.push(
           "-filter_complex",
@@ -513,7 +522,8 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
       });
 
       filterParts.push(
-        `${concatInputs.join("")}concat=n=${segments.length}:v=1:a=1[vcat][acat]`,
+        `${concatInputs.join("")}concat=n=${segments.length}:v=1:a=1[vcat][acat_raw]`,
+        `[acat_raw]loudnorm=I=-16:TP=-1.5:LRA=11[acat]`,
       );
 
       if (editData.output.layout_mode === "fit_blur") {
@@ -522,6 +532,15 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
           `[bg]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},boxblur=20:5[blurred]`,
           `[fg]scale=${outW}:${outH}:force_original_aspect_ratio=decrease[sharp]`,
           `[blurred][sharp]overlay=(W-w)/2:(H-h)/2[framed]`,
+        );
+      } else if (editData.output.layout_mode === "split_screen") {
+        const halfH = Math.max(2, Math.floor(outH / 2) - (Math.floor(outH / 2) % 2));
+        const bottomH = outH - halfH;
+        filterParts.push(
+          `[vcat]split=2[leftsrc][rightsrc]`,
+          `[leftsrc]crop=w='floor(iw/2)':h=ih:x=0:y=0,scale=${outW}:${halfH}:force_original_aspect_ratio=increase,crop=${outW}:${halfH}[tophalf]`,
+          `[rightsrc]crop=w='floor(iw/2)':h=ih:x='floor(iw/2)':y=0,scale=${outW}:${bottomH}:force_original_aspect_ratio=increase,crop=${outW}:${bottomH}[bothalf]`,
+          `[tophalf][bothalf]vstack=inputs=2[framed]`,
         );
       } else {
         filterParts.push(

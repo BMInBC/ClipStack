@@ -399,6 +399,7 @@ export default function ProjectStudioPage() {
   const [transcriptViewMode, setTranscriptViewMode] = useState<
     "context" | "full"
   >("context");
+  const [showFineTune, setShowFineTune] = useState(false);
   const [boundarySaveState, setBoundarySaveState] = useState<
     "idle" | "saving" | "saved"
   >("idle");
@@ -2379,12 +2380,14 @@ export default function ProjectStudioPage() {
   const renderCaptionPreview = () => {
     if (activeCaptionLine.length === 0) return null;
     const captionTime = currentTime + CAPTION_PREVIEW_LEAD_SEC;
+    const isUppercase = "uppercase" in activePreset && Boolean(activePreset.uppercase);
+    const hasPop = "popAnimation" in activePreset && Boolean(activePreset.popAnimation);
     return (
       <div className="absolute inset-x-2 bottom-12 text-center font-bold leading-snug">
         <span
-          className={`inline-block rounded-lg px-2 py-0.5 text-xs sm:text-sm ${
+          className={`inline-block rounded-lg px-2.5 py-1 text-xs sm:text-sm ${
             activePreset.borderStyle === 3 ? "bg-[#0a0a0a]/90" : ""
-          }`}
+          } ${isUppercase ? "uppercase tracking-wide font-extrabold" : ""}`}
           style={{
             textShadow:
               activePreset.borderStyle === 1
@@ -2392,19 +2395,28 @@ export default function ProjectStudioPage() {
                 : undefined,
           }}
         >
-          {activeCaptionLine.map((word, wIdx) => (
-            <span
-              key={`${wIdx}-${word.s}`}
-              style={{
-                color:
-                  captionTime >= word.s
-                    ? activePreset.primaryHex
-                    : activePreset.secondaryHex,
-              }}
-            >
-              {word.w}{" "}
-            </span>
-          ))}
+          {activeCaptionLine.map((word, wIdx) => {
+            const isActiveWord =
+              captionTime >= word.s && captionTime <= word.e + 0.08;
+            return (
+              <span
+                key={`${wIdx}-${word.s}`}
+                className={
+                  hasPop && isActiveWord
+                    ? "inline-block scale-110 transition-transform duration-75"
+                    : "inline-block transition-transform duration-75"
+                }
+                style={{
+                  color:
+                    captionTime >= word.s
+                      ? activePreset.primaryHex
+                      : activePreset.secondaryHex,
+                }}
+              >
+                {word.w}&nbsp;
+              </span>
+            );
+          })}
         </span>
       </div>
     );
@@ -2698,6 +2710,8 @@ export default function ProjectStudioPage() {
                           Framing:{" "}
                           {activeClip.layout_mode === "fit_blur"
                             ? `${activeAspect} Fit + Blurred BG`
+                            : activeClip.layout_mode === "split_screen"
+                              ? `${activeAspect} 2-Speaker Split`
                             : isMovingTrack
                               ? `${activeAspect} Moving-Subject Track`
                               : isAutoTrack
@@ -2987,6 +3001,34 @@ export default function ProjectStudioPage() {
 
                           {effectivePlayerMode === "proxy" &&
                             activeClip &&
+                            activeClip.layout_mode === "split_screen" && (
+                              <div className="pointer-events-none absolute inset-0 z-[5] flex items-center justify-center">
+                                <div
+                                  className={`relative flex h-full flex-col justify-between border-2 border-[#f2503f] bg-black/25 ${
+                                    activeAspect === "1:1"
+                                      ? "aspect-square"
+                                      : activeAspect === "16:9"
+                                        ? "aspect-video"
+                                        : "aspect-[9/16]"
+                                  }`}
+                                >
+                                  <div className="flex flex-1 items-start justify-center border-b border-dashed border-[#f2503f]/80 pt-2">
+                                    <span className="font-mono-tech rounded bg-[#f2503f]/90 px-2 py-0.5 text-[9px] font-bold text-white">
+                                      TOP · LEFT SPEAKER
+                                    </span>
+                                  </div>
+                                  <div className="flex flex-1 items-start justify-center pt-2">
+                                    <span className="font-mono-tech rounded bg-[#111111]/85 px-2 py-0.5 text-[9px] font-bold text-white">
+                                      BOTTOM · RIGHT SPEAKER
+                                    </span>
+                                  </div>
+                                  {renderCaptionPreview()}
+                                </div>
+                              </div>
+                            )}
+
+                          {effectivePlayerMode === "proxy" &&
+                            activeClip &&
                             activeClip.layout_mode === "fit_blur" && (
                               <div className="pointer-events-none absolute inset-0 z-[5] flex items-center justify-center">
                                 <div
@@ -3001,6 +3043,34 @@ export default function ProjectStudioPage() {
                                   <span className="font-mono-tech rounded bg-[#f2503f]/90 px-2 py-0.5 text-[10px] font-bold text-white">
                                     {activeAspect} FIT + BLUR
                                   </span>
+                                  {renderCaptionPreview()}
+                                </div>
+                              </div>
+                            )}
+
+                          {effectivePlayerMode === "proxy" &&
+                            activeClip &&
+                            activeClip.layout_mode === "split_screen" && (
+                              <div className="pointer-events-none absolute inset-0 z-[5] flex items-center justify-center">
+                                <div
+                                  className={`relative flex h-full flex-col justify-between border-2 border-[#f2503f] bg-black/25 ${
+                                    activeAspect === "1:1"
+                                      ? "aspect-square"
+                                      : activeAspect === "16:9"
+                                        ? "aspect-video"
+                                        : "aspect-[9/16]"
+                                  }`}
+                                >
+                                  <div className="flex flex-1 items-start justify-center border-b border-dashed border-[#f2503f]/80 pt-2">
+                                    <span className="font-mono-tech rounded bg-[#f2503f]/90 px-2 py-0.5 text-[9px] font-bold text-white">
+                                      TOP · LEFT SPEAKER
+                                    </span>
+                                  </div>
+                                  <div className="flex flex-1 items-start justify-center pt-2">
+                                    <span className="font-mono-tech rounded bg-[#111111]/85 px-2 py-0.5 text-[9px] font-bold text-white">
+                                      BOTTOM · RIGHT SPEAKER
+                                    </span>
+                                  </div>
                                   {renderCaptionPreview()}
                                 </div>
                               </div>
@@ -3350,6 +3420,22 @@ export default function ProjectStudioPage() {
                         >
                           Edit Words
                         </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowFineTune((v) => !v)}
+                          title="Show or hide fine timing nudge, ending preview, and transition controls"
+                          className={`font-geist inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition ${
+                            showFineTune
+                              ? "bg-[#f2503f] text-white"
+                              : "text-[#6f6f6d] hover:text-[#111111]"
+                          }`}
+                        >
+                          Fine-tune
+                          {!showFineTune &&
+                            activeTransitions.some((t) => t.status === "review") && (
+                              <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                            )}
+                        </button>
                       </div>
                     )}
                   </div>
@@ -3658,7 +3744,10 @@ export default function ProjectStudioPage() {
                     </div>
                   )}
 
-                  {activeClip && words.length > 0 && timingInspection.isValid && (
+                  {showFineTune &&
+                    activeClip &&
+                    words.length > 0 &&
+                    timingInspection.isValid && (
                     <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#deded9] bg-[#f8f8f6] px-3 py-2">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <div className="inline-flex items-center gap-1 rounded-full border border-[#deded9] bg-white px-2 py-0.5 text-[11px]">
@@ -4028,8 +4117,8 @@ export default function ProjectStudioPage() {
                   )}
                 </div>
 
-                {/* Cut-to-Cut Transition Review (Multi-Cut Remixes) */}
-                {activeClip && activeSegments.length > 1 && (
+                {/* Cut-to-Cut Transition Review (Multi-Cut Remixes — inside Fine-tune) */}
+                {showFineTune && activeClip && activeSegments.length > 1 && (
                   <div className="glass-card rounded-[24px] p-5">
                     <div className="flex flex-wrap items-center justify-between gap-2 pb-3 hairline-b">
                       <div>
@@ -5015,6 +5104,22 @@ export default function ProjectStudioPage() {
                                       }`}
                                     >
                                       Fit + Blur
+                                    </button>
+                                    <button
+                                      type="button"
+                                      title="Stack left & right speakers top/bottom for 2-person podcasts and interviews"
+                                      onClick={() =>
+                                        void patchClip(clip.id, {
+                                          layout_mode: "split_screen",
+                                        })
+                                      }
+                                      className={`rounded-full px-2.5 py-1 font-medium transition ${
+                                        clip.layout_mode === "split_screen"
+                                          ? "bg-[#111111] text-white"
+                                          : "text-[#6f6f6d]"
+                                      }`}
+                                    >
+                                      Split Screen
                                     </button>
                                   </div>
                                 </div>

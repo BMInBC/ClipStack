@@ -255,9 +255,10 @@ export function normalizeClipEditData(input: {
       ? raw.output.aspect
       : "9:16";
 
+  const rawLayout = raw.output?.layout_mode ?? input.layoutMode;
   const layoutMode: LayoutMode =
-    raw.output?.layout_mode === "fit_blur" || input.layoutMode === "fit_blur"
-      ? "fit_blur"
+    rawLayout === "fit_blur" || rawLayout === "split_screen"
+      ? rawLayout
       : "crop_9_16";
 
   return {

@@ -257,6 +257,10 @@ export function generateAssCaptions(options: GenerateAssOptions): string {
 
     let cursorCs = Math.round(lineStart * 100);
     const segments: string[] = [];
+    if (preset.popAnimation && !customStyle) {
+      // Snappy scale bounce-in for viral short-form captions
+      segments.push("{\\fscx86\\fscy86\\t(0,90,\\fscx108\\fscy108)\\t(90,175,\\fscx100\\fscy100)}");
+    }
 
     for (let idx = 0; idx < lineWords.length; idx++) {
       const word = lineWords[idx];
@@ -273,7 +277,9 @@ export function generateAssCaptions(options: GenerateAssOptions): string {
 
       const wordDurCs = Math.max(1, wordEndCs - cursorCs);
       const suffix = idx < lineWords.length - 1 ? " " : "";
-      segments.push(`{\\k${wordDurCs}}${escapeAssText(word.w)}${suffix}`);
+      const renderedWord =
+        preset.uppercase && !customStyle ? word.w.toUpperCase() : word.w;
+      segments.push(`{\\k${wordDurCs}}${escapeAssText(renderedWord)}${suffix}`);
 
       cursorCs += wordDurCs;
     }

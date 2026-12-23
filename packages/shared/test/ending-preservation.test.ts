@@ -10,6 +10,7 @@ import {
   snapManualBoundaryEdit,
 } from "../src/context-review.js";
 import { generateSrtCaptions } from "../src/srt-generator.js";
+import { normalizeClipEditData } from "../src/timeline.js";
 import {
   computeSafeSegmentFadeOut,
   resolveAudibleSegmentEndSec,
@@ -190,5 +191,28 @@ describe("Ending Preservation & Post-Speech Fade-Out", () => {
     // Extends past 709.995 so "worries" is fully heard, but stops strictly before "when" (710.24)
     assert.ok(audibleEnd >= 710.18);
     assert.ok(audibleEnd <= 710.22);
+  });
+
+  it("generates uppercase pop-in ASS animations for viral_pop & punch_pill and preserves split_screen layout", () => {
+    const words: WordToken[] = [
+      { w: "ship", s: 0.0, e: 0.4, granularity: "word" },
+      { w: "daily.", s: 0.42, e: 0.9, granularity: "word" },
+    ];
+    const viralAss = generateAssCaptions({
+      words,
+      clipStartSec: 0,
+      clipEndSec: 1.0,
+      captionPreset: "viral_pop",
+    });
+    assert.match(viralAss, /\\fscx86\\fscy86\\t\(0,90,\\fscx108\\fscy108\)/);
+    assert.match(viralAss, /SHIP/);
+    assert.match(viralAss, /DAILY\./);
+
+    const splitEdit = normalizeClipEditData({
+      startSec: 10,
+      endSec: 30,
+      layoutMode: "split_screen",
+    });
+    assert.equal(splitEdit.output.layout_mode, "split_screen");
   });
 });

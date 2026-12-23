@@ -41,7 +41,7 @@ export type ProjectStatus =
   | "ready"
   | "failed";
 
-export type LayoutMode = "crop_9_16" | "fit_blur";
+export type LayoutMode = "crop_9_16" | "fit_blur" | "split_screen";
 
 export type ClipStatus =
   | "draft"
@@ -60,7 +60,9 @@ export type CaptionPresetId =
   | "karaoke_lime"
   | "clean_white"
   | "bold_amber"
-  | "emerald_box";
+  | "emerald_box"
+  | "viral_pop"
+  | "punch_pill";
 
 export type TranscriptTimingGranularity = "word" | "segment" | "none";
 
@@ -129,6 +131,8 @@ export interface CaptionPresetConfig {
   shadowDepth: number;
   bold: boolean;
   borderStyle: 1 | 3;
+  uppercase?: boolean;
+  popAnimation?: boolean;
 }
 
 export const CAPTION_PRESETS: Record<CaptionPresetId, CaptionPresetConfig> = {
@@ -179,6 +183,34 @@ export const CAPTION_PRESETS: Record<CaptionPresetId, CaptionPresetConfig> = {
     shadowDepth: 0,
     bold: true,
     borderStyle: 3,
+  },
+  viral_pop: {
+    id: "viral_pop",
+    label: "Viral Pop",
+    description: "Uppercase bounce-in captions with electric yellow highlight",
+    primaryHex: "#FFE600",
+    secondaryHex: "#FFFFFF",
+    outlineHex: "#000000",
+    outlineWidth: 7,
+    shadowDepth: 3,
+    bold: true,
+    borderStyle: 1,
+    uppercase: true,
+    popAnimation: true,
+  },
+  punch_pill: {
+    id: "punch_pill",
+    label: "Punch Pill",
+    description: "Animated uppercase pill box with high-contrast coral highlight",
+    primaryHex: "#FF5A36",
+    secondaryHex: "#FFFFFF",
+    outlineHex: "#111111",
+    outlineWidth: 10,
+    shadowDepth: 0,
+    bold: true,
+    borderStyle: 3,
+    uppercase: true,
+    popAnimation: true,
   },
 };
 

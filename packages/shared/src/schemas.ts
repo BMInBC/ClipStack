@@ -191,7 +191,7 @@ export const clipUpdateSchema = z
     end_ms: z.number().int().positive().optional(),
     segment_index: z.number().int().nonnegative().max(19).optional(),
     segments: z.array(clipSegmentSchema).min(1).max(20).optional(),
-    layout_mode: z.enum(["crop_9_16", "fit_blur"]).optional(),
+    layout_mode: z.enum(["crop_9_16", "fit_blur", "split_screen"]).optional(),
     aspect_ratio: z.enum(["9:16", "1:1", "16:9"]).optional(),
     resolution: z.enum(["720p", "1080p", "4k"]).optional(),
     moving_subject_track: z.boolean().optional(),

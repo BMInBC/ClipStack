@@ -81,6 +81,18 @@ ALTER TABLE projects
 ALTER TABLE clips
   ADD COLUMN IF NOT EXISTS edit_data JSONB NOT NULL DEFAULT '{}'::jsonb;
 
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'clips_layout_mode_check'
+  ) THEN
+    ALTER TABLE clips DROP CONSTRAINT clips_layout_mode_check;
+  END IF;
+END $$;
+
+ALTER TABLE clips
+  ADD CONSTRAINT clips_layout_mode_check CHECK (layout_mode IN ('crop_9_16', 'fit_blur', 'split_screen'));
+
 ALTER TABLE transcripts
   ADD COLUMN IF NOT EXISTS timing_granularity TEXT NOT NULL DEFAULT 'word';
 
