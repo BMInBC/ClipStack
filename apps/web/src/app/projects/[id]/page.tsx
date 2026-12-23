@@ -810,7 +810,7 @@ export default function ProjectStudioPage() {
         Boolean(standby) &&
         standby!.readyState >= 2 &&
         !standby!.seeking &&
-        Math.abs(standby!.currentTime - targetTime) <= 0.18;
+        Math.abs(standby!.currentTime - targetTime) <= 0.1;
 
       if (canInstantSwap && standby) {
         const outgoing = getActiveVideo();
@@ -1204,15 +1204,27 @@ export default function ProjectStudioPage() {
     }
     if (effectivePlayerMode === "proxy" && activeSegments.length > 0) {
       setClipBoundedMode(true);
-      const matchIdx = activeSegments.findIndex(
-        (s) => video.currentTime >= s.start_sec - 0.05 && video.currentTime < s.end_sec - 0.08,
+      const curIdx = Math.min(
+        Math.max(0, activeSegmentIndexRef.current),
+        activeSegments.length - 1,
       );
-      if (matchIdx === -1) {
+      const curSeg = activeSegments[curIdx]!;
+      const lastSeg = activeSegments[activeSegments.length - 1]!;
+      const atClipEnd =
+        curIdx === activeSegments.length - 1 &&
+        video.currentTime >= lastSeg.end_sec - 0.08;
+      if (atClipEnd) {
         seekProxyToSegment(0, activeSegments[0]!.start_sec, true);
         return;
       }
-      activeSegmentIndexRef.current = matchIdx;
-      preloadStandbyAt(getNextPreloadTime(matchIdx));
+      if (
+        video.currentTime < curSeg.start_sec - 0.15 ||
+        video.currentTime >= curSeg.end_sec - 0.05
+      ) {
+        seekProxyToSegment(curIdx, curSeg.start_sec, true);
+        return;
+      }
+      preloadStandbyAt(getNextPreloadTime(curIdx));
     }
     void video.play().catch(() => {
       if (video.paused) setIsPlaying(false);
@@ -2813,38 +2825,8 @@ export default function ProjectStudioPage() {
                           }}
                           onPlay={(e) => {
                             if (e.currentTarget !== getActiveVideo()) return;
+                            isPlayingRef.current = true;
                             setIsPlaying(true);
-                            const v = e.currentTarget;
-                            if (
-                              effectivePlayerMode === "proxy" &&
-                              clipBoundedMode &&
-                              activeSegments.length > 0 &&
-                              !seekingTargetRef.current
-                            ) {
-                              const t = v.currentTime;
-                              const curTracked =
-                                activeSegments[activeSegmentIndexRef.current];
-                              const staysInTracked =
-                                Boolean(curTracked) &&
-                                t >= curTracked!.start_sec - 0.12 &&
-                                t < curTracked!.end_sec - 0.08;
-                              if (!staysInTracked) {
-                                const insideIdx = activeSegments.findIndex(
-                                  (s) =>
-                                    t >= s.start_sec - 0.12 &&
-                                    t < s.end_sec - 0.08,
-                                );
-                                if (insideIdx === -1) {
-                                  seekProxyToSegment(
-                                    0,
-                                    activeSegments[0]!.start_sec,
-                                    true,
-                                  );
-                                } else {
-                                  activeSegmentIndexRef.current = insideIdx;
-                                }
-                              }
-                            }
                           }}
                           onPause={(e) => {
                             if (e.currentTarget !== getActiveVideo()) return;
@@ -2910,37 +2892,8 @@ export default function ProjectStudioPage() {
                             }}
                             onPlay={(e) => {
                               if (e.currentTarget !== getActiveVideo()) return;
+                              isPlayingRef.current = true;
                               setIsPlaying(true);
-                              const v = e.currentTarget;
-                              if (
-                                clipBoundedMode &&
-                                activeSegments.length > 0 &&
-                                !seekingTargetRef.current
-                              ) {
-                                const t = v.currentTime;
-                                const curTracked =
-                                  activeSegments[activeSegmentIndexRef.current];
-                                const staysInTracked =
-                                  Boolean(curTracked) &&
-                                  t >= curTracked!.start_sec - 0.12 &&
-                                  t < curTracked!.end_sec - 0.08;
-                                if (!staysInTracked) {
-                                  const insideIdx = activeSegments.findIndex(
-                                    (s) =>
-                                      t >= s.start_sec - 0.12 &&
-                                      t < s.end_sec - 0.08,
-                                  );
-                                  if (insideIdx === -1) {
-                                    seekProxyToSegment(
-                                      0,
-                                      activeSegments[0]!.start_sec,
-                                      true,
-                                    );
-                                  } else {
-                                    activeSegmentIndexRef.current = insideIdx;
-                                  }
-                                }
-                              }
                             }}
                             onPause={(e) => {
                               if (e.currentTarget !== getActiveVideo()) return;
