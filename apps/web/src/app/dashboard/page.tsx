@@ -136,6 +136,7 @@ async function uploadPartWithRetry(
   blob: Blob,
   onProgress: (loadedBytes: number) => void,
   retries = 3,
+  onRetry?: (attempt: number) => void,
 ): Promise<string> {
   let attempt = 0;
   while (true) {
@@ -166,6 +167,7 @@ async function uploadPartWithRetry(
     } catch (err) {
       attempt += 1;
       if (attempt >= retries) throw err;
+      onRetry?.(attempt);
       await new Promise((r) => setTimeout(r, 800 * attempt));
     }
   }
@@ -415,7 +417,7 @@ export default function DashboardPage() {
     setErrorMsg(null);
     setUploading(true);
     setUploadPercent(0);
-    setUploadStatusText("Initializing multipart upload...");
+    setUploadStatusText("Preparing upload...");
 
     try {
       const mimeType = inferMimeType(selectedFile);
@@ -457,16 +459,23 @@ export default function DashboardPage() {
       const partLoadedBytes = new Array<number>(parts.length).fill(0);
       const completedParts: Array<{ PartNumber: number; ETag: string }> = [];
 
+      // Never let the bar move backwards: when a part is retried its bytes restart
+      // from 0, so hold the highest shown value until real progress catches up.
+      let highestPct = 0;
       const updateTotalProgress = () => {
         const sum = partLoadedBytes.reduce((acc, v) => acc + v, 0);
         const pct = Math.min(
           99,
           Math.round((sum / Math.max(1, selectedFile.size)) * 100),
         );
-        setUploadPercent(pct);
+        if (pct > highestPct) {
+          highestPct = pct;
+          setUploadPercent(pct);
+        }
       };
 
-      setUploadStatusText(`Uploading ${parts.length} chunk(s) directly to S3...`);
+      const uploadingText = "Uploading your video...";
+      setUploadStatusText(uploadingText);
 
       // 3 concurrent chunk uploads
       let cursor = 0;
@@ -481,10 +490,20 @@ export default function DashboardPage() {
           const end = Math.min(selectedFile.size, start + partSize);
           const chunk = selectedFile.slice(start, end);
 
-          const etag = await uploadPartWithRetry(part.url, chunk, (loaded) => {
-            partLoadedBytes[idx] = loaded;
-            updateTotalProgress();
-          });
+          const etag = await uploadPartWithRetry(
+            part.url,
+            chunk,
+            (loaded) => {
+              partLoadedBytes[idx] = loaded;
+              setUploadStatusText(uploadingText);
+              updateTotalProgress();
+            },
+            3,
+            () => {
+              partLoadedBytes[idx] = 0;
+              setUploadStatusText("Connection hiccup, reconnecting...");
+            },
+          );
 
           partLoadedBytes[idx] = chunk.size;
           updateTotalProgress();
@@ -494,7 +513,7 @@ export default function DashboardPage() {
 
       await Promise.all(Array.from({ length: concurrency }, () => worker()));
 
-      setUploadStatusText("Finalizing upload & queuing ingest...");
+      setUploadStatusText("Finishing upload...");
       const completeRes = await fetch("/api/uploads/complete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
