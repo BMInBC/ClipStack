@@ -22,6 +22,8 @@ export async function GET(request: Request) {
       userCountsRes,
       usersRes,
       projectsCountRes,
+      clipsStatsRes,
+      exportsCountRes,
       openReportsCountRes,
       reportsRes,
       flaggedUsersRes,
@@ -79,6 +81,23 @@ export async function GET(request: Request) {
       ),
       pool.query<{ total: number }>(
         "SELECT COUNT(*)::int AS total FROM projects",
+      ),
+      pool.query<{
+        total_clips: number;
+        completed_clips: number;
+        remix_clips: number;
+      }>(
+        `SELECT COUNT(*)::int AS total_clips,
+                COUNT(*) FILTER (WHERE status = 'completed')::int AS completed_clips,
+                COUNT(*) FILTER (
+                  WHERE jsonb_typeof(segments) = 'array' AND jsonb_array_length(segments) > 1
+                )::int AS remix_clips
+         FROM clips`,
+      ),
+      pool.query<{ total_exports: number; exports_last_7d: number }>(
+        `SELECT COUNT(*)::int AS total_exports,
+                COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '7 days')::int AS exports_last_7d
+         FROM export_events`,
       ),
       pool.query<{ total: number }>(
         "SELECT COUNT(*)::int AS total FROM content_reports WHERE status = 'open'",
@@ -197,6 +216,18 @@ export async function GET(request: Request) {
       ),
     }));
 
+    const clipRow = clipsStatsRes.rows[0];
+    const exportRow = exportsCountRes.rows[0];
+    const totalClipsGenerated = clipRow?.total_clips ?? 0;
+    const completedClips = clipRow?.completed_clips ?? 0;
+    const remixClips = clipRow?.remix_clips ?? 0;
+    const singleClips = Math.max(0, totalClipsGenerated - remixClips);
+    const totalClipsExported = Math.max(
+      exportRow?.total_exports ?? 0,
+      completedClips,
+    );
+    const exportsLast7d = exportRow?.exports_last_7d ?? 0;
+
     const cfg = getImportConfig();
     return NextResponse.json({
       stats: {
@@ -207,6 +238,12 @@ export async function GET(request: Request) {
         activeSubscriptions,
         suspendedUsers,
         totalProjects: projectsCountRes.rows[0]?.total ?? 0,
+        totalClipsGenerated,
+        singleClips,
+        remixClips,
+        totalClipsExported,
+        completedClips,
+        exportsLast7d,
         openReports: openReportsCountRes.rows[0]?.total ?? 0,
         unreadMessages: unreadMessagesCountRes.rows[0]?.total ?? 0,
         freeRetentionDays: PLAN_CONFIG.free.mediaRetentionDays ?? 30,

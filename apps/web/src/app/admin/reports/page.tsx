@@ -16,6 +16,12 @@ interface AdminStats {
   activeSubscriptions: number;
   suspendedUsers: number;
   totalProjects: number;
+  totalClipsGenerated?: number;
+  singleClips?: number;
+  remixClips?: number;
+  totalClipsExported?: number;
+  completedClips?: number;
+  exportsLast7d?: number;
   openReports: number;
   unreadMessages?: number;
   freeRetentionDays: number;
@@ -406,7 +412,7 @@ export default function AdminReportsPage() {
             )}
 
             {/* KPI Summary Cards */}
-            <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
               <div className="rounded-[24px] bg-[#111111] p-5 text-white">
                 <p className="font-mono-tech text-[10px] uppercase tracking-wider text-white/55">
                   Total Users
@@ -424,13 +430,13 @@ export default function AdminReportsPage() {
 
               <div className="rounded-[24px] bg-white p-5 shadow-sm">
                 <p className="font-mono-tech text-[10px] uppercase tracking-wider text-[#6f6f6d]">
-                  Active Paystack Plans
+                  Active Subscriptions
                 </p>
                 <p className="mt-1 text-3xl font-medium tracking-tight text-[#111111]">
                   {stats?.activeSubscriptions ?? "—"}
                 </p>
                 <p className="mt-1.5 text-[11px] text-[#6f6f6d]">
-                  Recurring monthly subscriptions
+                  Recurring monthly plans
                 </p>
               </div>
 
@@ -444,6 +450,36 @@ export default function AdminReportsPage() {
                 <p className="mt-1.5 text-[11px] text-[#6f6f6d]">
                   Free clears at {stats?.freeRetentionDays ?? 30}d
                 </p>
+              </div>
+
+              <div className="rounded-[24px] bg-white p-5 shadow-sm">
+                <p className="font-mono-tech text-[10px] uppercase tracking-wider text-[#6f6f6d]">
+                  Clips Generated
+                </p>
+                <p className="mt-1 text-3xl font-medium tracking-tight text-[#111111]">
+                  {stats?.totalClipsGenerated ?? "—"}
+                </p>
+                {stats && (
+                  <p className="mt-1.5 text-[11px] text-[#6f6f6d]">
+                    {stats.singleClips ?? 0} single · {stats.remixClips ?? 0}{" "}
+                    remixes
+                  </p>
+                )}
+              </div>
+
+              <div className="rounded-[24px] bg-white p-5 shadow-sm">
+                <p className="font-mono-tech text-[10px] uppercase tracking-wider text-[#6f6f6d]">
+                  Clips Exported
+                </p>
+                <p className="mt-1 text-3xl font-medium tracking-tight text-emerald-700">
+                  {stats?.totalClipsExported ?? "—"}
+                </p>
+                {stats && (
+                  <p className="mt-1.5 text-[11px] text-[#6f6f6d]">
+                    {stats.exportsLast7d ?? 0} in last 7d ·{" "}
+                    {stats.completedClips ?? 0} unique clips
+                  </p>
+                )}
               </div>
 
               <div className="rounded-[24px] bg-white p-5 shadow-sm">
