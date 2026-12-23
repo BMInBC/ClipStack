@@ -56,7 +56,18 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
     const proxyPath = path.join(workDir, "proxy.mp4");
     const audioPath = path.join(workDir, "audio.mp3");
 
-    await downloadObjectToFile(project.source_r2_key, sourcePath);
+    let lastDownloadEmit = 5;
+    await downloadObjectToFile(
+      project.source_r2_key,
+      sourcePath,
+      (loaded, total) => {
+        const pct = 5 + Math.round((loaded / Math.max(1, total)) * 11);
+        if (pct > lastDownloadEmit) {
+          lastDownloadEmit = pct;
+          void emitIngestProgress(pct, "Downloading source video...");
+        }
+      },
+    );
 
     await emitIngestProgress(16, "Probing video metadata...");
     const probe = await runFfprobe(sourcePath);

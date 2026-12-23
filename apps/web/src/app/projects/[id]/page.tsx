@@ -355,7 +355,7 @@ export default function ProjectStudioPage() {
   const [loading, setLoading] = useState(true);
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [stageProgress, setStageProgress] = useState<
-    Record<string, { percent: number; label?: string }>
+    Record<string, { percent: number; label?: string; real?: number }>
   >({});
 
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
@@ -560,6 +560,10 @@ export default function ProjectStudioPage() {
                 [nextStatus]: {
                   percent: Math.max(existing?.percent ?? 0, incomingPct),
                   label: msg.stageLabel ?? existing?.label,
+                  real:
+                    typeof msg.percent === "number"
+                      ? Math.max(existing?.real ?? 0, incomingPct)
+                      : existing?.real,
                 },
               };
             });
@@ -634,16 +638,21 @@ export default function ProjectStudioPage() {
       };
     });
 
+    // Only trickle a little ahead of the last real worker milestone, so the bar
+    // never races to 92% while the worker is still on an early step.
     const timer = setInterval(() => {
       setStageProgress((prev) => {
-        const current = prev[activeStatus]?.percent ?? 12;
-        if (current >= 92) return prev;
-        const step = Math.max(1, Math.round((92 - current) * 0.1));
+        const entry = prev[activeStatus];
+        const current = entry?.percent ?? 12;
+        const real = entry?.real ?? 5;
+        const cap = Math.min(92, real + 8);
+        if (current >= cap) return prev;
+        const step = Math.max(1, Math.round((cap - current) * 0.15));
         return {
           ...prev,
           [activeStatus]: {
-            percent: Math.min(92, current + step),
-            label: prev[activeStatus]?.label,
+            ...entry,
+            percent: Math.min(cap, current + step),
           },
         };
       });

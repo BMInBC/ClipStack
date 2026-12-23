@@ -270,6 +270,7 @@ async function withS3Retry<T>(
 export async function downloadObjectToFile(
   key: string,
   destinationPath: string,
+  onProgress?: (loadedBytes: number, totalBytes: number) => void,
 ): Promise<void> {
   await withS3Retry(async () => {
     const client = getS3Client();
@@ -282,7 +283,16 @@ export async function downloadObjectToFile(
     if (!res.Body) {
       throw new Error(`Empty S3 response body for key: ${key}`);
     }
-    await pipeline(res.Body as Readable, createWriteStream(destinationPath));
+    const body = res.Body as Readable;
+    const totalBytes = Number(res.ContentLength ?? 0);
+    if (onProgress && totalBytes > 0) {
+      let loaded = 0;
+      body.on("data", (chunk: Buffer) => {
+        loaded += chunk.length;
+        onProgress(loaded, totalBytes);
+      });
+    }
+    await pipeline(body, createWriteStream(destinationPath));
   });
 }
 
