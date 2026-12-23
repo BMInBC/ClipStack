@@ -772,6 +772,7 @@ export default function ProjectStudioPage() {
       if (
         standby.paused &&
         !standby.seeking &&
+        standby.currentTime >= targetTime - 0.05 &&
         Math.abs(standby.currentTime - targetTime) <= 0.08
       ) {
         return;
@@ -808,9 +809,10 @@ export default function ProjectStudioPage() {
       const canInstantSwap =
         effectivePlayerMode === "proxy" &&
         Boolean(standby) &&
-        standby!.readyState >= 2 &&
+        standby!.readyState >= 3 &&
         !standby!.seeking &&
-        Math.abs(standby!.currentTime - targetTime) <= 0.1;
+        standby!.currentTime >= targetTime - 0.05 &&
+        Math.abs(standby!.currentTime - targetTime) <= 0.08;
 
       if (canInstantSwap && standby) {
         const outgoing = getActiveVideo();
@@ -856,7 +858,8 @@ export default function ProjectStudioPage() {
           standbyTargetRef.current = nextPreload;
           if (
             outgoing.readyState >= 1 &&
-            Math.abs(outgoing.currentTime - nextPreload) > 0.08
+            (Math.abs(outgoing.currentTime - nextPreload) > 0.04 ||
+              outgoing.currentTime < nextPreload - 0.02)
           ) {
             outgoing.currentTime = nextPreload;
           }
@@ -973,10 +976,15 @@ export default function ProjectStudioPage() {
     if (seekingTargetRef.current) {
       const target = seekingTargetRef.current;
       const elapsedMs = performance.now() - target.startedAt;
-      // Only clear once the video has actually landed near targetTime (or after 5s timeout)
+      // Never clear while the browser is actively seeking (unless 5s timeout);
+      // closely-spaced cuts (e.g. after Clean Pauses & Fillers) can start within
+      // 0.3s of the previous cut's end and would otherwise clear prematurely.
+      if (video.seeking && elapsedMs <= 5000) {
+        return;
+      }
       if (
-        Math.abs(t - target.targetTime) <= 0.45 ||
-        elapsedMs > 5000
+        Math.abs(t - target.targetTime) <= 0.25 ||
+        elapsedMs > 500
       ) {
         seekingTargetRef.current = null;
       } else {
@@ -995,29 +1003,21 @@ export default function ProjectStudioPage() {
     }
 
     const shouldKeepPlaying = isPlayingRef.current || !video.paused;
-    let segIdx = Math.min(
+    const segIdx = Math.min(
       Math.max(0, activeSegmentIndexRef.current),
       activeSegments.length - 1,
     );
-    const tracked = activeSegments[segIdx]!;
-
-    // If playback drifted far outside the currently tracked cut (e.g. a seek missed
-    // its target or landed early on a keyframe), re-seek to the tracked cut itself
-    // instead of jumping back to Cut 1.
-    if (t < tracked.start_sec - 0.5 || t > tracked.end_sec + 0.6) {
-      seekProxyToSegment(segIdx, tracked.start_sec, shouldKeepPlaying);
-      return;
-    }
-
-    const currentSeg = tracked;
+    const currentSeg = activeSegments[segIdx]!;
     const nextSeg = activeSegments[segIdx + 1];
     const audibleEndSec = resolveAudibleSegmentEndSec(words, currentSeg, {
       isLastSegment: !nextSeg,
       sourceDurationSec: project?.duration_sec,
       granularityHint: transcriptGranularity,
     });
-    // Do not cut early: wait until the audible tail of the final word finishes
-    // (and add 60ms audio-buffer flush margin on the final cut before pausing).
+    // Check end-of-cut BEFORE any early-drift check so overshooting a cut end
+    // always advances to the next cut instead of replaying the current cut.
+    // Wait until the audible tail of the final word finishes (plus 60ms audio
+    // buffer flush margin on the final cut before pausing).
     const triggerAtSec = nextSeg ? audibleEndSec : audibleEndSec + 0.06;
     if (t >= triggerAtSec) {
       if (nextSeg) {
@@ -1035,6 +1035,14 @@ export default function ProjectStudioPage() {
         video.currentTime = audibleEndSec;
         setCurrentTime(audibleEndSec);
       }
+      return;
+    }
+
+    // Only pull forward if playback is meaningfully before the tracked cut's start
+    // (never rewind on overshoot).
+    if (t < currentSeg.start_sec - 0.75) {
+      seekProxyToSegment(segIdx, currentSeg.start_sec, shouldKeepPlaying);
+      return;
     }
   }, [
     effectivePlayerMode,
