@@ -26,6 +26,7 @@ import {
   normalizeClipEditData,
   normalizeClipSegments,
   type RenderJobPayload,
+  resolveAudibleSegmentEndSec,
   resolveEffectivePlanTier,
   type WordToken,
 } from "@clipstack/shared";
@@ -166,7 +167,7 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
       resolution,
     );
 
-    const segments: ClipSegment[] =
+    const rawSegments: ClipSegment[] =
       editData.segments.length > 0
         ? editData.segments.map((s) => ({
             start_sec: Number((s.start_ms / 1000).toFixed(3)),
@@ -184,13 +185,27 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
             row.segments,
           );
 
+    const words = Array.isArray(row.words) ? row.words : [];
+    const sourceDurationSec = row.edit_timeline?.source?.duration_ms
+      ? row.edit_timeline.source.duration_ms / 1000
+      : null;
+
+    // Ensure every segment preserves enough vocal tail after its final spoken word
+    // (clamped before the next word) so the last word is always fully audible.
+    const segments: ClipSegment[] = rawSegments.map((seg, idx) => ({
+      ...seg,
+      end_sec: resolveAudibleSegmentEndSec(words, seg, {
+        isLastSegment: idx === rawSegments.length - 1,
+        sourceDurationSec,
+      }),
+    }));
+
     const startSec = segments[0]!.start_sec;
     const endSec = segments[segments.length - 1]!.end_sec;
     const totalDurationSec = Math.max(
       0.5,
       Number(getSegmentsTotalDuration(segments).toFixed(3)),
     );
-    const words = Array.isArray(row.words) ? row.words : [];
 
     const brandKitsAllowed = hasPlanFeature(effectivePlan, "brand_kits");
     const rawKit = row.team_id ? row.team_brand_kit : row.user_brand_kit;

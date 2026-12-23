@@ -87,6 +87,63 @@ export interface SafeSegmentFadeOut {
 }
 
 /**
+ * Ensures a segment's end timestamp leaves enough vocal tail after the last
+ * spoken word inside the segment so the final word is always fully heard
+ * (both in browser preview and FFmpeg export), while strictly clamping before
+ * the next spoken word so it never leaks into the clip.
+ */
+export function resolveAudibleSegmentEndSec(
+  words: WordToken[],
+  seg: ClipSegment,
+  options?: {
+    isLastSegment?: boolean;
+    sourceDurationSec?: number | null;
+    granularityHint?: TranscriptTimingGranularity | null;
+    minTailSec?: number;
+  },
+): number {
+  if (!Number.isFinite(seg.end_sec) || !Number.isFinite(seg.start_sec)) {
+    return seg.end_sec;
+  }
+  const inspection = inspectTranscriptTiming(words, options?.granularityHint);
+  if (!inspection.isValid || words.length === 0) {
+    return seg.end_sec;
+  }
+
+  let endIdx =
+    typeof seg.end_word_idx === "number" &&
+    seg.end_word_idx >= 0 &&
+    seg.end_word_idx < words.length
+      ? seg.end_word_idx
+      : findWordSpanForRange(words, seg.start_sec, seg.end_sec).endIdx;
+
+  if (endIdx === -1) return seg.end_sec;
+
+  const lastWord = words[endIdx]!;
+  const desiredTail =
+    options?.minTailSec ?? (options?.isLastSegment ? 0.22 : 0.12);
+  const desiredEnd = lastWord.e + desiredTail;
+
+  if (seg.end_sec >= desiredEnd) {
+    return seg.end_sec;
+  }
+
+  const nextWord = endIdx < words.length - 1 ? words[endIdx + 1]! : null;
+  const maxByNextWord = nextWord
+    ? Math.max(seg.end_sec, nextWord.s - 0.02)
+    : desiredEnd;
+  const maxBySource =
+    typeof options?.sourceDurationSec === "number" &&
+    Number.isFinite(options.sourceDurationSec) &&
+    options.sourceDurationSec > 0
+      ? options.sourceDurationSec
+      : desiredEnd;
+
+  const resolved = Math.min(desiredEnd, maxByNextWord, maxBySource);
+  return Number(Math.max(seg.end_sec, resolved).toFixed(3));
+}
+
+/**
  * Computes a post-speech fade-out envelope for a segment so that NO automatic fade
  * ever becomes audible before the final detected spoken word finishes (including a
  * 120ms vocal-tail buffer to account for ASR end-timestamp lag and natural decay).

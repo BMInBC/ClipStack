@@ -43,6 +43,7 @@ import {
   type PlanDefinition,
   type PlanTier,
   type ProjectStatus,
+  resolveAudibleSegmentEndSec,
   snapManualBoundaryEdit,
   TARGET_PLATFORMS,
   type TargetPlatform,
@@ -1009,9 +1010,15 @@ export default function ProjectStudioPage() {
 
     const currentSeg = tracked;
     const nextSeg = activeSegments[segIdx + 1];
-    // Trigger immediately before segment end so pre-cued dual-deck swap is razor-sharp.
-    const cutTriggerOffset = nextSeg ? 0.015 : 0.03;
-    if (t >= currentSeg.end_sec - cutTriggerOffset) {
+    const audibleEndSec = resolveAudibleSegmentEndSec(words, currentSeg, {
+      isLastSegment: !nextSeg,
+      sourceDurationSec: project?.duration_sec,
+      granularityHint: transcriptGranularity,
+    });
+    // Do not cut early: wait until the audible tail of the final word finishes
+    // (and add 60ms audio-buffer flush margin on the final cut before pausing).
+    const triggerAtSec = nextSeg ? audibleEndSec : audibleEndSec + 0.06;
+    if (t >= triggerAtSec) {
       if (nextSeg) {
         seekProxyToSegment(segIdx + 1, nextSeg.start_sec, shouldKeepPlaying);
         return;
@@ -1024,18 +1031,19 @@ export default function ProjectStudioPage() {
         isPlayingRef.current = false;
         setIsPlaying(false);
         seekingTargetRef.current = null;
-        video.currentTime = currentSeg.end_sec;
-        setCurrentTime(currentSeg.end_sec);
+        video.currentTime = audibleEndSec;
+        setCurrentTime(audibleEndSec);
       }
     }
   }, [
     effectivePlayerMode,
     clipBoundedMode,
     activeSegments,
+    words,
+    project?.duration_sec,
+    transcriptGranularity,
     loopClip,
     getActiveVideo,
-    getNextPreloadTime,
-    preloadStandbyAt,
     seekProxyToSegment,
   ]);
 
@@ -3842,7 +3850,7 @@ export default function ProjectStudioPage() {
 
                           return visibleIndices.map((idx) => {
                             const token = words[idx]!;
-                            const transcriptSyncTime = currentTime + 0.08;
+                            const transcriptSyncTime = currentTime;
                             const isCurrent =
                               transcriptSyncTime >= token.s &&
                               transcriptSyncTime <= token.e + 0.04;

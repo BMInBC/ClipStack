@@ -10,7 +10,10 @@ import {
   snapManualBoundaryEdit,
 } from "../src/context-review.js";
 import { generateSrtCaptions } from "../src/srt-generator.js";
-import { computeSafeSegmentFadeOut } from "../src/transition-review.js";
+import {
+  computeSafeSegmentFadeOut,
+  resolveAudibleSegmentEndSec,
+} from "../src/transition-review.js";
 import type { WordToken } from "../src/types.js";
 
 describe("Ending Preservation & Post-Speech Fade-Out", () => {
@@ -168,5 +171,24 @@ describe("Ending Preservation & Post-Speech Fade-Out", () => {
     });
     assert.ok(snapped !== null);
     assert.ok(snapped.startSec > 12.45 && snapped.startSec < 12.6);
+  });
+
+  it("extends tight segment endings to preserve the final spoken word without leaking the next word", () => {
+    const words: WordToken[] = [
+      { w: "lot", s: 709.2, e: 709.4, granularity: "word" },
+      { w: "of", s: 709.42, e: 709.56, granularity: "word" },
+      { w: "worries", s: 709.58, e: 709.98, granularity: "word" },
+      { w: "when", s: 710.24, e: 710.45, granularity: "word" },
+    ];
+
+    // Legacy tight clip ending only 15ms after "worries"
+    const audibleEnd = resolveAudibleSegmentEndSec(
+      words,
+      { start_sec: 709.2, end_sec: 709.995 },
+      { isLastSegment: true, sourceDurationSec: 900 },
+    );
+    // Extends past 709.995 so "worries" is fully heard, but stops strictly before "when" (710.24)
+    assert.ok(audibleEnd >= 710.18);
+    assert.ok(audibleEnd <= 710.22);
   });
 });
