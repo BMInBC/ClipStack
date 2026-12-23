@@ -126,7 +126,7 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
         "-ar",
         "16000",
         "-b:a",
-        "64k",
+        "24k",
         audioPath,
       ],
       timeoutMs: 10 * 60 * 1000,
