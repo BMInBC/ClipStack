@@ -12,13 +12,23 @@ export function getRedisUrl(): string {
 }
 
 export function createBullConnection(): Redis {
-  return new Redis(getRedisUrl(), {
+  const conn = new Redis(getRedisUrl(), {
     maxRetriesPerRequest: null,
+    connectTimeout: 15_000,
   });
+  conn.on("error", (err) => {
+    console.error("[worker:redis] connection error:", err.message);
+  });
+  return conn;
 }
 
 export const pubRedis = new Redis(getRedisUrl(), {
-  maxRetriesPerRequest: null,
+  maxRetriesPerRequest: 1,
+  enableOfflineQueue: false,
+  connectTimeout: 10_000,
+});
+pubRedis.on("error", (err) => {
+  console.error("[worker:redis] pub error:", err.message);
 });
 
 export const mediaFastQueue = new Queue(QUEUE_MEDIA_FAST, {
@@ -41,8 +51,21 @@ export const mediaRenderQueue = new Queue(QUEUE_MEDIA_RENDER, {
 });
 
 export async function publishProjectEvent(event: ProjectSseEvent): Promise<void> {
-  await pubRedis.publish(
-    projectEventsChannel(event.projectId),
-    JSON.stringify(event),
-  );
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      pubRedis.publish(
+        projectEventsChannel(event.projectId),
+        JSON.stringify(event),
+      ),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("Redis publish timed out after 2s")),
+          2000,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }

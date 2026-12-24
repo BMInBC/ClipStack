@@ -9,16 +9,39 @@ import { downloadObjectToFile, uploadFileToS3 } from "@clipstack/shared/storage"
 import { checkProjectCreditBalanceBeforeAnalysis } from "../credits.js";
 import { ensureWorkerSchema, pool } from "../db.js";
 import { runFfmpeg, runFfprobe } from "../ffmpeg.js";
-import { mediaFastQueue, publishProjectEvent } from "../redis.js";
+import {
+  createProgressReporter,
+  markProjectFailed,
+  reportStageProgress,
+} from "../progress.js";
+import { mediaFastQueue } from "../redis.js";
 
 const MAX_DURATION_SEC = Number.parseInt(
   process.env.MAX_VIDEO_DURATION_SEC || "10800",
+  10,
+);
+const PROXY_ENCODE_TIMEOUT_MS = Number.parseInt(
+  process.env.INGEST_PROXY_TIMEOUT_MS || String(45 * 60 * 1000),
+  10,
+);
+const AUDIO_EXTRACT_TIMEOUT_MS = Number.parseInt(
+  process.env.INGEST_AUDIO_TIMEOUT_MS || String(15 * 60 * 1000),
+  10,
+);
+const PROBE_TIMEOUT_MS = Number.parseInt(
+  process.env.FFPROBE_TIMEOUT_MS || "30000",
   10,
 );
 
 export async function processIngestJob(payload: IngestJobPayload): Promise<void> {
   const { projectId } = payload;
   const workDir = path.join(os.tmpdir(), "jobs", `ingest-${projectId}-${Date.now()}`);
+  const progress = createProgressReporter({
+    projectId,
+    status: "ingesting",
+    initialPercent: 5,
+    initialLabel: "Downloading source video...",
+  });
 
   try {
     await ensureWorkerSchema();
@@ -32,22 +55,8 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
       throw new Error(`Project not found: ${projectId}`);
     }
 
-    const emitIngestProgress = async (percent: number, stageLabel: string) => {
-      await publishProjectEvent({
-        type: "project.status",
-        projectId,
-        status: "ingesting",
-        percent: Math.min(100, Math.max(0, Math.round(percent))),
-        stageLabel,
-        timestamp: new Date().toISOString(),
-      }).catch(() => {});
-    };
-
-    await pool.query(
-      "UPDATE projects SET status = 'ingesting', error_message = NULL WHERE id = $1",
-      [projectId],
-    );
-    await emitIngestProgress(5, "Downloading source video...");
+    await progress.emit(5, "Downloading source video...");
+    progress.startHeartbeat();
 
     await mkdir(workDir, { recursive: true });
     const sourcePath = path.join(workDir, "source");
@@ -60,15 +69,15 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
       sourcePath,
       (loaded, total) => {
         const pct = 5 + Math.round((loaded / Math.max(1, total)) * 11);
-        if (pct > lastDownloadEmit) {
+        if (pct >= lastDownloadEmit + 1) {
           lastDownloadEmit = pct;
-          void emitIngestProgress(pct, "Downloading source video...");
+          void progress.emit(pct, "Downloading source video...");
         }
       },
     );
 
-    await emitIngestProgress(16, "Probing video metadata...");
-    const probe = await runFfprobe(sourcePath);
+    await progress.emit(17, "Probing video metadata...");
+    const probe = await runFfprobe(sourcePath, PROBE_TIMEOUT_MS);
     if (probe.durationSec > MAX_DURATION_SEC) {
       throw new Error(
         `Video duration (${Math.round(probe.durationSec)}s) exceeds maximum allowed (${MAX_DURATION_SEC}s).`,
@@ -82,7 +91,7 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
     const audioKey = `audio/${projectId}/audio.mp3`;
 
     // Generate 480p H.264 browser proxy AND extract/upload 16 kHz mono MP3 in parallel
-    await emitIngestProgress(20, "Preparing preview & audio track...");
+    await progress.emit(20, "Preparing preview & audio track...");
     let lastProxyEmit = 20;
     const totalUs = Math.max(1, probe.durationSec * 1_000_000);
 
@@ -120,12 +129,12 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
           "pipe:1",
           proxyPath,
         ],
-        timeoutMs: 25 * 60 * 1000,
+        timeoutMs: PROXY_ENCODE_TIMEOUT_MS,
         onProgressUs: (outTimeUs) => {
           const pct = Math.min(78, 20 + Math.round((outTimeUs / totalUs) * 58));
           if (pct >= lastProxyEmit + 4) {
             lastProxyEmit = pct;
-            void emitIngestProgress(pct, "Preparing preview video...");
+            void progress.emit(pct, "Preparing preview video...");
           }
         },
       });
@@ -145,7 +154,7 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
           "24k",
           audioPath,
         ],
-        timeoutMs: 10 * 60 * 1000,
+        timeoutMs: AUDIO_EXTRACT_TIMEOUT_MS,
       });
       await uploadFileToS3(audioKey, audioPath, "audio/mpeg");
     };
@@ -153,7 +162,7 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
     await Promise.all([encodeProxy(), extractAndUploadAudio()]);
 
     // Verify the preview video is complete before saving it (never ship a broken file)
-    const proxyProbe = await runFfprobe(proxyPath);
+    const proxyProbe = await runFfprobe(proxyPath, PROBE_TIMEOUT_MS);
     if (
       !proxyProbe.hasVideoStream ||
       Math.abs(proxyProbe.durationSec - probe.durationSec) > Math.max(3, probe.durationSec * 0.03)
@@ -163,7 +172,7 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
       );
     }
 
-    await emitIngestProgress(85, "Uploading preview video...");
+    await progress.emit(85, "Uploading preview video...");
     await uploadFileToS3(proxyKey, proxyPath, "video/mp4");
 
     const initialTimeline = buildProjectEditTimeline({
@@ -189,7 +198,10 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
            face_track = '[]'::jsonb,
            edit_timeline = $7::jsonb,
            status = 'transcribing',
-           error_message = NULL
+           progress_percent = 5,
+           progress_label = 'Starting speech transcription...',
+           error_message = NULL,
+           updated_at = NOW()
        WHERE id = $8`,
       [
         proxyKey,
@@ -203,14 +215,13 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
       ],
     );
 
-    await publishProjectEvent({
-      type: "project.status",
+    progress.stop();
+    await reportStageProgress(
       projectId,
-      status: "transcribing",
-      percent: 5,
-      stageLabel: "Starting speech transcription...",
-      timestamp: new Date().toISOString(),
-    });
+      "transcribing",
+      5,
+      "Starting speech transcription...",
+    );
 
     await mediaFastQueue.add("transcribe", { projectId });
 
@@ -222,20 +233,12 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
         .catch(() => {});
     }
   } catch (err) {
+    progress.stop();
     const message = err instanceof Error ? err.message : String(err);
-    await pool.query(
-      "UPDATE projects SET status = 'failed', error_message = $1 WHERE id = $2",
-      [message.slice(0, 1000), projectId],
-    );
-    await publishProjectEvent({
-      type: "project.status",
-      projectId,
-      status: "failed",
-      errorMessage: message,
-      timestamp: new Date().toISOString(),
-    });
+    await markProjectFailed(projectId, message);
     throw err;
   } finally {
+    progress.stop();
     await rm(workDir, { recursive: true, force: true });
   }
 }

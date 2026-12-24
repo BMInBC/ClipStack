@@ -32,7 +32,15 @@ import {
   mediaFastQueue,
   mediaRenderQueue,
   pubRedis,
+  publishProjectEvent,
 } from "./redis.js";
+import { markProjectFailed } from "./progress.js";
+import { startProjectWatchdog } from "./watchdog.js";
+
+const FAST_CONCURRENCY = Math.max(
+  1,
+  Number.parseInt(process.env.MEDIA_FAST_CONCURRENCY || "2", 10) || 2,
+);
 
 const fastWorker = new Worker(
   QUEUE_MEDIA_FAST,
@@ -73,8 +81,8 @@ const fastWorker = new Worker(
   },
   {
     connection: createBullConnection(),
-    concurrency: 4,
-    lockDuration: 5 * 60 * 1000,
+    concurrency: FAST_CONCURRENCY,
+    lockDuration: 10 * 60 * 1000,
     stalledInterval: 60_000,
     maxStalledCount: 2,
   },
@@ -91,29 +99,109 @@ const renderWorker = new Worker(
   {
     connection: createBullConnection(),
     concurrency: 1,
-    lockDuration: 5 * 60 * 1000,
+    lockDuration: 10 * 60 * 1000,
     stalledInterval: 60_000,
     maxStalledCount: 2,
   },
 );
 
+async function reconcileFailedJob(
+  jobName: string | undefined,
+  jobData: unknown,
+  err: Error,
+): Promise<void> {
+  const expectedStatus =
+    jobName === "ingest"
+      ? "ingesting"
+      : jobName === "transcribe"
+        ? "transcribing"
+        : jobName === "analyze"
+          ? "analyzing"
+          : null;
+  if (!expectedStatus || !jobData || typeof jobData !== "object") return;
+  const projectId = (jobData as { projectId?: unknown }).projectId;
+  if (typeof projectId !== "string") return;
+  try {
+    const res = await pool.query<{ status: string }>(
+      "SELECT status FROM projects WHERE id = $1",
+      [projectId],
+    );
+    if (res.rows[0]?.status === expectedStatus) {
+      await markProjectFailed(projectId, err.message);
+    }
+  } catch (reconcileErr) {
+    console.warn(
+      `[worker] failed to reconcile project ${projectId} after job failure:`,
+      reconcileErr instanceof Error ? reconcileErr.message : String(reconcileErr),
+    );
+  }
+}
+
 fastWorker.on("completed", (job) => {
   console.log(`[media-fast] completed ${job.name} (${job.id})`);
 });
+fastWorker.on("error", (err) => {
+  console.error("[media-fast] worker error:", err.message);
+});
 fastWorker.on("failed", (job, err) => {
   console.error(`[media-fast] failed ${job?.name} (${job?.id}):`, err.message);
+  void reconcileFailedJob(job?.name, job?.data, err);
 });
 
 renderWorker.on("completed", (job) => {
   console.log(`[media-render] completed ${job.name} (${job.id})`);
 });
+renderWorker.on("error", (err) => {
+  console.error("[media-render] worker error:", err.message);
+});
 renderWorker.on("failed", (job, err) => {
   console.error(`[media-render] failed ${job?.name} (${job?.id}):`, err.message);
+  const data = job?.data as
+    | { projectId?: unknown; clipId?: unknown }
+    | undefined;
+  const projectId = data?.projectId;
+  const clipId = data?.clipId;
+  if (typeof projectId !== "string" || typeof clipId !== "string") return;
+  void (async () => {
+    try {
+      const res = await pool.query<{ id: string }>(
+        `UPDATE clips SET status = 'failed'
+         WHERE id = $1 AND status IN ('queued', 'rendering')
+         RETURNING id`,
+        [clipId],
+      );
+      if (res.rowCount) {
+        await publishProjectEvent({
+          type: "clip.progress",
+          projectId,
+          clipId,
+          status: "failed",
+          percent: 0,
+          errorMessage: err.message.slice(0, 500),
+          timestamp: new Date().toISOString(),
+        }).catch(() => {});
+      }
+    } catch (reconcileErr) {
+      console.warn(
+        `[media-render] failed to reconcile clip ${clipId}:`,
+        reconcileErr instanceof Error ? reconcileErr.message : String(reconcileErr),
+      );
+    }
+  })();
+});
+
+process.on("unhandledRejection", (reason) => {
+  console.error(
+    "[clipstack-worker] unhandled rejection:",
+    reason instanceof Error ? reason.message : reason,
+  );
 });
 
 console.log(
-  `[clipstack-worker] listening on queues: ${QUEUE_MEDIA_FAST} (concurrency=4), ${QUEUE_MEDIA_RENDER} (concurrency=1)`,
+  `[clipstack-worker] listening on queues: ${QUEUE_MEDIA_FAST} (concurrency=${FAST_CONCURRENCY}), ${QUEUE_MEDIA_RENDER} (concurrency=1)`,
 );
+
+startProjectWatchdog();
 
 const MEDIA_CLEANUP_CRON = process.env.MEDIA_CLEANUP_CRON || "0 3 * * *";
 

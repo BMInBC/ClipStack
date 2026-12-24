@@ -45,3 +45,79 @@ export function getMediaRenderQueue(): Queue {
   }
   return globalForQueues.mediaRenderQueue;
 }
+
+export function withQueueTimeout<T>(
+  promise: Promise<T>,
+  label = "Queue operation",
+  timeoutMs = 8000,
+): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () =>
+          reject(
+            new Error(
+              `${label} timed out — the processing queue is unavailable. Please try again.`,
+            ),
+          ),
+        timeoutMs,
+      );
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+export async function addMediaFastJob(
+  name: string,
+  data: Record<string, unknown>,
+  opts?: { jobId?: string; attempts?: number },
+) {
+  const queue = getMediaFastQueue();
+  return withQueueTimeout(queue.add(name, data, opts), `Queueing ${name}`);
+}
+
+export async function addMediaRenderJob(
+  name: string,
+  data: Record<string, unknown>,
+) {
+  const queue = getMediaRenderQueue();
+  return withQueueTimeout(queue.add(name, data), `Queueing ${name}`);
+}
+
+/**
+ * Removes stale queued/active jobs for a project before re-enqueuing a stage
+ * so old retries cannot race with a fresh restart.
+ */
+export async function removeProjectQueueJobs(
+  projectId: string,
+  jobNames: string[],
+): Promise<number> {
+  const queue = getMediaFastQueue();
+  const allowed = new Set(jobNames);
+  let removed = 0;
+  const jobs = await withQueueTimeout(
+    queue.getJobs(["active", "waiting", "delayed", "prioritized"], 0, 500),
+    "Inspecting queue",
+  );
+  for (const job of jobs) {
+    if (!allowed.has(job.name)) continue;
+    const data = job.data as { projectId?: unknown } | undefined;
+    if (data?.projectId !== projectId) continue;
+    try {
+      if (typeof job.discard === "function") {
+        job.discard();
+      }
+      await withQueueTimeout(job.remove(), `Removing stale ${job.name} job`, 5000);
+      removed += 1;
+    } catch (err) {
+      console.warn(
+        `[queue] Could not remove stale ${job.name} job ${job.id} for ${projectId}:`,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+  return removed;
+}

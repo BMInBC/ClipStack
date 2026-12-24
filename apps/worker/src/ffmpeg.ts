@@ -26,7 +26,10 @@ function parseFrameRate(raw: string | undefined): number {
   return 30;
 }
 
-export async function runFfprobe(filePath: string): Promise<ProbeMetadata> {
+export async function runFfprobe(
+  filePath: string,
+  timeoutMs = 30_000,
+): Promise<ProbeMetadata> {
   return new Promise((resolve, reject) => {
     const child = spawn(
       "ffprobe",
@@ -44,6 +47,25 @@ export async function runFfprobe(filePath: string): Promise<ProbeMetadata> {
 
     let stdout = "";
     let stderr = "";
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn();
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // process already exited
+      }
+      const err = new Error(
+        `ffprobe timed out after ${Math.round(timeoutMs / 1000)}s`,
+      );
+      (err as { code?: string }).code = "ETIMEDOUT";
+      finish(() => reject(err));
+    }, timeoutMs);
 
     child.stdout.on("data", (chunk: Buffer) => {
       stdout += chunk.toString("utf8");
@@ -52,10 +74,15 @@ export async function runFfprobe(filePath: string): Promise<ProbeMetadata> {
       stderr += chunk.toString("utf8");
     });
 
-    child.on("error", (err) => reject(err));
+    child.on("error", (err) => finish(() => reject(err)));
     child.on("close", (code) => {
+      if (settled) return;
       if (code !== 0) {
-        reject(new Error(`ffprobe exited with code ${code}: ${stderr.trim()}`));
+        finish(() =>
+          reject(
+            new Error(`ffprobe exited with code ${code}: ${stderr.trim()}`),
+          ),
+        );
         return;
       }
       try {
@@ -81,19 +108,27 @@ export async function runFfprobe(filePath: string): Promise<ProbeMetadata> {
         );
 
         if (!Number.isFinite(durationSec) || durationSec <= 0) {
-          reject(new Error("Could not determine valid media duration from ffprobe"));
+          finish(() =>
+            reject(
+              new Error("Could not determine valid media duration from ffprobe"),
+            ),
+          );
           return;
         }
-        resolve({
-          durationSec: Number(durationSec.toFixed(2)),
-          width,
-          height,
-          fps,
-          hasVideoStream: Boolean(videoStream),
-          formatName: parsed.format?.format_name ?? "",
-        });
+        finish(() =>
+          resolve({
+            durationSec: Number(durationSec.toFixed(2)),
+            width,
+            height,
+            fps,
+            hasVideoStream: Boolean(videoStream),
+            formatName: parsed.format?.format_name ?? "",
+          }),
+        );
       } catch (err) {
-        reject(new Error(`Failed to parse ffprobe output: ${String(err)}`));
+        finish(() =>
+          reject(new Error(`Failed to parse ffprobe output: ${String(err)}`)),
+        );
       }
     });
   });
@@ -108,7 +143,7 @@ export interface RunFfmpegOptions {
 export async function runFfmpeg(options: RunFfmpegOptions): Promise<void> {
   const { args, timeoutMs = 5 * 60 * 1000, onProgressUs } = options;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
 
   return new Promise((resolve, reject) => {
     const child = spawn("ffmpeg", args, {
@@ -118,6 +153,26 @@ export async function runFfmpeg(options: RunFfmpegOptions): Promise<void> {
 
     let stderr = "";
     let stdoutBuffer = "";
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn();
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      const forceKill = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // process already exited
+        }
+      }, 5000);
+      forceKill.unref?.();
+    }, timeoutMs);
 
     child.stdout.on("data", (chunk: Buffer) => {
       if (!onProgressUs) return;
@@ -143,21 +198,37 @@ export async function runFfmpeg(options: RunFfmpegOptions): Promise<void> {
     });
 
     child.on("error", (err) => {
-      clearTimeout(timer);
-      if (controller.signal.aborted) {
-        reject(new Error(`ffmpeg timed out after ${Math.round(timeoutMs / 1000)}s`));
+      if (timedOut) {
+        const timeoutErr = new Error(
+          `ffmpeg timed out after ${Math.round(timeoutMs / 1000)}s`,
+        );
+        (timeoutErr as { code?: string }).code = "ETIMEDOUT";
+        finish(() => reject(timeoutErr));
         return;
       }
-      reject(err);
+      finish(() => reject(err));
     });
 
     child.on("close", (code) => {
-      clearTimeout(timer);
-      if (code !== 0) {
-        reject(new Error(`ffmpeg exited with code ${code}: ${stderr.slice(-1500).trim()}`));
+      if (timedOut) {
+        const timeoutErr = new Error(
+          `ffmpeg timed out after ${Math.round(timeoutMs / 1000)}s`,
+        );
+        (timeoutErr as { code?: string }).code = "ETIMEDOUT";
+        finish(() => reject(timeoutErr));
         return;
       }
-      resolve();
+      if (code !== 0) {
+        finish(() =>
+          reject(
+            new Error(
+              `ffmpeg exited with code ${code}: ${stderr.slice(-1500).trim()}`,
+            ),
+          ),
+        );
+        return;
+      }
+      finish(() => resolve());
     });
   });
 }

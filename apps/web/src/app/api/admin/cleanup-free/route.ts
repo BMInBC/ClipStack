@@ -1,14 +1,13 @@
 import { NextResponse } from "next/server";
 import { requireAdminUser } from "@/lib/auth";
-import { getMediaFastQueue } from "@/lib/redis";
+import { addMediaFastJob } from "@/lib/redis";
 
 export async function POST(request: Request) {
   try {
     const auth = await requireAdminUser(request);
     if (auth.response) return auth.response;
 
-    const queue = getMediaFastQueue();
-    const job = await queue.add("cleanup_expired_media", {});
+    const job = await addMediaFastJob("cleanup_expired_media", {});
 
     return NextResponse.json({
       queued: true,

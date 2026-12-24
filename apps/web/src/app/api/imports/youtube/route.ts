@@ -5,7 +5,7 @@ import {
 } from "@clipstack/shared";
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { pool } from "@/lib/db";
-import { getMediaFastQueue } from "@/lib/redis";
+import { addMediaFastJob } from "@/lib/redis";
 import {
   getUserPlanAndCreditSummary,
   requireProjectRole,
@@ -88,8 +88,25 @@ export async function POST(request: Request) {
 
     const projectId = projectRes.rows[0]!.id;
 
-    const queue = getMediaFastQueue();
-    await queue.add("youtube_import", { projectId, url });
+    try {
+      await addMediaFastJob("youtube_import", { projectId, url });
+    } catch (queueErr) {
+      await pool
+        .query(
+          `UPDATE projects
+           SET status = 'failed', error_message = $1, updated_at = NOW()
+           WHERE id = $2`,
+          [
+            (queueErr instanceof Error
+              ? queueErr.message
+              : "Could not queue import"
+            ).slice(0, 1000),
+            projectId,
+          ],
+        )
+        .catch(() => {});
+      throw queueErr;
+    }
 
     return NextResponse.json(
       { projectId, status: "ingesting" },

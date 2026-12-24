@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { remixRequestSchema } from "@clipstack/shared";
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { pool } from "@/lib/db";
-import { getMediaFastQueue } from "@/lib/redis";
+import { addMediaFastJob } from "@/lib/redis";
 import {
   requireProjectRole,
   resolveProjectAccess,
@@ -47,8 +47,7 @@ export async function POST(
       );
     }
 
-    const queue = getMediaFastQueue();
-    await queue.add("remix", {
+    await addMediaFastJob("remix", {
       projectId: id,
       prompt: parsed.data.prompt,
       mode: parsed.data.mode,

@@ -76,7 +76,18 @@ ALTER TABLE projects
   ADD COLUMN IF NOT EXISTS fps NUMERIC(8, 3) DEFAULT 30,
   ADD COLUMN IF NOT EXISTS analysis_credits_charged INTEGER NOT NULL DEFAULT 0,
   ADD COLUMN IF NOT EXISTS analysis_charged_at TIMESTAMPTZ,
-  ADD COLUMN IF NOT EXISTS edit_timeline JSONB;
+  ADD COLUMN IF NOT EXISTS edit_timeline JSONB,
+  ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS progress_percent INTEGER,
+  ADD COLUMN IF NOT EXISTS progress_label TEXT;
+
+UPDATE projects SET updated_at = created_at WHERE updated_at IS NULL;
+ALTER TABLE projects ALTER COLUMN updated_at SET DEFAULT NOW();
+ALTER TABLE projects ALTER COLUMN updated_at SET NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_projects_processing_heartbeat
+  ON projects(status, updated_at)
+  WHERE status IN ('ingesting', 'transcribing', 'analyzing');
 
 ALTER TABLE clips
   ADD COLUMN IF NOT EXISTS edit_data JSONB NOT NULL DEFAULT '{}'::jsonb;

@@ -97,6 +97,9 @@ CREATE TABLE IF NOT EXISTS projects (
   analysis_charged_at TIMESTAMPTZ,
   edit_timeline JSONB,
   media_purged_at TIMESTAMPTZ,
+  progress_percent INTEGER,
+  progress_label TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 

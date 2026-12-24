@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { pool } from "@/lib/db";
-import { getMediaFastQueue } from "@/lib/redis";
+import { addMediaFastJob, removeProjectQueueJobs } from "@/lib/redis";
 import {
   requireProjectRole,
   resolveProjectAccess,
@@ -9,9 +9,16 @@ import {
 
 type RestartFrom = "ingest" | "transcribe" | "analyze";
 
+const INITIAL_PROGRESS: Record<RestartFrom, { percent: number; label: string }> = {
+  ingest: { percent: 5, label: "Starting video ingest..." },
+  transcribe: { percent: 10, label: "Preparing transcription..." },
+  analyze: { percent: 10, label: "Preparing highlight detection..." },
+};
+
 /**
  * Restart a failed project from the last step that didn't finish (reusing the
- * already-uploaded video), or reprocess a ready project from a chosen stage.
+ * already-uploaded video), reprocess a ready project from a chosen stage, or
+ * force-restart a stuck processing project.
  */
 export async function POST(
   request: Request,
@@ -31,6 +38,7 @@ export async function POST(
 
     const body = (await request.json().catch(() => ({}))) as {
       restartFrom?: unknown;
+      force?: unknown;
     };
     const restartFrom: RestartFrom | undefined =
       body.restartFrom === "ingest" ||
@@ -38,6 +46,8 @@ export async function POST(
       body.restartFrom === "analyze"
         ? body.restartFrom
         : undefined;
+    const force = body.force === true;
+    const processingStatuses = ["ingesting", "transcribing", "analyzing"];
 
     const res = await pool.query<{
       status: string;
@@ -65,7 +75,8 @@ export async function POST(
     if (
       restartFrom &&
       row.status !== "failed" &&
-      row.status !== "ready"
+      row.status !== "ready" &&
+      !(force && processingStatuses.includes(row.status))
     ) {
       return NextResponse.json(
         { error: "This project is already processing." },
@@ -107,6 +118,15 @@ export async function POST(
       step = "transcribe";
     } else if (restartFrom === "ingest") {
       step = "ingest";
+    } else if (restartFrom) {
+      // Forced restart during ingest/transcribe/analyze where the requested
+      // stage's inputs aren't ready yet: fall back to what we can actually run.
+      step =
+        row.proxy_r2_key && row.audio_r2_key
+          ? hasUsableTranscript
+            ? "analyze"
+            : "transcribe"
+          : "ingest";
     } else if (row.proxy_r2_key && row.audio_r2_key) {
       step = hasUsableTranscript ? "analyze" : "transcribe";
     }
@@ -117,21 +137,59 @@ export async function POST(
         : step === "transcribe"
           ? "transcribing"
           : "ingesting";
+    const initial = INITIAL_PROGRESS[step];
+
+    await removeProjectQueueJobs(id, ["ingest", "transcribe", "analyze"]);
 
     if (step === "ingest") {
       await pool.query(
         `UPDATE projects
-         SET status = $1, error_message = NULL, proxy_r2_key = NULL, audio_r2_key = NULL
+         SET status = $1,
+             error_message = NULL,
+             proxy_r2_key = NULL,
+             audio_r2_key = NULL,
+             progress_percent = $3,
+             progress_label = $4,
+             updated_at = NOW()
          WHERE id = $2`,
-        [status, id],
+        [status, id, initial.percent, initial.label],
       );
     } else {
       await pool.query(
-        "UPDATE projects SET status = $1, error_message = NULL WHERE id = $2",
-        [status, id],
+        `UPDATE projects
+         SET status = $1,
+             error_message = NULL,
+             progress_percent = $3,
+             progress_label = $4,
+             updated_at = NOW()
+         WHERE id = $2`,
+        [status, id, initial.percent, initial.label],
       );
     }
-    await getMediaFastQueue().add(step, { projectId: id });
+
+    try {
+      await addMediaFastJob(step, { projectId: id });
+    } catch (queueErr) {
+      await pool
+        .query(
+          `UPDATE projects
+           SET status = 'failed',
+               error_message = $1,
+               progress_percent = NULL,
+               progress_label = NULL,
+               updated_at = NOW()
+           WHERE id = $2`,
+          [
+            `Could not queue processing: ${queueErr instanceof Error ? queueErr.message : "queue unavailable"}`.slice(
+              0,
+              1000,
+            ),
+            id,
+          ],
+        )
+        .catch(() => {});
+      throw queueErr;
+    }
 
     return NextResponse.json({ projectId: id, status, step });
   } catch (err) {

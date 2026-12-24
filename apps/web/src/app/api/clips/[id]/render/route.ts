@@ -20,7 +20,7 @@ import {
 } from "@clipstack/shared";
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { pool } from "@/lib/db";
-import { getMediaRenderQueue } from "@/lib/redis";
+import { addMediaRenderJob } from "@/lib/redis";
 import {
   getUserDailyExportCounts,
   requireProjectRole,
@@ -274,15 +274,23 @@ export async function POST(
       ),
     ]);
 
-    const queue = getMediaRenderQueue();
-    await queue.add("render", {
-      projectId: row.project_id,
-      clipId: row.clip_id,
-      assContent,
-      resolution: requestedResolution,
-      aspectRatio: requestedAspect,
-      timelineClip: timeline.clips[0],
-    });
+    try {
+      await addMediaRenderJob("render", {
+        projectId: row.project_id,
+        clipId: row.clip_id,
+        assContent,
+        resolution: requestedResolution,
+        aspectRatio: requestedAspect,
+        timelineClip: timeline.clips[0],
+      });
+    } catch (queueErr) {
+      await pool
+        .query("UPDATE clips SET status = 'failed' WHERE id = $1", [
+          row.clip_id,
+        ])
+        .catch(() => {});
+      throw queueErr;
+    }
 
     return NextResponse.json({
       clipId: row.clip_id,

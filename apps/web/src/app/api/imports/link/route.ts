@@ -9,7 +9,7 @@ import {
 } from "@clipstack/shared";
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { pool } from "@/lib/db";
-import { getMediaFastQueue } from "@/lib/redis";
+import { addMediaFastJob } from "@/lib/redis";
 import {
   getUserPlanAndCreditSummary,
   requireProjectRole,
@@ -181,14 +181,31 @@ export async function POST(request: Request) {
       ],
     );
 
-    const queue = getMediaFastQueue();
-    await queue.add("link_import", {
-      projectId,
-      fetchUrl: classified.fetchUrl,
-      displayUrl: classified.displayUrl,
-      sourceKind: classified.sourceKind,
-      maxFileSizeBytes: summary.planConfig.maxImportFileSizeBytes,
-    });
+    try {
+      await addMediaFastJob("link_import", {
+        projectId,
+        fetchUrl: classified.fetchUrl,
+        displayUrl: classified.displayUrl,
+        sourceKind: classified.sourceKind,
+        maxFileSizeBytes: summary.planConfig.maxImportFileSizeBytes,
+      });
+    } catch (queueErr) {
+      await pool
+        .query(
+          `UPDATE projects
+           SET status = 'failed', error_message = $1, updated_at = NOW()
+           WHERE id = $2`,
+          [
+            (queueErr instanceof Error
+              ? queueErr.message
+              : "Could not queue import"
+            ).slice(0, 1000),
+            projectId,
+          ],
+        )
+        .catch(() => {});
+      throw queueErr;
+    }
 
     return NextResponse.json(
       { projectId, status: "ingesting" },

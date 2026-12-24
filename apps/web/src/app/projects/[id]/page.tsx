@@ -104,6 +104,9 @@ interface ProjectDetail {
   face_track?: CropKeyframe[];
   media_purged_at?: string | null;
   proxy_url: string | null;
+  progress_percent?: number | null;
+  progress_label?: string | null;
+  updated_at?: string | null;
 }
 
 interface ClipItem {
@@ -357,10 +360,15 @@ export default function ProjectStudioPage() {
   const [stageProgress, setStageProgress] = useState<
     Record<string, { percent: number; label?: string; real?: number }>
   >({});
+  const [lastProgressSignalAt, setLastProgressSignalAt] = useState(() =>
+    Date.now(),
+  );
+  const [stuckClock, setStuckClock] = useState(() => Date.now());
+  const lastProgressSignalKeyRef = useRef("");
   const [retrying, setRetrying] = useState(false);
   const [retryError, setRetryError] = useState<string | null>(null);
   const [reprocessBusy, setReprocessBusy] = useState<
-    "ingest" | "transcribe" | null
+    "ingest" | "transcribe" | "analyze" | null
   >(null);
   const [reprocessError, setReprocessError] = useState<string | null>(null);
   const [videoError, setVideoError] = useState(false);
@@ -473,6 +481,63 @@ export default function ProjectStudioPage() {
         access?: StudioAccessInfo;
       };
 
+      const incomingProject = data.project;
+      const signalKey = `${incomingProject.status}:${incomingProject.progress_percent ?? ""}:${incomingProject.progress_label ?? ""}:${incomingProject.updated_at ?? ""}`;
+      if (signalKey !== lastProgressSignalKeyRef.current) {
+        const isFirstSignal = lastProgressSignalKeyRef.current === "";
+        lastProgressSignalKeyRef.current = signalKey;
+        const updatedMs = incomingProject.updated_at
+          ? Date.parse(incomingProject.updated_at)
+          : NaN;
+        setLastProgressSignalAt(
+          isFirstSignal && Number.isFinite(updatedMs)
+            ? Math.min(Date.now(), updatedMs)
+            : Date.now(),
+        );
+      }
+      if (
+        (incomingProject.status === "ingesting" ||
+          incomingProject.status === "transcribing" ||
+          incomingProject.status === "analyzing") &&
+        typeof incomingProject.progress_percent === "number"
+      ) {
+        const incomingPct = Math.min(
+          100,
+          Math.max(0, Math.round(incomingProject.progress_percent)),
+        );
+        const incomingStatus = incomingProject.status;
+        setStageProgress((prev) => {
+          const existing = prev[incomingStatus];
+          const incomingLabel =
+            incomingProject.progress_label ?? existing?.label;
+          if (
+            existing &&
+            existing.real === incomingPct &&
+            (!incomingProject.progress_label ||
+              existing.label === incomingProject.progress_label)
+          ) {
+            return prev;
+          }
+          const startedFreshRun =
+            existing !== undefined &&
+            typeof existing.real === "number" &&
+            incomingPct < existing.real &&
+            Boolean(incomingProject.progress_label) &&
+            existing.label !== incomingProject.progress_label;
+          return {
+            ...prev,
+            [incomingStatus]: {
+              percent: startedFreshRun
+                ? incomingPct
+                : Math.max(existing?.percent ?? 0, incomingPct),
+              label: incomingLabel,
+              real: startedFreshRun
+                ? incomingPct
+                : Math.max(existing?.real ?? 0, incomingPct),
+            },
+          };
+        });
+      }
       setProject((prev) => ({
         ...data.project,
         proxy_url:
@@ -556,6 +621,7 @@ export default function ProjectStudioPage() {
         if (msg.type === "project.status" && msg.status) {
           const nextStatus = msg.status as ProjectStatus;
           if (typeof msg.percent === "number" || msg.stageLabel) {
+            setLastProgressSignalAt(Date.now());
             setStageProgress((prev) => {
               const existing = prev[nextStatus];
               const incomingPct =
@@ -668,6 +734,19 @@ export default function ProjectStudioPage() {
     return () => clearInterval(timer);
   }, [project?.status]);
 
+  const isProcessingProject =
+    project !== null &&
+    (project.status === "ingesting" ||
+      project.status === "transcribing" ||
+      project.status === "analyzing");
+
+  useEffect(() => {
+    if (!isProcessingProject) return;
+    setStuckClock(Date.now());
+    const timer = setInterval(() => setStuckClock(Date.now()), 5000);
+    return () => clearInterval(timer);
+  }, [isProcessingProject]);
+
   const hasActiveWork =
     project !== null &&
     (isRemixing ||
@@ -746,6 +825,40 @@ export default function ProjectStudioPage() {
     },
     [projectId, loadProject],
   );
+
+  const handleForceRestart = useCallback(async () => {
+    if (!project) return;
+    const restartFrom: "ingest" | "transcribe" | "analyze" =
+      project.status === "ingesting"
+        ? "ingest"
+        : project.status === "transcribing"
+          ? "transcribe"
+          : "analyze";
+    setReprocessBusy(restartFrom);
+    setReprocessError(null);
+    try {
+      const res = await fetch(`/api/projects/${projectId}/retry`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ restartFrom, force: true }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || "Couldn't restart processing");
+      lastProgressSignalKeyRef.current = "";
+      setLastProgressSignalAt(Date.now());
+      setStuckClock(Date.now());
+      setStageProgress({});
+      await loadProject();
+    } catch (err) {
+      setReprocessError(
+        err instanceof Error ? err.message : "Couldn't restart processing",
+      );
+    } finally {
+      setReprocessBusy(null);
+    }
+  }, [project, projectId, loadProject]);
 
   const activeSegments = useMemo(
     () =>
@@ -2214,6 +2327,9 @@ export default function ProjectStudioPage() {
   const activeStageIndex = project
     ? PIPELINE_STAGES.findIndex((s) => s.key === project.status)
     : -1;
+  const processingStuck = Boolean(
+    isProcessingProject && stuckClock - lastProgressSignalAt > 90_000,
+  );
 
   const effectivePlanTier: PlanTier = studioAccess?.effectivePlanTier ?? "free";
   const effectivePlanConfig = getPlanConfig(effectivePlanTier);
@@ -2696,6 +2812,36 @@ export default function ProjectStudioPage() {
                 </div>
               ) : (
                 <div>
+                  {processingStuck && (
+                    <div className="mb-4 flex flex-wrap items-center gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-amber-900">
+                      <Icon
+                        icon="solar:danger-triangle-bold"
+                        className="h-5 w-5 shrink-0 text-amber-600"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <p className="font-geist text-xs font-semibold">
+                          This is taking longer than expected
+                        </p>
+                        <p className="text-[11px] text-amber-700">
+                          No progress update has arrived for a while. Restart
+                          processing to recover — your uploaded video is saved.
+                        </p>
+                        {reprocessError && (
+                          <p className="mt-1 text-[11px] text-red-600">
+                            {reprocessError}
+                          </p>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={reprocessBusy !== null}
+                        onClick={() => void handleForceRestart()}
+                        className="rounded-full bg-amber-700 px-4 py-2 text-xs font-semibold text-white transition hover:bg-amber-800 disabled:opacity-60"
+                      >
+                        {reprocessBusy ? "Restarting..." : "Restart processing"}
+                      </button>
+                    </div>
+                  )}
                   {(() => {
                     const isPreIngest = activeStageIndex < 0;
                     const activeStage = !isPreIngest

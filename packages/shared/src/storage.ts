@@ -70,9 +70,48 @@ export function getS3Bucket(): string {
 
 let bucketChecked = false;
 
+type S3Send = (
+  command: unknown,
+  options?: { abortSignal?: AbortSignal },
+) => Promise<unknown>;
+
+function makeTimeoutError(message: string): Error {
+  const err = new Error(message);
+  (err as { code?: string }).code = "ETIMEDOUT";
+  return err;
+}
+
+async function sendWithTimeout<T>(
+  client: S3Client,
+  command: unknown,
+  timeoutMs = 60_000,
+): Promise<T> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  try {
+    const send = client.send.bind(client) as unknown as S3Send;
+    const result = await send(command, { abortSignal: controller.signal });
+    return result as T;
+  } catch (err) {
+    if (timedOut) {
+      throw makeTimeoutError(
+        `Storage request timed out after ${Math.round(timeoutMs / 1000)}s`,
+      );
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function ensureBucketCors(client: S3Client, bucket: string): Promise<void> {
   try {
-    await client.send(
+    await sendWithTimeout(
+      client,
       new PutBucketCorsCommand({
         Bucket: bucket,
         CORSConfiguration: {
@@ -87,6 +126,7 @@ async function ensureBucketCors(client: S3Client, bucket: string): Promise<void>
           ],
         },
       }),
+      20_000,
     );
   } catch {
     // Some S3-compatible providers configure CORS externally (e.g., R2 dashboard or RustFS env vars)
@@ -98,12 +138,20 @@ export async function ensureBucketExists(): Promise<void> {
   const client = getS3Client();
   const bucket = getS3Bucket();
   try {
-    await client.send(new HeadBucketCommand({ Bucket: bucket }));
+    await sendWithTimeout(
+      client,
+      new HeadBucketCommand({ Bucket: bucket }),
+      20_000,
+    );
     await ensureBucketCors(client, bucket);
     bucketChecked = true;
   } catch {
     try {
-      await client.send(new CreateBucketCommand({ Bucket: bucket }));
+      await sendWithTimeout(
+        client,
+        new CreateBucketCommand({ Bucket: bucket }),
+        20_000,
+      );
       await ensureBucketCors(client, bucket);
       bucketChecked = true;
     } catch (err: unknown) {
@@ -124,12 +172,16 @@ export async function initMultipartUpload(
 ): Promise<string> {
   await ensureBucketExists();
   const client = getS3Client();
-  const res = await client.send(
-    new CreateMultipartUploadCommand({
-      Bucket: getS3Bucket(),
-      Key: key,
-      ContentType: contentType,
-    }),
+  const res = await withS3Retry(() =>
+    sendWithTimeout<{ UploadId?: string }>(
+      client,
+      new CreateMultipartUploadCommand({
+        Bucket: getS3Bucket(),
+        Key: key,
+        ContentType: contentType,
+      }),
+      60_000,
+    ),
   );
   if (!res.UploadId) {
     throw new Error("S3 CreateMultipartUpload did not return an UploadId");
@@ -165,13 +217,17 @@ export async function completeMultipartUpload(
   const sorted = [...parts].sort(
     (a, b) => (a.PartNumber ?? 0) - (b.PartNumber ?? 0),
   );
-  await client.send(
-    new CompleteMultipartUploadCommand({
-      Bucket: getS3Bucket(),
-      Key: key,
-      UploadId: uploadId,
-      MultipartUpload: { Parts: sorted },
-    }),
+  await withS3Retry(() =>
+    sendWithTimeout(
+      client,
+      new CompleteMultipartUploadCommand({
+        Bucket: getS3Bucket(),
+        Key: key,
+        UploadId: uploadId,
+        MultipartUpload: { Parts: sorted },
+      }),
+      120_000,
+    ),
   );
 }
 
@@ -180,12 +236,14 @@ export async function abortMultipartUpload(
   uploadId: string,
 ): Promise<void> {
   const client = getS3Client();
-  await client.send(
+  await sendWithTimeout(
+    client,
     new AbortMultipartUploadCommand({
       Bucket: getS3Bucket(),
       Key: key,
       UploadId: uploadId,
     }),
+    30_000,
   );
 }
 
@@ -272,29 +330,94 @@ export async function downloadObjectToFile(
   destinationPath: string,
   onProgress?: (loadedBytes: number, totalBytes: number) => void,
 ): Promise<void> {
+  const stallTimeoutMs = Number(
+    process.env.S3_STREAM_STALL_TIMEOUT_MS || 60_000,
+  );
+  const overallTimeoutMs = Number(
+    process.env.S3_DOWNLOAD_TIMEOUT_MS || 30 * 60 * 1000,
+  );
   await withS3Retry(async () => {
     const client = getS3Client();
-    const res = await client.send(
-      new GetObjectCommand({
-        Bucket: getS3Bucket(),
-        Key: key,
-      }),
+    const controller = new AbortController();
+    let abortError: Error | null = null;
+    const abortWith = (reason: string) => {
+      if (abortError) return;
+      abortError = makeTimeoutError(reason);
+      controller.abort();
+    };
+
+    const startedAt = Date.now();
+    const headerTimer = setTimeout(
+      () => abortWith("Storage download timed out waiting for response (ETIMEDOUT)"),
+      stallTimeoutMs,
     );
+
+    let res: { Body?: unknown; ContentLength?: number };
+    try {
+      const send = client.send.bind(client) as unknown as S3Send;
+      res = (await send(
+        new GetObjectCommand({
+          Bucket: getS3Bucket(),
+          Key: key,
+        }),
+        { abortSignal: controller.signal },
+      )) as { Body?: unknown; ContentLength?: number };
+    } catch (err) {
+      if (abortError) throw abortError;
+      throw err;
+    } finally {
+      clearTimeout(headerTimer);
+    }
+
     if (!res.Body) {
       throw new Error(`Empty S3 response body for key: ${key}`);
     }
     const body = res.Body as Readable;
     const totalBytes = Number(res.ContentLength ?? 0);
-    if (onProgress && totalBytes > 0) {
-      let loaded = 0;
-      body.on("data", (chunk: Buffer) => {
-        loaded += chunk.length;
-        onProgress(loaded, totalBytes);
-      });
+    let lastActivity = Date.now();
+
+    const onData = (chunk: Buffer) => {
+      lastActivity = Date.now();
+      if (onProgress && totalBytes > 0) {
+        loadedBytes += chunk.length;
+        onProgress(loadedBytes, totalBytes);
+      }
+    };
+    let loadedBytes = 0;
+    body.on("data", onData);
+
+    const watchdog = setInterval(() => {
+      const now = Date.now();
+      if (now - lastActivity > stallTimeoutMs) {
+        const err = makeTimeoutError(
+          `Storage download stalled for ${Math.round(stallTimeoutMs / 1000)}s (ETIMEDOUT)`,
+        );
+        abortError = abortError ?? err;
+        body.destroy(err);
+        controller.abort();
+      } else if (now - startedAt > overallTimeoutMs) {
+        const err = makeTimeoutError(
+          `Storage download timed out after ${Math.round(overallTimeoutMs / 1000)}s (ETIMEDOUT)`,
+        );
+        abortError = abortError ?? err;
+        body.destroy(err);
+        controller.abort();
+      }
+    }, Math.min(5000, Math.max(1000, Math.floor(stallTimeoutMs / 4))));
+
+    try {
+      await pipeline(body, createWriteStream(destinationPath));
+    } catch (err) {
+      if (abortError) throw abortError;
+      throw err;
+    } finally {
+      clearInterval(watchdog);
+      body.off("data", onData);
     }
-    await pipeline(body, createWriteStream(destinationPath));
   });
 }
+
+const MULTIPART_UPLOAD_THRESHOLD_BYTES = 48 * 1024 * 1024;
 
 export async function uploadFileToS3(
   key: string,
@@ -302,15 +425,25 @@ export async function uploadFileToS3(
   contentType: string,
 ): Promise<void> {
   await ensureBucketExists();
+  const info = await stat(filePath);
+  if (!info.isFile() || info.size <= 0) {
+    throw new Error("Cannot upload empty file to storage");
+  }
+  if (info.size > MULTIPART_UPLOAD_THRESHOLD_BYTES) {
+    await uploadFileMultipartToS3(key, filePath, contentType);
+    return;
+  }
   await withS3Retry(async () => {
     const client = getS3Client();
-    await client.send(
+    await sendWithTimeout(
+      client,
       new PutObjectCommand({
         Bucket: getS3Bucket(),
         Key: key,
         Body: createReadStream(filePath),
         ContentType: contentType,
       }),
+      5 * 60 * 1000,
     );
   });
 }
@@ -359,14 +492,18 @@ export async function uploadFileMultipartToS3(
       const payload =
         bytesReadTotal === length ? buffer : buffer.subarray(0, bytesReadTotal);
 
-      const uploaded = await client.send(
-        new UploadPartCommand({
-          Bucket: bucket,
-          Key: key,
-          UploadId: uploadId,
-          PartNumber: partNumber,
-          Body: payload,
-        }),
+      const uploaded = await withS3Retry(() =>
+        sendWithTimeout<{ ETag?: string }>(
+          client,
+          new UploadPartCommand({
+            Bucket: bucket,
+            Key: key,
+            UploadId: uploadId,
+            PartNumber: partNumber,
+            Body: payload,
+          }),
+          5 * 60 * 1000,
+        ),
       );
 
       if (!uploaded.ETag) {
@@ -397,13 +534,17 @@ export async function uploadBufferToS3(
 ): Promise<void> {
   await ensureBucketExists();
   const client = getS3Client();
-  await client.send(
-    new PutObjectCommand({
-      Bucket: getS3Bucket(),
-      Key: key,
-      Body: body,
-      ContentType: contentType,
-    }),
+  await withS3Retry(() =>
+    sendWithTimeout(
+      client,
+      new PutObjectCommand({
+        Bucket: getS3Bucket(),
+        Key: key,
+        Body: body,
+        ContentType: contentType,
+      }),
+      5 * 60 * 1000,
+    ),
   );
 }
 

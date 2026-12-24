@@ -12,7 +12,12 @@ import { downloadObjectToFile } from "@clipstack/shared/storage";
 import { checkProjectCreditBalanceBeforeAnalysis } from "../credits.js";
 import { ensureWorkerSchema, pool } from "../db.js";
 import { runFfmpeg, runFfprobe } from "../ffmpeg.js";
-import { mediaFastQueue, publishProjectEvent } from "../redis.js";
+import {
+  createProgressReporter,
+  markProjectFailed,
+  reportStageProgress,
+} from "../progress.js";
+import { mediaFastQueue } from "../redis.js";
 
 const MAX_WHISPER_FILE_BYTES = 24 * 1024 * 1024; // 24 MiB safety margin under Groq's 25 MB limit
 const AUDIO_CHUNK_SECONDS = 600; // 10-minute chunks keep long recordings reliable and fast
@@ -167,6 +172,12 @@ export async function processTranscribeJob(
 ): Promise<void> {
   const { projectId } = payload;
   const workDir = path.join(os.tmpdir(), "jobs", `transcribe-${projectId}-${Date.now()}`);
+  const progress = createProgressReporter({
+    projectId,
+    status: "transcribing",
+    initialPercent: 10,
+    initialLabel: "Preparing transcription...",
+  });
 
   try {
     await ensureWorkerSchema();
@@ -184,23 +195,10 @@ export async function processTranscribeJob(
       throw new Error(`Project audio missing for project ${projectId}`);
     }
 
-    const emitTranscribeProgress = async (
-      percent: number,
-      stageLabel: string,
-    ) => {
-      await publishProjectEvent({
-        type: "project.status",
-        projectId,
-        status: "transcribing",
-        percent,
-        stageLabel,
-        timestamp: new Date().toISOString(),
-      }).catch(() => {});
-    };
-
     const durationSec = Number.parseFloat(project.duration_sec ?? "0") || 0;
     await checkProjectCreditBalanceBeforeAnalysis(projectId, durationSec || 60);
-    await emitTranscribeProgress(15, "Downloading audio track...");
+    await progress.emit(15, "Downloading audio track...");
+    progress.startHeartbeat();
     let language = "en";
     let fullText = "";
     let words: WordToken[] = [];
@@ -224,8 +222,12 @@ export async function processTranscribeJob(
       const audioPath = path.join(workDir, "audio.mp3");
       await downloadObjectToFile(project.audio_r2_key, audioPath);
 
-      await emitTranscribeProgress(40, "Transcribing speech with Whisper...");
-      const groq = new Groq({ apiKey });
+      await progress.emit(40, "Transcribing speech with Whisper...");
+      const groq = new Groq({
+        apiKey,
+        timeout: Number(process.env.GROQ_WHISPER_TIMEOUT_MS || "600000"),
+        maxRetries: 0,
+      });
       const whisperModel =
         process.env.GROQ_WHISPER_MODEL || "whisper-large-v3-turbo";
 
@@ -242,7 +244,7 @@ export async function processTranscribeJob(
         words = extracted.words;
         timingGranularity = extracted.granularity;
       } else {
-        await emitTranscribeProgress(
+        await progress.emit(
           42,
           "Splitting long audio for fast transcription...",
         );
@@ -313,7 +315,7 @@ export async function processTranscribeJob(
               86,
               44 + Math.round((completed / chunkPaths.length) * 42),
             );
-            await emitTranscribeProgress(
+            await progress.emit(
               pct,
               `Transcribing audio (${completed}/${chunkPaths.length})...`,
             );
@@ -349,7 +351,7 @@ export async function processTranscribeJob(
       }
     }
 
-    await emitTranscribeProgress(90, "Saving transcript timestamps...");
+    await progress.emit(90, "Saving transcript timestamps...");
     await pool.query(
       `INSERT INTO transcripts (project_id, language, full_text, words, timing_granularity)
        VALUES ($1, $2, $3, $4::jsonb, $5)
@@ -358,36 +360,22 @@ export async function processTranscribeJob(
       [projectId, language, fullText, JSON.stringify(words), timingGranularity],
     );
 
-    await pool.query(
-      "UPDATE projects SET status = 'analyzing', error_message = NULL WHERE id = $1",
-      [projectId],
-    );
-
-    await publishProjectEvent({
-      type: "project.status",
+    progress.stop();
+    await reportStageProgress(
       projectId,
-      status: "analyzing",
-      percent: 5,
-      stageLabel: "Preparing highlight detection...",
-      timestamp: new Date().toISOString(),
-    });
+      "analyzing",
+      5,
+      "Preparing highlight detection...",
+    );
 
     await mediaFastQueue.add("analyze", { projectId });
   } catch (err) {
+    progress.stop();
     const message = err instanceof Error ? err.message : String(err);
-    await pool.query(
-      "UPDATE projects SET status = 'failed', error_message = $1 WHERE id = $2",
-      [message.slice(0, 1000), projectId],
-    );
-    await publishProjectEvent({
-      type: "project.status",
-      projectId,
-      status: "failed",
-      errorMessage: message,
-      timestamp: new Date().toISOString(),
-    });
+    await markProjectFailed(projectId, message);
     throw err;
   } finally {
+    progress.stop();
     await rm(workDir, { recursive: true, force: true });
   }
 }

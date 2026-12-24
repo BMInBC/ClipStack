@@ -64,7 +64,12 @@ export async function GET(
           const current = await pool.query<{
             status: string;
             error_message: string | null;
-          }>("SELECT status, error_message FROM projects WHERE id = $1", [id]);
+            progress_percent: number | null;
+            progress_label: string | null;
+          }>(
+            "SELECT status, error_message, progress_percent, progress_label FROM projects WHERE id = $1",
+            [id],
+          );
           const row = current.rows[0];
           if (row && !closed) {
             send(
@@ -73,6 +78,12 @@ export async function GET(
                 projectId: id,
                 status: row.status,
                 errorMessage: row.error_message,
+                ...(typeof row.progress_percent === "number"
+                  ? { percent: row.progress_percent }
+                  : {}),
+                ...(row.progress_label
+                  ? { stageLabel: row.progress_label }
+                  : {}),
                 timestamp: new Date().toISOString(),
               })}\n\n`,
             );

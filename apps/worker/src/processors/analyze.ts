@@ -24,7 +24,11 @@ import {
 } from "@clipstack/shared";
 import { checkAndChargeProjectAnalysisCredits } from "../credits.js";
 import { ensureWorkerSchema, pool } from "../db.js";
-import { publishProjectEvent } from "../redis.js";
+import {
+  createProgressReporter,
+  markProjectFailed,
+  markProjectReady,
+} from "../progress.js";
 
 const HANGING_STARTER_WORDS = new Set([
   "you've",
@@ -599,7 +603,9 @@ export async function createGroqCompletionWithRetry(
 
       const isTransient =
         (status !== undefined && status >= 500) ||
-        /ECONNRESET|ETIMEDOUT|fetch failed|network/i.test(msg);
+        /ECONNRESET|ETIMEDOUT|fetch failed|network|timed out|timeout|aborted/i.test(
+          msg,
+        );
 
       if (isTransient && transientAttempts < 2) {
         transientAttempts += 1;
@@ -1402,6 +1408,12 @@ export async function processAnalyzeJob(
   payload: AnalyzeJobPayload,
 ): Promise<void> {
   const { projectId } = payload;
+  const progress = createProgressReporter({
+    projectId,
+    status: "analyzing",
+    initialPercent: 10,
+    initialLabel: "Preparing highlight detection...",
+  });
 
   try {
     await ensureWorkerSchema();
@@ -1435,26 +1447,13 @@ export async function processAnalyzeJob(
       throw new Error(`Transcript not found for project ${projectId}`);
     }
 
-    const emitAnalyzeProgress = async (
-      percent: number,
-      stageLabel: string,
-    ) => {
-      await publishProjectEvent({
-        type: "project.status",
-        projectId,
-        status: "analyzing",
-        percent,
-        stageLabel,
-        timestamp: new Date().toISOString(),
-      }).catch(() => {});
-    };
-
     const durationSec = Number.parseFloat(project.duration_sec ?? "0") || 60;
-    await emitAnalyzeProgress(15, "Verifying credits & transcript...");
+    await progress.emit(15, "Verifying credits & transcript...");
+    progress.startHeartbeat();
     // Check balance and charge once per project BEFORE starting AI analysis
     await checkAndChargeProjectAnalysisCredits(projectId, durationSec);
 
-    await emitAnalyzeProgress(35, "Finding best clips & hooks...");
+    await progress.emit(35, "Finding best clips & hooks...");
     const words = Array.isArray(transcript.words) ? transcript.words : [];
 
     let result: LlmAnalysisResult;
@@ -1472,7 +1471,11 @@ export async function processAnalyzeJob(
         );
       }
 
-      const groq = new Groq({ apiKey });
+      const groq = new Groq({
+        apiKey,
+        timeout: Number(process.env.GROQ_LLM_TIMEOUT_MS || "240000"),
+        maxRetries: 0,
+      });
       const model = process.env.GROQ_LLM_MODEL || "openai/gpt-oss-120b";
       const chunks = splitTranscriptIntoChunks(words, 18000);
 
@@ -1723,7 +1726,7 @@ ${chunks[idx]!}`;
               );
             } finally {
               completedChunks += 1;
-              await emitAnalyzeProgress(
+              await progress.emit(
                 35 + Math.round((completedChunks / chunks.length) * 35),
                 `Finding best clips (${completedChunks}/${chunks.length})...`,
               );
@@ -2050,35 +2053,15 @@ ${momentsListText}`;
       );
     }
 
-    await emitAnalyzeProgress(88, "Finalizing clips & edit timeline...");
+    await progress.emit(88, "Finalizing clips & edit timeline...");
     await syncProjectEditTimeline(projectId);
 
-    await pool.query(
-      "UPDATE projects SET status = 'ready', error_message = NULL WHERE id = $1",
-      [projectId],
-    );
-
-    await publishProjectEvent({
-      type: "project.status",
-      projectId,
-      status: "ready",
-      percent: 100,
-      stageLabel: "All clips ready",
-      timestamp: new Date().toISOString(),
-    });
+    progress.stop();
+    await markProjectReady(projectId, "All clips ready");
   } catch (err) {
+    progress.stop();
     const message = err instanceof Error ? err.message : String(err);
-    await pool.query(
-      "UPDATE projects SET status = 'failed', error_message = $1 WHERE id = $2",
-      [message.slice(0, 1000), projectId],
-    );
-    await publishProjectEvent({
-      type: "project.status",
-      projectId,
-      status: "failed",
-      errorMessage: message,
-      timestamp: new Date().toISOString(),
-    });
+    await markProjectFailed(projectId, message);
     throw err;
   }
 }

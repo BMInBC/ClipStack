@@ -106,7 +106,11 @@ export async function processRemixJob(payload: RemixJobPayload): Promise<void> {
         );
       }
 
-      const groq = new Groq({ apiKey });
+      const groq = new Groq({
+        apiKey,
+        timeout: Number(process.env.GROQ_LLM_TIMEOUT_MS || "240000"),
+        maxRetries: 0,
+      });
       const model = process.env.GROQ_LLM_MODEL || "openai/gpt-oss-120b";
       const chunks = splitTranscriptIntoChunks(words, 11500);
 
