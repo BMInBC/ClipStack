@@ -359,6 +359,11 @@ export default function ProjectStudioPage() {
   >({});
   const [retrying, setRetrying] = useState(false);
   const [retryError, setRetryError] = useState<string | null>(null);
+  const [reprocessBusy, setReprocessBusy] = useState<
+    "ingest" | "transcribe" | null
+  >(null);
+  const [reprocessError, setReprocessError] = useState<string | null>(null);
+  const [videoError, setVideoError] = useState(false);
 
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [clipsViewMode, setClipsViewMode] = useState<ClipsViewMode>("list");
@@ -702,6 +707,46 @@ export default function ProjectStudioPage() {
     [clips, selectedClipId],
   );
 
+  const lastTranscriptWordEnd = useMemo(
+    () => words.reduce((max, w) => (Number.isFinite(w.e) ? Math.max(max, w.e) : max), 0),
+    [words],
+  );
+
+  const transcriptTruncated = useMemo(() => {
+    if (!project || project.status !== "ready") return false;
+    const durationSec = project.duration_sec ?? 0;
+    if (durationSec <= 120) return false;
+    return words.length === 0 || lastTranscriptWordEnd < durationSec * 0.6;
+  }, [project, words.length, lastTranscriptWordEnd]);
+
+  const handleReprocess = useCallback(
+    async (restartFrom: "ingest" | "transcribe") => {
+      setReprocessBusy(restartFrom);
+      setReprocessError(null);
+      try {
+        const res = await fetch(`/api/projects/${projectId}/retry`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ restartFrom }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          error?: string;
+        };
+        if (!res.ok) throw new Error(data.error || "Couldn't reprocess project");
+        setStageProgress({});
+        setVideoError(false);
+        await loadProject();
+      } catch (err) {
+        setReprocessError(
+          err instanceof Error ? err.message : "Couldn't reprocess project",
+        );
+      } finally {
+        setReprocessBusy(null);
+      }
+    },
+    [projectId, loadProject],
+  );
+
   const activeSegments = useMemo(
     () =>
       activeClip
@@ -914,7 +959,33 @@ export default function ProjectStudioPage() {
   // Reset primaryReady when videoSrc changes so standby never contends on initial load
   useEffect(() => {
     setPrimaryReady(false);
+    setVideoError(false);
   }, [videoSrc]);
+
+  // Never leave the hidden standby deck active once a clip has <= 1 segment
+  useEffect(() => {
+    if (effectivePlayerMode !== "proxy" || activeSegments.length > 1) return;
+    if (activeDeckRef.current === 0) return;
+    const standby = standbyVideoRef.current;
+    const primary = primaryVideoRef.current;
+    const resumeAt = standby?.currentTime ?? 0;
+    const wasPlaying = isPlayingRef.current;
+    activeDeckRef.current = 0;
+    setActiveDeck(0);
+    if (standby) {
+      standby.pause();
+      standby.muted = true;
+    }
+    if (primary) {
+      primary.muted = isMuted;
+      if (Number.isFinite(resumeAt) && resumeAt > 0) {
+        primary.currentTime = resumeAt;
+      }
+      if (wasPlaying) {
+        void primary.play().catch(() => setIsPlaying(false));
+      }
+    }
+  }, [effectivePlayerMode, activeSegments.length, isMuted]);
 
   // Reset to primary deck whenever switching to rendered playback
   useEffect(() => {
@@ -2503,6 +2574,63 @@ export default function ProjectStudioPage() {
             )}
           </div>
 
+          {project &&
+            project.status === "ready" &&
+            !project.media_purged_at &&
+            (videoError || transcriptTruncated) && (
+              <div className="mt-4 flex flex-wrap items-center gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
+                <Icon
+                  icon="solar:danger-triangle-bold"
+                  className="h-5 w-5 shrink-0 text-amber-600"
+                />
+                <div className="min-w-0 flex-1">
+                  <p className="font-geist text-sm font-semibold text-amber-900">
+                    {videoError && transcriptTruncated
+                      ? "Preview video failed and transcript was cut off"
+                      : videoError
+                        ? "The preview video won't play"
+                        : "The transcript looks incomplete"}
+                  </p>
+                  <p className="mt-0.5">
+                    {videoError && transcriptTruncated
+                      ? `The preview video couldn't load and only about ${Math.round(
+                          ((lastTranscriptWordEnd /
+                            Math.max(1, project.duration_sec ?? 1)) *
+                            100),
+                        )}% of the recording was transcribed. Rebuild this project from your uploaded video to regenerate both.`
+                      : videoError
+                        ? "The preview video looks broken, which usually happens when building the preview was interrupted. Rebuild it from your uploaded video."
+                        : `Only about ${Math.round(
+                            ((lastTranscriptWordEnd /
+                              Math.max(1, project.duration_sec ?? 1)) *
+                              100),
+                          )}% of this ${formatTimecode(
+                            project.duration_sec ?? 0,
+                          )} recording was transcribed, so most of the video was never searched for clips. Reprocess it to transcribe and find clips across the full recording.`}
+                  </p>
+                  {reprocessError && (
+                    <p className="mt-1 text-red-600">{reprocessError}</p>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  disabled={reprocessBusy !== null}
+                  onClick={() =>
+                    void handleReprocess(
+                      videoError ? "ingest" : "transcribe",
+                    )
+                  }
+                  className="rounded-full bg-amber-800 px-4 py-2 text-xs font-semibold text-white transition hover:bg-amber-900 disabled:opacity-60"
+                >
+                  {reprocessBusy
+                    ? "Restarting..."
+                    : videoError
+                      ? "Rebuild preview"
+                      : "Reprocess video"}
+                </button>
+              </div>
+            )}
+
           {/* Live Pipeline Stepper Banner */}
           {project && project.status !== "ready" && (
             <div className="glass-card mt-5 rounded-2xl p-5">
@@ -2796,7 +2924,6 @@ export default function ProjectStudioPage() {
                         </span>
                       )}
                     </div>
-
                   </div>
 
                   <div className="relative overflow-hidden rounded-2xl bg-[#0a0a0a]">
@@ -2830,6 +2957,14 @@ export default function ProjectStudioPage() {
                           }
                           onCanPlay={() => {
                             setPrimaryReady(true);
+                          }}
+                          onError={() => {
+                            if (
+                              effectivePlayerMode === "proxy" &&
+                              activeDeckRef.current === 0
+                            ) {
+                              setVideoError(true);
+                            }
                           }}
                           onLoadedMetadata={(e) => {
                             const v = e.currentTarget;
@@ -2949,6 +3084,14 @@ export default function ProjectStudioPage() {
                             onEnded={(e) => {
                               if (e.currentTarget !== getActiveVideo()) return;
                               setIsPlaying(false);
+                            }}
+                            onError={() => {
+                              if (
+                                effectivePlayerMode === "proxy" &&
+                                activeDeckRef.current === 1
+                              ) {
+                                setVideoError(true);
+                              }
                             }}
                             className={`absolute inset-0 h-full w-full object-contain ${
                               activeDeck === 1
