@@ -2754,7 +2754,10 @@ export default function ProjectStudioPage() {
                         ) {
                           return "We briefly lost connection. Your video is saved, so just try again.";
                         }
-                        if (/429|rate limit/i.test(raw)) {
+                        if (/413|request too large|\btpm\b|tokens per minute/i.test(raw)) {
+                          return "This section was too large for the AI model's limit. Click Try again — we've shrunk the chunk size so it fits cleanly.";
+                        }
+                        if (/429|rate[_ ]?limit/i.test(raw)) {
                           return "Our AI service was momentarily busy. Your video is saved — click Try again in a few seconds.";
                         }
                         if (/"code":|"too_small"|"too_big"|JSON/i.test(raw)) {

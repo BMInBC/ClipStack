@@ -1152,6 +1152,15 @@ function buildDeterministicFallbackClips(
       ];
 }
 
+const GROQ_MAX_CHUNK_CHARS = Math.max(
+  4000,
+  Number.parseInt(process.env.GROQ_MAX_CHUNK_CHARS || "11000", 10) || 11000,
+);
+const GROQ_MAP_CONCURRENCY = Math.max(
+  1,
+  Number.parseInt(process.env.GROQ_MAP_CONCURRENCY || "1", 10) || 1,
+);
+
 async function runRelaxedFallbackClipExtraction(params: {
   groq: Groq;
   model: string;
@@ -1180,7 +1189,7 @@ Always return 4 to 6 clips (even if an exact topic requested isn't named verbati
   const userPrompt = `Project Title: ${projectTitle}
 ${customPrompt?.trim() ? `Creator Focus (match phonetically / by meaning if names differ): ${customPrompt.trim()}\n` : ""}
 Timestamped Transcript Excerpt:
-${transcriptSnippet.slice(0, 18000)}`;
+${transcriptSnippet.slice(0, GROQ_MAX_CHUNK_CHARS)}`;
 
   try {
     const content = await createGroqCompletionWithRetry(groq, {
@@ -1477,7 +1486,7 @@ export async function processAnalyzeJob(
         maxRetries: 0,
       });
       const model = process.env.GROQ_LLM_MODEL || "openai/gpt-oss-120b";
-      const chunks = splitTranscriptIntoChunks(words, 18000);
+      const chunks = splitTranscriptIntoChunks(words, GROQ_MAX_CHUNK_CHARS);
 
       if (chunks.length <= 1) {
         const timestampedTranscript = chunks[0] ?? "";
@@ -1672,7 +1681,7 @@ Rules:
         let failedChunks = 0;
         let lastChunkErr: unknown = null;
 
-        const mapConcurrency = Math.min(3, chunks.length);
+        const mapConcurrency = Math.min(GROQ_MAP_CONCURRENCY, chunks.length);
         const runMapWorker = async () => {
           while (nextChunkIdx < chunks.length) {
             const idx = nextChunkIdx;
