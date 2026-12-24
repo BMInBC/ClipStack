@@ -232,10 +232,37 @@ async function streamRawRgbFrames(
     let pending: Buffer = Buffer.alloc(0);
     let stderr = "";
     let frameIndex = 0;
-    let chain = Promise.resolve();
+    const framesQueue: Array<{ idx: number; buf: Uint8Array }> = [];
+    let draining = false;
+    let drainPromise: Promise<void> = Promise.resolve();
     let streamError: Error | null = null;
+    let closed = false;
+
+    const drain = (): Promise<void> => {
+      if (draining) return drainPromise;
+      draining = true;
+      drainPromise = (async () => {
+        try {
+          while (framesQueue.length > 0 && !streamError) {
+            const item = framesQueue.shift()!;
+            if (framesQueue.length <= 2 && !closed && child.stdout.isPaused()) {
+              child.stdout.resume();
+            }
+            await onFrame(item.idx, item.buf);
+          }
+        } catch (err) {
+          streamError = err instanceof Error ? err : new Error(String(err));
+          framesQueue.length = 0;
+          child.kill("SIGKILL");
+        } finally {
+          draining = false;
+        }
+      })();
+      return drainPromise;
+    };
 
     child.stdout.on("data", (chunk: Buffer) => {
+      if (streamError) return;
       pending =
         pending.length === 0 ? chunk : Buffer.concat([pending, chunk]);
 
@@ -244,12 +271,14 @@ async function streamRawRgbFrames(
         pending = pending.subarray(FRAME_BYTES);
         const currentIdx = frameIndex;
         frameIndex += 1;
+        framesQueue.push({ idx: currentIdx, buf: frameBuf });
+      }
 
-        chain = chain.then(async () => {
-          if (!streamError) {
-            await onFrame(currentIdx, frameBuf);
-          }
-        });
+      if (framesQueue.length >= 4 && !child.stdout.isPaused()) {
+        child.stdout.pause();
+      }
+      if (framesQueue.length > 0) {
+        void drain();
       }
     });
 
@@ -264,9 +293,14 @@ async function streamRawRgbFrames(
     });
 
     child.on("close", (code) => {
-      chain
+      closed = true;
+      const finish = framesQueue.length > 0 ? drain() : drainPromise;
+      finish
         .then(() => {
-          if (streamError) return;
+          if (streamError) {
+            reject(streamError);
+            return;
+          }
           if (code !== 0) {
             reject(
               new Error(

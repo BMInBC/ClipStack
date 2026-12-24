@@ -313,7 +313,7 @@ export const llmAnalysisResultSchema = z.object({
       }),
     )
     .min(1)
-    .max(10),
+    .max(15),
   publish_pack: z
     .object({
       x_thread: z.string().min(1),

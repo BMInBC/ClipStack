@@ -15,7 +15,11 @@ import {
   requireProjectRole,
 } from "@/lib/workspace";
 
-const PART_SIZE_BYTES = 10 * 1024 * 1024; // 10 MiB chunks
+function choosePartSizeBytes(sizeBytes: number): number {
+  if (sizeBytes <= 100 * 1024 * 1024) return 8 * 1024 * 1024; // 8 MiB
+  if (sizeBytes <= 500 * 1024 * 1024) return 16 * 1024 * 1024; // 16 MiB
+  return 32 * 1024 * 1024; // 32 MiB
+}
 
 export async function POST(request: Request) {
   try {
@@ -114,8 +118,9 @@ export async function POST(request: Request) {
       [user.id, projectId, rightsTextVersion, RIGHTS_CONFIRMATION_TEXT],
     );
 
+    const partSize = choosePartSizeBytes(sizeBytes);
     const uploadId = await initMultipartUpload(key, mimeType);
-    const totalParts = Math.max(1, Math.ceil(sizeBytes / PART_SIZE_BYTES));
+    const totalParts = Math.max(1, Math.ceil(sizeBytes / partSize));
 
     const parts = await Promise.all(
       Array.from({ length: totalParts }, async (_, idx) => {
@@ -129,7 +134,7 @@ export async function POST(request: Request) {
       projectId,
       uploadId,
       key,
-      partSize: PART_SIZE_BYTES,
+      partSize,
       parts,
     });
   } catch (err) {

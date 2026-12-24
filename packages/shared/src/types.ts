@@ -399,6 +399,10 @@ export interface IngestJobPayload {
   projectId: string;
 }
 
+export interface TrackFacesJobPayload {
+  projectId: string;
+}
+
 export interface YoutubeImportJobPayload {
   projectId: string;
   url: string;

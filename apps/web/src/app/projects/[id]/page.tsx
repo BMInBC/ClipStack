@@ -2517,11 +2517,21 @@ export default function ProjectStudioPage() {
                       Something went wrong while processing
                     </p>
                     <p className="text-xs text-red-600">
-                      {/timeout|terminated|ECONNRESET|ETIMEDOUT|connection/i.test(
-                        project.error_message || "",
-                      )
-                        ? "We briefly lost connection. Your video is saved, so just try again."
-                        : project.error_message || "An unexpected error occurred."}
+                      {(() => {
+                        const raw = project.error_message || "";
+                        if (
+                          /timeout|terminated|ECONNRESET|ETIMEDOUT|connection/i.test(raw)
+                        ) {
+                          return "We briefly lost connection. Your video is saved, so just try again.";
+                        }
+                        if (/429|rate limit/i.test(raw)) {
+                          return "Our AI service was momentarily busy. Your video is saved — click Try again in a few seconds.";
+                        }
+                        if (/"code":|"too_small"|"too_big"|JSON/i.test(raw)) {
+                          return "We couldn't match clips on the first pass. Click Try again to retry finding clips.";
+                        }
+                        return raw || "An unexpected error occurred.";
+                      })()}
                     </p>
                     {retryError && (
                       <p className="mt-1 text-xs text-red-600">{retryError}</p>

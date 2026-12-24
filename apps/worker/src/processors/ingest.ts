@@ -3,13 +3,11 @@ import os from "node:os";
 import path from "node:path";
 import {
   buildProjectEditTimeline,
-  type CropKeyframe,
   type IngestJobPayload,
 } from "@clipstack/shared";
 import { downloadObjectToFile, uploadFileToS3 } from "@clipstack/shared/storage";
 import { checkProjectCreditBalanceBeforeAnalysis } from "../credits.js";
 import { ensureWorkerSchema, pool } from "../db.js";
-import { trackSpeakerInVideo } from "../face-tracker.js";
 import { runFfmpeg, runFfprobe } from "../ffmpeg.js";
 import { mediaFastQueue, publishProjectEvent } from "../redis.js";
 
@@ -20,7 +18,7 @@ const MAX_DURATION_SEC = Number.parseInt(
 
 export async function processIngestJob(payload: IngestJobPayload): Promise<void> {
   const { projectId } = payload;
-  const workDir = path.join(os.tmpdir(), "jobs", `ingest-${projectId}`);
+  const workDir = path.join(os.tmpdir(), "jobs", `ingest-${projectId}-${Date.now()}`);
 
   try {
     await ensureWorkerSchema();
@@ -77,99 +75,85 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
       );
     }
 
-    // Generate 480p H.264 browser proxy with live progress updates
-    await emitIngestProgress(20, "Encoding 480p proxy...");
-    let lastProxyEmit = 20;
-    const totalUs = Math.max(1, probe.durationSec * 1_000_000);
-    await runFfmpeg({
-      args: [
-        "-y",
-        "-i",
-        sourcePath,
-        "-vf",
-        "scale=-2:480",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "26",
-        "-g",
-        "15",
-        "-keyint_min",
-        "15",
-        "-bf",
-        "0",
-        "-sc_threshold",
-        "0",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "96k",
-        "-movflags",
-        "+faststart",
-        "-progress",
-        "pipe:1",
-        proxyPath,
-      ],
-      timeoutMs: 25 * 60 * 1000,
-      onProgressUs: (outTimeUs) => {
-        const pct = Math.min(68, 20 + Math.round((outTimeUs / totalUs) * 48));
-        if (pct >= lastProxyEmit + 4) {
-          lastProxyEmit = pct;
-          void emitIngestProgress(pct, "Encoding 480p proxy...");
-        }
-      },
-    });
-
-    // Extract 16 kHz mono MP3 audio for Whisper transcription
-    await emitIngestProgress(72, "Extracting 16 kHz audio...");
-    await runFfmpeg({
-      args: [
-        "-y",
-        "-i",
-        sourcePath,
-        "-vn",
-        "-ac",
-        "1",
-        "-ar",
-        "16000",
-        "-b:a",
-        "24k",
-        audioPath,
-      ],
-      timeoutMs: 10 * 60 * 1000,
-    });
+    // Pre-analysis credit balance verification (fail fast before encoding)
+    await checkProjectCreditBalanceBeforeAnalysis(projectId, probe.durationSec);
 
     const proxyKey = `proxies/${projectId}/proxy.mp4`;
     const audioKey = `audio/${projectId}/audio.mp3`;
 
-    await emitIngestProgress(82, "Uploading proxy & audio...");
-    await Promise.all([
-      uploadFileToS3(proxyKey, proxyPath, "video/mp4"),
-      uploadFileToS3(audioKey, audioPath, "audio/mpeg"),
-    ]);
+    // Generate 480p H.264 browser proxy AND extract/upload 16 kHz mono MP3 in parallel
+    await emitIngestProgress(20, "Preparing preview & audio track...");
+    let lastProxyEmit = 20;
+    const totalUs = Math.max(1, probe.durationSec * 1_000_000);
 
-    await emitIngestProgress(90, "Tracking speaker framing...");
+    const encodeProxy = () =>
+      runFfmpeg({
+        args: [
+          "-y",
+          "-i",
+          sourcePath,
+          "-vf",
+          "scale=-2:'min(ih,480)'",
+          "-c:v",
+          "libx264",
+          "-preset",
+          "ultrafast",
+          "-crf",
+          "27",
+          "-g",
+          "30",
+          "-keyint_min",
+          "30",
+          "-bf",
+          "0",
+          "-sc_threshold",
+          "0",
+          "-pix_fmt",
+          "yuv420p",
+          "-c:a",
+          "aac",
+          "-b:a",
+          "96k",
+          "-movflags",
+          "+faststart",
+          "-progress",
+          "pipe:1",
+          proxyPath,
+        ],
+        timeoutMs: 25 * 60 * 1000,
+        onProgressUs: (outTimeUs) => {
+          const pct = Math.min(78, 20 + Math.round((outTimeUs / totalUs) * 58));
+          if (pct >= lastProxyEmit + 4) {
+            lastProxyEmit = pct;
+            void emitIngestProgress(pct, "Preparing preview video...");
+          }
+        },
+      });
 
-    let faceTrack: CropKeyframe[] = [];
-    if (probe.width / Math.max(1, probe.height) > 0.62) {
-      try {
-        faceTrack = await trackSpeakerInVideo({
-          videoPath: proxyPath,
-          sourceWidth: probe.width,
-          sourceHeight: probe.height,
-          fps: probe.durationSec <= 600 ? 3 : probe.durationSec <= 1800 ? 2 : 1,
-        });
-      } catch (trackErr) {
-        console.warn(
-          `[worker:ingest] Face tracking skipped for project ${projectId}:`,
-          trackErr instanceof Error ? trackErr.message : String(trackErr),
-        );
-      }
-    }
+    const extractAndUploadAudio = async () => {
+      await runFfmpeg({
+        args: [
+          "-y",
+          "-i",
+          sourcePath,
+          "-vn",
+          "-ac",
+          "1",
+          "-ar",
+          "16000",
+          "-b:a",
+          "24k",
+          audioPath,
+        ],
+        timeoutMs: 10 * 60 * 1000,
+      });
+      await uploadFileToS3(audioKey, audioPath, "audio/mpeg");
+    };
+
+    await Promise.all([encodeProxy(), extractAndUploadAudio()]);
+
+    await emitIngestProgress(85, "Uploading preview video...");
+    await uploadFileToS3(proxyKey, proxyPath, "video/mp4");
 
     const initialTimeline = buildProjectEditTimeline({
       source: {
@@ -183,9 +167,6 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
       clips: [],
     });
 
-    // Pre-analysis credit balance verification (rejects cleanly before Whisper/LLM)
-    await checkProjectCreditBalanceBeforeAnalysis(projectId, probe.durationSec);
-
     await pool.query(
       `UPDATE projects
        SET proxy_r2_key = $1,
@@ -194,11 +175,11 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
            fps = $4,
            width = $5,
            height = $6,
-           face_track = $7::jsonb,
-           edit_timeline = $8::jsonb,
+           face_track = '[]'::jsonb,
+           edit_timeline = $7::jsonb,
            status = 'transcribing',
            error_message = NULL
-       WHERE id = $9`,
+       WHERE id = $8`,
       [
         proxyKey,
         audioKey,
@@ -206,7 +187,6 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
         probe.fps,
         probe.width,
         probe.height,
-        JSON.stringify(faceTrack),
         JSON.stringify(initialTimeline),
         projectId,
       ],
@@ -217,11 +197,19 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
       projectId,
       status: "transcribing",
       percent: 5,
-      stageLabel: "Starting Whisper transcription...",
+      stageLabel: "Starting speech transcription...",
       timestamp: new Date().toISOString(),
     });
 
     await mediaFastQueue.add("transcribe", { projectId });
+
+    // Compute lightweight preview speaker tracking in the background so it never
+    // blocks transcription or clip finding (exports compute their own tracking).
+    if (probe.width / Math.max(1, probe.height) > 0.62) {
+      await mediaFastQueue
+        .add("track_faces", { projectId }, { attempts: 1 })
+        .catch(() => {});
+    }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     await pool.query(

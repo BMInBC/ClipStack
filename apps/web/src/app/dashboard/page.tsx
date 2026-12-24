@@ -135,7 +135,7 @@ async function uploadPartWithRetry(
   url: string,
   blob: Blob,
   onProgress: (loadedBytes: number) => void,
-  retries = 3,
+  retries = 5,
   onRetry?: (attempt: number) => void,
 ): Promise<string> {
   let attempt = 0;
@@ -168,7 +168,7 @@ async function uploadPartWithRetry(
       attempt += 1;
       if (attempt >= retries) throw err;
       onRetry?.(attempt);
-      await new Promise((r) => setTimeout(r, 800 * attempt));
+      await new Promise((r) => setTimeout(r, Math.min(4000, 400 * 2 ** (attempt - 1))));
     }
   }
 }
@@ -477,9 +477,9 @@ export default function DashboardPage() {
       const uploadingText = "Uploading your video...";
       setUploadStatusText(uploadingText);
 
-      // 3 concurrent chunk uploads
+      // Up to 6 concurrent chunk uploads
       let cursor = 0;
-      const concurrency = Math.min(3, parts.length);
+      const concurrency = Math.min(6, parts.length);
 
       const worker = async () => {
         while (cursor < parts.length) {
@@ -498,7 +498,7 @@ export default function DashboardPage() {
               setUploadStatusText(uploadingText);
               updateTotalProgress();
             },
-            3,
+            5,
             () => {
               partLoadedBytes[idx] = 0;
               setUploadStatusText("Connection hiccup, reconnecting...");

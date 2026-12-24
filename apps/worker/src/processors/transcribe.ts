@@ -1,5 +1,5 @@
 import { createReadStream } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, readdir, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import Groq from "groq-sdk";
@@ -11,7 +11,11 @@ import {
 import { downloadObjectToFile } from "@clipstack/shared/storage";
 import { checkProjectCreditBalanceBeforeAnalysis } from "../credits.js";
 import { ensureWorkerSchema, pool } from "../db.js";
+import { runFfmpeg, runFfprobe } from "../ffmpeg.js";
 import { mediaFastQueue, publishProjectEvent } from "../redis.js";
+
+const MAX_WHISPER_FILE_BYTES = 24 * 1024 * 1024; // 24 MiB safety margin under Groq's 25 MB limit
+const AUDIO_CHUNK_SECONDS = 1200; // 20-minute chunks for very long recordings
 
 function buildMockTranscript(durationSec: number): {
   language: string;
@@ -58,11 +62,110 @@ interface GroqVerboseTranscription {
   segments?: Array<{ text?: string; start?: number; end?: number }>;
 }
 
+function isTransientWhisperError(err: unknown): boolean {
+  const status =
+    err && typeof err === "object" && "status" in err
+      ? Number((err as { status?: unknown }).status)
+      : NaN;
+  if (status === 429 || (status >= 500 && status <= 599)) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /429|rate.?limit|timeout|timed.?out|econnreset|etimedout|socket|network|connection|5\d\d|fetch failed/i.test(
+    msg,
+  );
+}
+
+async function transcribeFileWithRetry(
+  groq: Groq,
+  filePath: string,
+  model: string,
+  maxRetries = 4,
+): Promise<GroqVerboseTranscription> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxRetries; attempt += 1) {
+    try {
+      return (await groq.audio.transcriptions.create({
+        file: createReadStream(filePath),
+        model,
+        response_format: "verbose_json",
+        timestamp_granularities: ["word", "segment"],
+      })) as unknown as GroqVerboseTranscription;
+    } catch (err) {
+      lastErr = err;
+      if (attempt >= maxRetries || !isTransientWhisperError(err)) {
+        throw err;
+      }
+      const delayMs = 1500 * 2 ** (attempt - 1);
+      console.warn(
+        `[worker:transcribe] Transient Whisper error (attempt ${attempt}/${maxRetries}), retrying in ${delayMs}ms:`,
+        err instanceof Error ? err.message : String(err),
+      );
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  throw lastErr;
+}
+
+function extractTokensFromResponse(
+  response: GroqVerboseTranscription,
+  offsetSec = 0,
+): { words: WordToken[]; granularity: TranscriptTimingGranularity } {
+  if (Array.isArray(response.words) && response.words.length > 0) {
+    const words = response.words
+      .filter(
+        (token) =>
+          typeof token.word === "string" &&
+          token.word.trim().length > 0 &&
+          typeof token.start === "number" &&
+          typeof token.end === "number" &&
+          Number.isFinite(token.start) &&
+          Number.isFinite(token.end),
+      )
+      .map((token) => {
+        const s = Number(Math.max(0, token.start! + offsetSec).toFixed(3));
+        const e = Number(Math.max(s + 0.02, token.end! + offsetSec).toFixed(3));
+        return {
+          w: token.word!.trim(),
+          s,
+          e,
+          startMs: Math.round(s * 1000),
+          endMs: Math.round(e * 1000),
+          granularity: "word" as const,
+        };
+      });
+    return { words, granularity: words.length > 0 ? "word" : "none" };
+  }
+
+  if (Array.isArray(response.segments) && response.segments.length > 0) {
+    const words: WordToken[] = [];
+    // Keep honest sentence/segment granularity instead of inventing fake word timestamps
+    for (const seg of response.segments) {
+      const segText = (seg.text || "").trim();
+      if (!segText) continue;
+      if (typeof seg.start !== "number" || typeof seg.end !== "number") {
+        continue;
+      }
+      const s = Number(Math.max(0, seg.start + offsetSec).toFixed(3));
+      const e = Number(Math.max(s + 0.1, seg.end + offsetSec).toFixed(3));
+      words.push({
+        w: segText,
+        s,
+        e,
+        startMs: Math.round(s * 1000),
+        endMs: Math.round(e * 1000),
+        granularity: "segment",
+      });
+    }
+    return { words, granularity: words.length > 0 ? "segment" : "none" };
+  }
+
+  return { words: [], granularity: "none" };
+}
+
 export async function processTranscribeJob(
   payload: TranscribeJobPayload,
 ): Promise<void> {
   const { projectId } = payload;
-  const workDir = path.join(os.tmpdir(), "jobs", `transcribe-${projectId}`);
+  const workDir = path.join(os.tmpdir(), "jobs", `transcribe-${projectId}-${Date.now()}`);
 
   try {
     await ensureWorkerSchema();
@@ -125,60 +228,113 @@ export async function processTranscribeJob(
       const whisperModel =
         process.env.GROQ_WHISPER_MODEL || "whisper-large-v3-turbo";
 
-      const response = (await groq.audio.transcriptions.create({
-        file: createReadStream(audioPath),
-        model: whisperModel,
-        response_format: "verbose_json",
-        timestamp_granularities: ["word", "segment"],
-      })) as unknown as GroqVerboseTranscription;
+      const audioSize = (await stat(audioPath)).size;
+      if (audioSize <= MAX_WHISPER_FILE_BYTES) {
+        const response = await transcribeFileWithRetry(
+          groq,
+          audioPath,
+          whisperModel,
+        );
+        language = response.language || "en";
+        fullText = (response.text || "").trim();
+        const extracted = extractTokensFromResponse(response, 0);
+        words = extracted.words;
+        timingGranularity = extracted.granularity;
+      } else {
+        await emitTranscribeProgress(
+          42,
+          "Splitting long audio for fast transcription...",
+        );
+        const chunkPattern = path.join(workDir, "chunk_%03d.mp3");
+        await runFfmpeg({
+          args: [
+            "-y",
+            "-i",
+            audioPath,
+            "-f",
+            "segment",
+            "-segment_time",
+            String(AUDIO_CHUNK_SECONDS),
+            "-c",
+            "copy",
+            chunkPattern,
+          ],
+          timeoutMs: 5 * 60 * 1000,
+        });
 
-      language = response.language || "en";
-      fullText = (response.text || "").trim();
-
-      if (Array.isArray(response.words) && response.words.length > 0) {
-        words = response.words
-          .filter(
-            (token) =>
-              typeof token.word === "string" &&
-              token.word.trim().length > 0 &&
-              typeof token.start === "number" &&
-              typeof token.end === "number" &&
-              Number.isFinite(token.start) &&
-              Number.isFinite(token.end),
-          )
-          .map((token) => {
-            const s = Number(Math.max(0, token.start!).toFixed(3));
-            const e = Number(Math.max(s + 0.02, token.end!).toFixed(3));
-            return {
-              w: token.word!.trim(),
-              s,
-              e,
-              startMs: Math.round(s * 1000),
-              endMs: Math.round(e * 1000),
-              granularity: "word" as const,
-            };
-          });
-        timingGranularity = words.length > 0 ? "word" : "none";
-      } else if (Array.isArray(response.segments) && response.segments.length > 0) {
-        // Keep honest sentence/segment granularity instead of inventing fake word timestamps
-        for (const seg of response.segments) {
-          const segText = (seg.text || "").trim();
-          if (!segText) continue;
-          if (typeof seg.start !== "number" || typeof seg.end !== "number") {
-            continue;
-          }
-          const s = Number(Math.max(0, seg.start).toFixed(3));
-          const e = Number(Math.max(s + 0.1, seg.end).toFixed(3));
-          words.push({
-            w: segText,
-            s,
-            e,
-            startMs: Math.round(s * 1000),
-            endMs: Math.round(e * 1000),
-            granularity: "segment",
-          });
+        const chunkNames = (await readdir(workDir))
+          .filter((name) => /^chunk_\d+\.mp3$/i.test(name))
+          .sort();
+        if (chunkNames.length === 0) {
+          throw new Error("Failed to split audio into chunks for transcription.");
         }
-        timingGranularity = words.length > 0 ? "segment" : "none";
+
+        const chunkPaths = chunkNames.map((name) => path.join(workDir, name));
+        const chunkOffsets: number[] = [];
+        let runningOffset = 0;
+        for (const chunkPath of chunkPaths) {
+          chunkOffsets.push(runningOffset);
+          const probe = await runFfprobe(chunkPath);
+          runningOffset += Math.max(0, probe.durationSec);
+        }
+
+        const chunkResults: Array<{
+          language: string;
+          text: string;
+          words: WordToken[];
+          granularity: TranscriptTimingGranularity;
+        }> = new Array(chunkPaths.length);
+
+        let nextIdx = 0;
+        let completed = 0;
+        const concurrency = Math.min(2, chunkPaths.length);
+        const runWorker = async () => {
+          while (nextIdx < chunkPaths.length) {
+            const idx = nextIdx;
+            nextIdx += 1;
+            const resp = await transcribeFileWithRetry(
+              groq,
+              chunkPaths[idx]!,
+              whisperModel,
+            );
+            const extracted = extractTokensFromResponse(
+              resp,
+              chunkOffsets[idx]!,
+            );
+            chunkResults[idx] = {
+              language: resp.language || "en",
+              text: (resp.text || "").trim(),
+              words: extracted.words,
+              granularity: extracted.granularity,
+            };
+            completed += 1;
+            const pct = Math.min(
+              86,
+              44 + Math.round((completed / chunkPaths.length) * 42),
+            );
+            await emitTranscribeProgress(
+              pct,
+              `Transcribing audio (${completed}/${chunkPaths.length})...`,
+            );
+          }
+        };
+
+        await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+
+        language = chunkResults.find((r) => r?.language)?.language || "en";
+        fullText = chunkResults
+          .map((r) => r?.text || "")
+          .filter(Boolean)
+          .join(" ")
+          .trim();
+        words = chunkResults.flatMap((r) => r?.words || []);
+        if (chunkResults.some((r) => r?.granularity === "word")) {
+          timingGranularity = "word";
+        } else if (chunkResults.some((r) => r?.granularity === "segment")) {
+          timingGranularity = "segment";
+        } else {
+          timingGranularity = "none";
+        }
       }
     }
 

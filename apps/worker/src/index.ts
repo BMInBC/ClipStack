@@ -10,6 +10,7 @@ import {
   QUEUE_MEDIA_RENDER,
   type RemixJobPayload,
   type RenderJobPayload,
+  type TrackFacesJobPayload,
   type TranscribeJobPayload,
   type YoutubeImportJobPayload,
 } from "@clipstack/shared";
@@ -23,6 +24,7 @@ import { processIngestJob } from "./processors/ingest.js";
 import { processLinkImportJob } from "./processors/link-import.js";
 import { processRemixJob } from "./processors/remix.js";
 import { processRenderJob } from "./processors/render.js";
+import { processTrackFacesJob } from "./processors/track-faces.js";
 import { processTranscribeJob } from "./processors/transcribe.js";
 import { processYoutubeImportJob } from "./processors/youtube.js";
 import {
@@ -38,6 +40,9 @@ const fastWorker = new Worker(
     switch (job.name) {
       case "ingest":
         await processIngestJob(job.data as IngestJobPayload);
+        break;
+      case "track_faces":
+        await processTrackFacesJob(job.data as TrackFacesJobPayload);
         break;
       case "transcribe":
         await processTranscribeJob(job.data as TranscribeJobPayload);
@@ -69,6 +74,9 @@ const fastWorker = new Worker(
   {
     connection: createBullConnection(),
     concurrency: 4,
+    lockDuration: 5 * 60 * 1000,
+    stalledInterval: 60_000,
+    maxStalledCount: 2,
   },
 );
 
@@ -83,6 +91,9 @@ const renderWorker = new Worker(
   {
     connection: createBullConnection(),
     concurrency: 1,
+    lockDuration: 5 * 60 * 1000,
+    stalledInterval: 60_000,
+    maxStalledCount: 2,
   },
 );
 

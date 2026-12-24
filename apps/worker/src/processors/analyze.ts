@@ -942,11 +942,254 @@ function describeLens(lens: ProjectLens, customPrompt: string | null): string {
       return "Focus on bold, counter-intuitive perspectives, myth-busting insights, and strong creator opinions.";
     case "custom_prompt":
       return customPrompt?.trim()
-        ? `Follow this custom creator lens closely: ${customPrompt.trim()}`
+        ? `Follow this custom creator lens closely: ${customPrompt.trim()}\nIMPORTANT: The transcript comes from automatic speech-to-text, so names, places, and rare words may be misspelled phonetically. Match requested topics by meaning and sound even when spelling differs. If some requested topics are absent, extract every topic that IS discussed (or the closest related moments) — never return an empty clips array.`
         : "Find the most compelling self-contained segments for solo creator social distribution.";
     case "actionable_tip":
     default:
       return "Focus on concrete, step-by-step advice, frameworks, and practical takeaways viewers can immediately apply.";
+  }
+}
+
+type CandidateClipItem = {
+  title: string;
+  hook_reason: string;
+  start_sec: number;
+  end_sec: number;
+  start_phrase?: string;
+  end_phrase?: string;
+  segments?: LlmAnalysisResult["clips"][number]["segments"];
+  score?: LlmAnalysisResult["clips"][number]["score"];
+  platform_fit?: LlmAnalysisResult["clips"][number]["platform_fit"];
+};
+
+type RemixMomentItem = {
+  label: string;
+  quote_summary: string;
+  start_sec: number;
+  end_sec: number;
+  start_phrase?: string;
+  end_phrase?: string;
+  excerpt?: string;
+};
+
+function asFiniteNumber(val: unknown): number | null {
+  const n = typeof val === "number" ? val : typeof val === "string" ? Number(val) : NaN;
+  return Number.isFinite(n) ? n : null;
+}
+
+function sanitizeCandidateClips(
+  raw: unknown,
+  durationSec: number,
+): CandidateClipItem[] {
+  const obj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+  const list = Array.isArray(raw) ? raw : Array.isArray(obj?.clips) ? obj.clips : [];
+  const maxDur = durationSec > 0 ? durationSec : Number.POSITIVE_INFINITY;
+  const cleaned: CandidateClipItem[] = [];
+
+  for (const entry of list) {
+    if (!entry || typeof entry !== "object") continue;
+    const item = entry as Record<string, unknown>;
+    const startRaw = asFiniteNumber(item.start_sec);
+    const endRaw = asFiniteNumber(item.end_sec);
+    if (startRaw === null || endRaw === null) continue;
+
+    const start_sec = Math.max(0, startRaw);
+    const end_sec = Math.min(maxDur, endRaw);
+    if (end_sec <= start_sec + 3) continue;
+
+    const rawTitle = typeof item.title === "string" ? item.title.trim() : "";
+    const rawReason = typeof item.hook_reason === "string" ? item.hook_reason.trim() : "";
+    const title = (rawTitle || "Highlight clip").slice(0, 180);
+    const hook_reason = (rawReason || "Selected self-contained highlight moment.").slice(0, 500);
+
+    const out: CandidateClipItem = { title, hook_reason, start_sec, end_sec };
+    if (typeof item.start_phrase === "string" && item.start_phrase.trim()) {
+      out.start_phrase = item.start_phrase.trim().slice(0, 200);
+    }
+    if (typeof item.end_phrase === "string" && item.end_phrase.trim()) {
+      out.end_phrase = item.end_phrase.trim().slice(0, 200);
+    }
+    if (Array.isArray(item.segments)) {
+      const segCheck = llmAnalysisResultSchema.shape.clips.element.shape.segments.safeParse(
+        item.segments,
+      );
+      if (segCheck.success && segCheck.data && segCheck.data.length > 0) {
+        out.segments = segCheck.data;
+      }
+    }
+    if (item.score) {
+      const scoreCheck = llmAnalysisResultSchema.shape.clips.element.shape.score.safeParse(
+        item.score,
+      );
+      if (scoreCheck.success) out.score = scoreCheck.data;
+    }
+    if (item.platform_fit) {
+      const fitCheck = llmAnalysisResultSchema.shape.clips.element.shape.platform_fit.safeParse(
+        item.platform_fit,
+      );
+      if (fitCheck.success) out.platform_fit = fitCheck.data;
+    }
+    cleaned.push(out);
+  }
+  return cleaned;
+}
+
+function sanitizeRemixMoments(
+  raw: unknown,
+  durationSec: number,
+): RemixMomentItem[] {
+  const obj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+  const list = Array.isArray(obj?.remix_moments) ? obj.remix_moments : [];
+  const maxDur = durationSec > 0 ? durationSec : Number.POSITIVE_INFINITY;
+  const cleaned: RemixMomentItem[] = [];
+
+  for (const entry of list) {
+    if (!entry || typeof entry !== "object") continue;
+    const item = entry as Record<string, unknown>;
+    const startRaw = asFiniteNumber(item.start_sec);
+    const endRaw = asFiniteNumber(item.end_sec);
+    if (startRaw === null || endRaw === null) continue;
+
+    const start_sec = Math.max(0, startRaw);
+    const end_sec = Math.min(maxDur, endRaw);
+    if (end_sec - start_sec < 6.0) continue;
+
+    const label = (typeof item.label === "string" ? item.label.trim() : "") || "Key moment";
+    const quote_summary =
+      (typeof item.quote_summary === "string" ? item.quote_summary.trim() : "") ||
+      "Key point from the recording.";
+
+    const out: RemixMomentItem = {
+      label: label.slice(0, 120),
+      quote_summary: quote_summary.slice(0, 320),
+      start_sec,
+      end_sec,
+    };
+    if (typeof item.start_phrase === "string" && item.start_phrase.trim()) {
+      out.start_phrase = item.start_phrase.trim().slice(0, 200);
+    }
+    if (typeof item.end_phrase === "string" && item.end_phrase.trim()) {
+      out.end_phrase = item.end_phrase.trim().slice(0, 200);
+    }
+    cleaned.push(out);
+  }
+  return cleaned;
+}
+
+function promoteMomentsToClips(moments: RemixMomentItem[], maxCount = 6): CandidateClipItem[] {
+  const sorted = [...moments].sort((a, b) => a.start_sec - b.start_sec);
+  const picked: CandidateClipItem[] = [];
+  for (const m of sorted) {
+    if (picked.length >= maxCount) break;
+    const overlaps = picked.some(
+      (p) => m.start_sec < p.end_sec - 1 && m.end_sec > p.start_sec + 1,
+    );
+    if (overlaps) continue;
+    picked.push({
+      title: m.label.slice(0, 180),
+      hook_reason: m.quote_summary.slice(0, 500),
+      start_sec: m.start_sec,
+      end_sec: m.end_sec,
+      start_phrase: m.start_phrase,
+      end_phrase: m.end_phrase,
+    });
+  }
+  return picked;
+}
+
+function buildDeterministicFallbackClips(
+  words: WordToken[],
+  projectTitle: string,
+  durationSec: number,
+): CandidateClipItem[] {
+  const lastWordEnd = words.length > 0 ? words[words.length - 1]!.e : 0;
+  const total = Math.max(durationSec, lastWordEnd, 10);
+  const baseTitle = (projectTitle || "Highlight").trim().slice(0, 150);
+
+  if (total <= 65) {
+    return [
+      {
+        title: `${baseTitle} — Highlight`,
+        hook_reason: "Starting highlight draft — review and trim as needed.",
+        start_sec: 0,
+        end_sec: Number(Math.max(4, total).toFixed(2)),
+      },
+    ];
+  }
+
+  const clipCount = total >= 240 ? 3 : 2;
+  const clipLen = Math.min(55, Math.max(35, total / (clipCount + 1)));
+  const clips: CandidateClipItem[] = [];
+  for (let i = 0; i < clipCount; i += 1) {
+    const startSec = Number(
+      Math.max(0, Math.min(total - clipLen, ((i + 0.5) * total) / clipCount - clipLen / 2)).toFixed(2),
+    );
+    const endSec = Number(Math.min(total, startSec + clipLen).toFixed(2));
+    if (endSec > startSec + 3) {
+      clips.push({
+        title: `${baseTitle} — Part ${i + 1}`,
+        hook_reason: "Starting highlight draft — review and refine using the transcript.",
+        start_sec: startSec,
+        end_sec: endSec,
+      });
+    }
+  }
+  return clips.length > 0
+    ? clips
+    : [
+        {
+          title: `${baseTitle} — Highlight`,
+          hook_reason: "Starting highlight draft — review and trim as needed.",
+          start_sec: 0,
+          end_sec: Number(Math.min(total, 60).toFixed(2)),
+        },
+      ];
+}
+
+async function runRelaxedFallbackClipExtraction(params: {
+  groq: Groq;
+  model: string;
+  projectTitle: string;
+  customPrompt: string | null;
+  transcriptSnippet: string;
+  durationSec: number;
+}): Promise<CandidateClipItem[]> {
+  const { groq, model, projectTitle, customPrompt, transcriptSnippet, durationSec } = params;
+  if (!transcriptSnippet.trim()) return [];
+  const systemPrompt = `You are a helpful video editor. Return ONLY valid JSON with 4 to 6 standalone clips matching this exact shape:
+{
+  "clips": [
+    {
+      "title": "Concise title",
+      "hook_reason": "1 sentence summary",
+      "start_sec": 12.4,
+      "end_sec": 58.0,
+      "start_phrase": "exact first 4 to 6 words",
+      "end_phrase": "exact last 4 to 6 words"
+    }
+  ]
+}
+Always return 4 to 6 clips (even if an exact topic requested isn't named verbatim — pick the closest related or strongest standalone moments). Never return an empty array.`;
+
+  const userPrompt = `Project Title: ${projectTitle}
+${customPrompt?.trim() ? `Creator Focus (match phonetically / by meaning if names differ): ${customPrompt.trim()}\n` : ""}
+Timestamped Transcript Excerpt:
+${transcriptSnippet.slice(0, 18000)}`;
+
+  try {
+    const content = await createGroqCompletionWithRetry(groq, {
+      model,
+      temperature: 0.4,
+      systemPrompt,
+      userPrompt,
+    });
+    return sanitizeCandidateClips(extractJsonObject(content), durationSec);
+  } catch (err) {
+    console.warn(
+      "[worker:analyze] Relaxed fallback LLM call failed:",
+      err instanceof Error ? err.message : String(err),
+    );
+    return [];
   }
 }
 
@@ -1231,7 +1474,7 @@ export async function processAnalyzeJob(
 
       const groq = new Groq({ apiKey });
       const model = process.env.GROQ_LLM_MODEL || "openai/gpt-oss-120b";
-      const chunks = splitTranscriptIntoChunks(words, 11500);
+      const chunks = splitTranscriptIntoChunks(words, 18000);
 
       if (chunks.length <= 1) {
         const timestampedTranscript = chunks[0] ?? "";
@@ -1292,8 +1535,36 @@ ${timestampedTranscript}`;
           userPrompt,
         });
 
-        const parsedJson = extractJsonObject(content);
-        result = llmAnalysisResultSchema.parse(parsedJson);
+        let pickedClips: CandidateClipItem[] = [];
+        try {
+          pickedClips = sanitizeCandidateClips(
+            extractJsonObject(content),
+            durationSec,
+          );
+        } catch (parseErr) {
+          console.warn(
+            `[worker:analyze] Single-chunk parse failed for project ${projectId}:`,
+            parseErr instanceof Error ? parseErr.message : String(parseErr),
+          );
+        }
+
+        if (pickedClips.length === 0) {
+          pickedClips = await runRelaxedFallbackClipExtraction({
+            groq,
+            model,
+            projectTitle: project.title,
+            customPrompt: project.lens === "custom_prompt" ? project.custom_prompt : null,
+            transcriptSnippet: timestampedTranscript,
+            durationSec,
+          });
+        }
+        if (pickedClips.length === 0) {
+          pickedClips = buildDeterministicFallbackClips(words, project.title, durationSec);
+        }
+
+        result = llmAnalysisResultSchema.parse({
+          clips: pickedClips.slice(0, 12),
+        });
 
         // Also generate 2 to 4 multi-cut stitched remixes
         try {
@@ -1353,33 +1624,6 @@ ${timestampedTranscript}`;
           );
         }
       } else {
-        const chunkMapSchema = z.object({
-          clips: z
-            .array(
-              z.object({
-                title: z.string().trim().min(1).max(180),
-                hook_reason: z.string().trim().min(1).max(500),
-                start_sec: z.number().nonnegative(),
-                end_sec: z.number().positive(),
-                start_phrase: z.string().trim().max(200).optional(),
-                end_phrase: z.string().trim().max(200).optional(),
-              }),
-            )
-            .default([]),
-          remix_moments: z
-            .array(
-              z.object({
-                label: z.string().trim().min(1).max(120),
-                quote_summary: z.string().trim().min(1).max(320),
-                start_sec: z.number().nonnegative(),
-                end_sec: z.number().positive(),
-                start_phrase: z.string().trim().max(200).optional(),
-                end_phrase: z.string().trim().max(200).optional(),
-              }),
-            )
-            .default([]),
-        });
-
         const mapSystemPrompt = `You are an expert solo-creator short-form video editor.
 Analyze this transcript section and return ONLY valid JSON matching this exact shape:
 {
@@ -1416,127 +1660,186 @@ Rules:
 - Start and end every clip and moment on complete spoken sentences without dangling trailing words.
 - Every start_sec and end_sec MUST come strictly from the provided transcript timestamps, and every segment MUST include exact verbatim "start_phrase" (first 4-6 words) and "end_phrase" (last 4-6 words) copied from the transcript.`;
 
-        const allCandidates: Array<{
-          title: string;
-          hook_reason: string;
-          start_sec: number;
-          end_sec: number;
-          start_phrase?: string;
-          end_phrase?: string;
-        }> = [];
-        const allRemixMoments: Array<{
-          label: string;
-          quote_summary: string;
-          start_sec: number;
-          end_sec: number;
-          start_phrase?: string;
-          end_phrase?: string;
-          excerpt?: string;
-        }> = [];
+        const chunkResults: Array<{
+          clips: CandidateClipItem[];
+          moments: RemixMomentItem[];
+        }> = new Array(chunks.length);
+        let nextChunkIdx = 0;
+        let completedChunks = 0;
+        let failedChunks = 0;
+        let lastChunkErr: unknown = null;
 
-        for (let idx = 0; idx < chunks.length; idx++) {
-          const chunkUserPrompt = `Project Title: ${project.title}
+        const mapConcurrency = Math.min(3, chunks.length);
+        const runMapWorker = async () => {
+          while (nextChunkIdx < chunks.length) {
+            const idx = nextChunkIdx;
+            nextChunkIdx += 1;
+            const chunkUserPrompt = `Project Title: ${project.title}
 Section ${idx + 1} of ${chunks.length}
 Editorial Lens: ${describeLens(project.lens, project.custom_prompt)}
 
 Timestamped Transcript Section:
 ${chunks[idx]!}`;
 
-          const chunkContent = await createGroqCompletionWithRetry(groq, {
-            model,
-            temperature: 0.35,
-            systemPrompt: mapSystemPrompt,
-            userPrompt: chunkUserPrompt,
-          });
-          const parsedChunk = chunkMapSchema.parse(
-            extractJsonObject(chunkContent),
-          );
-          allCandidates.push(...parsedChunk.clips);
-          for (const m of parsedChunk.remix_moments) {
-            if (m.end_sec - m.start_sec >= 6.0) {
-              const snappedMoment = buildSnappedMomentExcerpt(
-                words,
-                m.start_sec,
-                m.end_sec,
-                {
-                  stripListNumbers: true,
-                  startPhrase: m.start_phrase,
-                  endPhrase: m.end_phrase,
-                },
-              );
-              if (snappedMoment.endSec - snappedMoment.startSec >= 6.0) {
-                allRemixMoments.push({
-                  ...m,
-                  start_sec: snappedMoment.startSec,
-                  end_sec: snappedMoment.endSec,
-                  excerpt: snappedMoment.excerpt,
-                });
+            try {
+              const chunkContent = await createGroqCompletionWithRetry(groq, {
+                model,
+                temperature: 0.35,
+                systemPrompt: mapSystemPrompt,
+                userPrompt: chunkUserPrompt,
+              });
+              const parsedObj = extractJsonObject(chunkContent);
+              const parsedClips = sanitizeCandidateClips(parsedObj, durationSec);
+              const rawMoments = sanitizeRemixMoments(parsedObj, durationSec);
+              const snappedMoments: RemixMomentItem[] = [];
+              for (const m of rawMoments) {
+                const snappedMoment = buildSnappedMomentExcerpt(
+                  words,
+                  m.start_sec,
+                  m.end_sec,
+                  {
+                    stripListNumbers: true,
+                    startPhrase: m.start_phrase,
+                    endPhrase: m.end_phrase,
+                  },
+                );
+                if (snappedMoment.endSec - snappedMoment.startSec >= 6.0) {
+                  snappedMoments.push({
+                    ...m,
+                    start_sec: snappedMoment.startSec,
+                    end_sec: snappedMoment.endSec,
+                    excerpt: snappedMoment.excerpt,
+                  });
+                }
               }
+              chunkResults[idx] = { clips: parsedClips, moments: snappedMoments };
+            } catch (chunkErr) {
+              failedChunks += 1;
+              lastChunkErr = chunkErr;
+              chunkResults[idx] = { clips: [], moments: [] };
+              console.warn(
+                `[worker:analyze] Chunk ${idx + 1}/${chunks.length} failed for project ${projectId}:`,
+                chunkErr instanceof Error ? chunkErr.message : String(chunkErr),
+              );
+            } finally {
+              completedChunks += 1;
+              await emitAnalyzeProgress(
+                35 + Math.round((completedChunks / chunks.length) * 35),
+                `Finding best clips (${completedChunks}/${chunks.length})...`,
+              );
             }
           }
+        };
+
+        await Promise.all(Array.from({ length: mapConcurrency }, () => runMapWorker()));
+
+        if (failedChunks === chunks.length && lastChunkErr) {
+          throw lastChunkErr;
         }
 
-        const reduceSchema = z.object({
-          selected_clip_indices: z
-            .array(z.number().int().nonnegative())
-            .default([]),
-        });
+        const allCandidates: CandidateClipItem[] = [];
+        const allRemixMoments: RemixMomentItem[] = [];
+        for (const cr of chunkResults) {
+          if (!cr) continue;
+          allCandidates.push(...cr.clips);
+          allRemixMoments.push(...cr.moments);
+        }
 
-        const reduceSystemPrompt = `You are an expert solo-creator short-form video editor.
+        const maxSelectedClips = project.lens === "custom_prompt" ? 10 : 8;
+        let pickedClips: CandidateClipItem[] = [];
+
+        if (allCandidates.length > 0) {
+          try {
+            const reduceSchema = z.object({
+              selected_clip_indices: z
+                .array(z.number().int().nonnegative())
+                .default([]),
+            });
+
+            const reduceSystemPrompt = `You are an expert solo-creator short-form video editor.
 Review the candidate clips across the full video, and return ONLY valid JSON matching this exact shape:
 {
   "selected_clip_indices": [0, 2, 4, 6, 8, 10]
 }
 
 Rules:
-- Select 5 to 8 candidate clip indices representing the strongest, most diverse non-overlapping video clips across the entire video.`;
+- ${
+              project.lens === "custom_prompt"
+                ? "Keep up to 10 non-overlapping clips — if the custom prompt lists specific topics, keep the best clip for each matched topic."
+                : "Select 5 to 8 candidate clip indices representing the strongest, most diverse non-overlapping video clips across the entire video."
+            }`;
 
-        const candidatesText = allCandidates
-          .map(
-            (c, idx) =>
-              `[${idx}] "${c.title}" (${c.start_sec.toFixed(1)}-${c.end_sec.toFixed(1)}): ${c.hook_reason}`,
-          )
-          .join("\n");
+            const candidatesText = allCandidates
+              .map(
+                (c, idx) =>
+                  `[${idx}] "${c.title}" (${c.start_sec.toFixed(1)}-${c.end_sec.toFixed(1)}): ${c.hook_reason}`,
+              )
+              .join("\n");
 
-        const reduceUserPrompt = `Project Title: ${project.title}
+            const reduceUserPrompt = `Project Title: ${project.title}
 Editorial Lens: ${describeLens(project.lens, project.custom_prompt)}
 
 Candidate Clips:
 ${candidatesText}`;
 
-        const reduceContent = await createGroqCompletionWithRetry(groq, {
-          model,
-          temperature: 0.35,
-          systemPrompt: reduceSystemPrompt,
-          userPrompt: reduceUserPrompt,
-        });
-        const reduced = reduceSchema.parse(extractJsonObject(reduceContent));
+            const reduceContent = await createGroqCompletionWithRetry(groq, {
+              model,
+              temperature: 0.35,
+              systemPrompt: reduceSystemPrompt,
+              userPrompt: reduceUserPrompt,
+            });
+            const reduced = reduceSchema.parse(extractJsonObject(reduceContent));
 
-        const seenIndices = new Set<number>();
-        const pickedClips = reduced.selected_clip_indices
-          .filter((i) => {
-            if (i < 0 || i >= allCandidates.length || seenIndices.has(i)) {
-              return false;
+            const seenIndices = new Set<number>();
+            pickedClips = reduced.selected_clip_indices
+              .filter((i) => {
+                if (i < 0 || i >= allCandidates.length || seenIndices.has(i)) {
+                  return false;
+                }
+                seenIndices.add(i);
+                return true;
+              })
+              .slice(0, maxSelectedClips)
+              .map((i) => allCandidates[i]!);
+          } catch (reduceErr) {
+            console.warn(
+              `[worker:analyze] Reduce step failed for project ${projectId}, using spread fallback:`,
+              reduceErr instanceof Error ? reduceErr.message : String(reduceErr),
+            );
+          }
+
+          if (pickedClips.length === 0) {
+            const step = Math.max(1, Math.floor(allCandidates.length / maxSelectedClips));
+            for (
+              let i = 0;
+              i < allCandidates.length && pickedClips.length < maxSelectedClips;
+              i += step
+            ) {
+              pickedClips.push(allCandidates[i]!);
             }
-            seenIndices.add(i);
-            return true;
-          })
-          .slice(0, 8)
-          .map((i) => allCandidates[i]!);
-
-        if (pickedClips.length === 0 && allCandidates.length > 0) {
-          const step = Math.max(1, Math.floor(allCandidates.length / 8));
-          for (
-            let i = 0;
-            i < allCandidates.length && pickedClips.length < 8;
-            i += step
-          ) {
-            pickedClips.push(allCandidates[i]!);
           }
         }
 
+        // 3-tier zero-clips safety net: never crash on an empty clips array
+        if (pickedClips.length === 0 && allRemixMoments.length > 0) {
+          pickedClips = promoteMomentsToClips(allRemixMoments, 6);
+        }
+        if (pickedClips.length === 0) {
+          pickedClips = await runRelaxedFallbackClipExtraction({
+            groq,
+            model,
+            projectTitle: project.title,
+            customPrompt: project.lens === "custom_prompt" ? project.custom_prompt : null,
+            transcriptSnippet: chunks[0] ?? "",
+            durationSec,
+          });
+        }
+        if (pickedClips.length === 0) {
+          pickedClips = buildDeterministicFallbackClips(words, project.title, durationSec);
+        }
+
         result = llmAnalysisResultSchema.parse({
-          clips: pickedClips,
+          clips: pickedClips.slice(0, 12),
         });
 
         // Also assemble 3 to 4 multi-cut stitched remixes across the full video
