@@ -152,6 +152,17 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
 
     await Promise.all([encodeProxy(), extractAndUploadAudio()]);
 
+    // Verify the preview video is complete before saving it (never ship a broken file)
+    const proxyProbe = await runFfprobe(proxyPath);
+    if (
+      !proxyProbe.hasVideoStream ||
+      Math.abs(proxyProbe.durationSec - probe.durationSec) > Math.max(3, probe.durationSec * 0.03)
+    ) {
+      throw new Error(
+        "The preview video didn't finish building correctly. Please try again.",
+      );
+    }
+
     await emitIngestProgress(85, "Uploading preview video...");
     await uploadFileToS3(proxyKey, proxyPath, "video/mp4");
 

@@ -15,7 +15,8 @@ import { runFfmpeg, runFfprobe } from "../ffmpeg.js";
 import { mediaFastQueue, publishProjectEvent } from "../redis.js";
 
 const MAX_WHISPER_FILE_BYTES = 24 * 1024 * 1024; // 24 MiB safety margin under Groq's 25 MB limit
-const AUDIO_CHUNK_SECONDS = 1200; // 20-minute chunks for very long recordings
+const AUDIO_CHUNK_SECONDS = 600; // 10-minute chunks keep long recordings reliable and fast
+const CHUNK_THRESHOLD_SECONDS = 900; // anything longer than 15 min is always split
 
 function buildMockTranscript(durationSec: number): {
   language: string;
@@ -229,7 +230,7 @@ export async function processTranscribeJob(
         process.env.GROQ_WHISPER_MODEL || "whisper-large-v3-turbo";
 
       const audioSize = (await stat(audioPath)).size;
-      if (audioSize <= MAX_WHISPER_FILE_BYTES) {
+      if (audioSize <= MAX_WHISPER_FILE_BYTES && durationSec <= CHUNK_THRESHOLD_SECONDS) {
         const response = await transcribeFileWithRetry(
           groq,
           audioPath,
@@ -287,7 +288,7 @@ export async function processTranscribeJob(
 
         let nextIdx = 0;
         let completed = 0;
-        const concurrency = Math.min(2, chunkPaths.length);
+        const concurrency = Math.min(3, chunkPaths.length);
         const runWorker = async () => {
           while (nextIdx < chunkPaths.length) {
             const idx = nextIdx;
@@ -335,6 +336,16 @@ export async function processTranscribeJob(
         } else {
           timingGranularity = "none";
         }
+      }
+    }
+
+    // Guard against silently truncated transcripts (would otherwise produce 1 clip)
+    if (process.env.DEV_MOCK_AI !== "true" && durationSec > 120) {
+      const lastEnd = words.length > 0 ? words[words.length - 1]!.e : 0;
+      if (words.length === 0 || lastEnd < durationSec * 0.6) {
+        throw new Error(
+          `Transcript only covers ${Math.round(lastEnd)}s of ${Math.round(durationSec)}s of audio. Please try again.`,
+        );
       }
     }
 

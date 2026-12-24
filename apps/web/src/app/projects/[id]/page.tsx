@@ -2797,23 +2797,6 @@ export default function ProjectStudioPage() {
                       )}
                     </div>
 
-                    {activeClip && (
-                      <button
-                        type="button"
-                        onClick={handleTogglePlayClip}
-                        className="font-geist inline-flex items-center gap-1.5 rounded-full border border-[#deded9] bg-[#ececea] px-3 py-1 text-xs font-semibold text-[#111111] hover:bg-[#ececea]"
-                      >
-                        <Icon
-                          icon={
-                            isPlaying
-                              ? "solar:pause-linear"
-                              : "solar:play-linear"
-                          }
-                          className="h-3.5 w-3.5 text-[#111111]"
-                        />
-                        {isPlaying ? "Pause Clip" : "Play Clip Window"}
-                      </button>
-                    )}
                   </div>
 
                   <div className="relative overflow-hidden rounded-2xl bg-[#0a0a0a]">
