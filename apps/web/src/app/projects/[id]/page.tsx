@@ -482,7 +482,7 @@ export default function ProjectStudioPage() {
       };
 
       const incomingProject = data.project;
-      const signalKey = `${incomingProject.status}:${incomingProject.progress_percent ?? ""}:${incomingProject.progress_label ?? ""}:${incomingProject.updated_at ?? ""}`;
+      const signalKey = `${incomingProject.status}:${incomingProject.progress_percent ?? ""}:${incomingProject.progress_label ?? ""}`;
       if (signalKey !== lastProgressSignalKeyRef.current) {
         const isFirstSignal = lastProgressSignalKeyRef.current === "";
         lastProgressSignalKeyRef.current = signalKey;
@@ -621,18 +621,26 @@ export default function ProjectStudioPage() {
         if (msg.type === "project.status" && msg.status) {
           const nextStatus = msg.status as ProjectStatus;
           if (typeof msg.percent === "number" || msg.stageLabel) {
-            setLastProgressSignalAt(Date.now());
             setStageProgress((prev) => {
               const existing = prev[nextStatus];
               const incomingPct =
                 typeof msg.percent === "number"
                   ? Math.min(100, Math.max(0, Math.round(msg.percent)))
                   : existing?.percent ?? 10;
+              const nextPct = Math.max(existing?.percent ?? 0, incomingPct);
+              const nextLabel = msg.stageLabel ?? existing?.label;
+              const changed =
+                !existing ||
+                existing.percent !== nextPct ||
+                existing.label !== nextLabel;
+              if (changed) {
+                setLastProgressSignalAt(Date.now());
+              }
               return {
                 ...prev,
                 [nextStatus]: {
-                  percent: Math.max(existing?.percent ?? 0, incomingPct),
-                  label: msg.stageLabel ?? existing?.label,
+                  percent: nextPct,
+                  label: nextLabel,
                   real:
                     typeof msg.percent === "number"
                       ? Math.max(existing?.real ?? 0, incomingPct)
@@ -692,7 +700,7 @@ export default function ProjectStudioPage() {
     return () => es.close();
   }, [projectId, loadProject]);
 
-  // Smooth trickle progress while a stage is actively running between worker SSE milestones
+  // Initialize honest stage progress when entering a processing state
   useEffect(() => {
     const activeStatus = project?.status;
     if (
@@ -707,31 +715,9 @@ export default function ProjectStudioPage() {
       if (prev[activeStatus]) return prev;
       return {
         ...prev,
-        [activeStatus]: { percent: 12 },
+        [activeStatus]: { percent: 5 },
       };
     });
-
-    // Only trickle a little ahead of the last real worker milestone, so the bar
-    // never races to 92% while the worker is still on an early step.
-    const timer = setInterval(() => {
-      setStageProgress((prev) => {
-        const entry = prev[activeStatus];
-        const current = entry?.percent ?? 12;
-        const real = entry?.real ?? 5;
-        const cap = Math.min(92, real + 8);
-        if (current >= cap) return prev;
-        const step = Math.max(1, Math.round((cap - current) * 0.15));
-        return {
-          ...prev,
-          [activeStatus]: {
-            ...entry,
-            percent: Math.min(cap, current + step),
-          },
-        };
-      });
-    }, 2200);
-
-    return () => clearInterval(timer);
   }, [project?.status]);
 
   const isProcessingProject =

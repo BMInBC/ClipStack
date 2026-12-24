@@ -7,6 +7,9 @@ export interface ProbeMetadata {
   fps: number;
   hasVideoStream: boolean;
   formatName: string;
+  videoCodec: string;
+  audioCodec: string | null;
+  sizeBytes: number;
 }
 
 function parseFrameRate(raw: string | undefined): number {
@@ -87,9 +90,10 @@ export async function runFfprobe(
       }
       try {
         const parsed = JSON.parse(stdout) as {
-          format?: { duration?: string; format_name?: string };
+          format?: { duration?: string; format_name?: string; size?: string };
           streams?: Array<{
             codec_type?: string;
+            codec_name?: string;
             width?: number;
             height?: number;
             duration?: string;
@@ -98,6 +102,7 @@ export async function runFfprobe(
           }>;
         };
         const videoStream = parsed.streams?.find((s) => s.codec_type === "video");
+        const audioStream = parsed.streams?.find((s) => s.codec_type === "audio");
         const durationRaw =
           parsed.format?.duration ?? videoStream?.duration ?? "0";
         const durationSec = Number.parseFloat(durationRaw);
@@ -106,6 +111,7 @@ export async function runFfprobe(
         const fps = parseFrameRate(
           videoStream?.avg_frame_rate || videoStream?.r_frame_rate,
         );
+        const sizeBytes = Number.parseInt(parsed.format?.size ?? "0", 10) || 0;
 
         if (!Number.isFinite(durationSec) || durationSec <= 0) {
           finish(() =>
@@ -123,6 +129,11 @@ export async function runFfprobe(
             fps,
             hasVideoStream: Boolean(videoStream),
             formatName: parsed.format?.format_name ?? "",
+            videoCodec: (videoStream?.codec_name ?? "").toLowerCase(),
+            audioCodec: audioStream?.codec_name
+              ? audioStream.codec_name.toLowerCase()
+              : null,
+            sizeBytes,
           }),
         );
       } catch (err) {

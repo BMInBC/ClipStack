@@ -417,12 +417,13 @@ export async function downloadObjectToFile(
   });
 }
 
-const MULTIPART_UPLOAD_THRESHOLD_BYTES = 48 * 1024 * 1024;
+const MULTIPART_UPLOAD_THRESHOLD_BYTES = 12 * 1024 * 1024;
 
 export async function uploadFileToS3(
   key: string,
   filePath: string,
   contentType: string,
+  onProgress?: (loadedBytes: number, totalBytes: number) => void,
 ): Promise<void> {
   await ensureBucketExists();
   const info = await stat(filePath);
@@ -430,7 +431,13 @@ export async function uploadFileToS3(
     throw new Error("Cannot upload empty file to storage");
   }
   if (info.size > MULTIPART_UPLOAD_THRESHOLD_BYTES) {
-    await uploadFileMultipartToS3(key, filePath, contentType);
+    await uploadFileMultipartToS3(
+      key,
+      filePath,
+      contentType,
+      6 * 1024 * 1024,
+      onProgress,
+    );
     return;
   }
   await withS3Retry(async () => {
@@ -443,20 +450,22 @@ export async function uploadFileToS3(
         Body: createReadStream(filePath),
         ContentType: contentType,
       }),
-      5 * 60 * 1000,
+      120_000,
     );
   });
+  onProgress?.(info.size, info.size);
 }
 
 /**
- * Streams a local file into S3/R2 using the same multipart chunk flow used by
- * direct browser uploads (defaults to 10 MiB chunks).
+ * Streams a local file into S3/R2 using parallel multipart chunks with live
+ * progress reporting and per-part timeouts (defaults to 6 MiB chunks, 4 in flight).
  */
 export async function uploadFileMultipartToS3(
   key: string,
   filePath: string,
   contentType: string,
-  partSizeBytes = 10 * 1024 * 1024,
+  partSizeBytes = 6 * 1024 * 1024,
+  onProgress?: (loadedBytes: number, totalBytes: number) => void,
 ): Promise<void> {
   const fileInfo = await stat(filePath);
   if (!fileInfo.isFile() || fileInfo.size <= 0) {
@@ -464,6 +473,15 @@ export async function uploadFileMultipartToS3(
   }
 
   const chunkSize = Math.max(5 * 1024 * 1024, partSizeBytes);
+  const partPlan: Array<{ partNumber: number; offset: number; length: number }> = [];
+  for (let offset = 0, partNumber = 1; offset < fileInfo.size; offset += chunkSize, partNumber += 1) {
+    partPlan.push({
+      partNumber,
+      offset,
+      length: Math.min(chunkSize, fileInfo.size - offset),
+    });
+  }
+
   const uploadId = await initMultipartUpload(key, contentType);
   const client = getS3Client();
   const bucket = getS3Bucket();
@@ -471,53 +489,66 @@ export async function uploadFileMultipartToS3(
   const handle = await open(filePath, "r");
 
   try {
-    let offset = 0;
-    let partNumber = 1;
+    let nextIdx = 0;
+    let uploadedBytes = 0;
+    const concurrency = Math.min(4, partPlan.length);
 
-    while (offset < fileInfo.size) {
-      const length = Math.min(chunkSize, fileInfo.size - offset);
-      const buffer = Buffer.allocUnsafe(length);
-      let bytesReadTotal = 0;
-      while (bytesReadTotal < length) {
-        const res = await handle.read(
-          buffer,
-          bytesReadTotal,
-          length - bytesReadTotal,
-          offset + bytesReadTotal,
+    const runWorker = async () => {
+      while (nextIdx < partPlan.length) {
+        const plan = partPlan[nextIdx]!;
+        nextIdx += 1;
+
+        const buffer = Buffer.allocUnsafe(plan.length);
+        let bytesReadTotal = 0;
+        while (bytesReadTotal < plan.length) {
+          const res = await handle.read(
+            buffer,
+            bytesReadTotal,
+            plan.length - bytesReadTotal,
+            plan.offset + bytesReadTotal,
+          );
+          if (res.bytesRead === 0) break;
+          bytesReadTotal += res.bytesRead;
+        }
+        if (bytesReadTotal === 0) continue;
+
+        const payload =
+          bytesReadTotal === plan.length
+            ? buffer
+            : buffer.subarray(0, bytesReadTotal);
+
+        const uploaded = await withS3Retry(
+          () =>
+            sendWithTimeout<{ ETag?: string }>(
+              client,
+              new UploadPartCommand({
+                Bucket: bucket,
+                Key: key,
+                UploadId: uploadId,
+                PartNumber: plan.partNumber,
+                Body: payload,
+              }),
+              90_000,
+            ),
+          5,
+          1000,
         );
-        if (res.bytesRead === 0) break;
-        bytesReadTotal += res.bytesRead;
+
+        if (!uploaded.ETag) {
+          throw new Error(`Missing ETag for multipart part ${plan.partNumber}`);
+        }
+
+        completedParts.push({
+          PartNumber: plan.partNumber,
+          ETag: uploaded.ETag,
+        });
+        uploadedBytes += bytesReadTotal;
+        onProgress?.(uploadedBytes, fileInfo.size);
       }
-      if (bytesReadTotal === 0) break;
-      const payload =
-        bytesReadTotal === length ? buffer : buffer.subarray(0, bytesReadTotal);
+    };
 
-      const uploaded = await withS3Retry(() =>
-        sendWithTimeout<{ ETag?: string }>(
-          client,
-          new UploadPartCommand({
-            Bucket: bucket,
-            Key: key,
-            UploadId: uploadId,
-            PartNumber: partNumber,
-            Body: payload,
-          }),
-          5 * 60 * 1000,
-        ),
-      );
-
-      if (!uploaded.ETag) {
-        throw new Error(`Missing ETag for multipart part ${partNumber}`);
-      }
-
-      completedParts.push({
-        PartNumber: partNumber,
-        ETag: uploaded.ETag,
-      });
-      offset += bytesReadTotal;
-      partNumber += 1;
-    }
-
+    await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+    completedParts.sort((a, b) => (a.PartNumber ?? 0) - (b.PartNumber ?? 0));
     await completeMultipartUpload(key, uploadId, completedParts);
   } catch (err) {
     await abortMultipartUpload(key, uploadId).catch(() => {});

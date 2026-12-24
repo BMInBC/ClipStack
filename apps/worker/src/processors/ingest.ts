@@ -1,4 +1,4 @@
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -8,7 +8,7 @@ import {
 import { downloadObjectToFile, uploadFileToS3 } from "@clipstack/shared/storage";
 import { checkProjectCreditBalanceBeforeAnalysis } from "../credits.js";
 import { ensureWorkerSchema, pool } from "../db.js";
-import { runFfmpeg, runFfprobe } from "../ffmpeg.js";
+import { type ProbeMetadata, runFfmpeg, runFfprobe } from "../ffmpeg.js";
 import {
   createProgressReporter,
   markProjectFailed,
@@ -32,6 +32,20 @@ const PROBE_TIMEOUT_MS = Number.parseInt(
   process.env.FFPROBE_TIMEOUT_MS || "30000",
   10,
 );
+
+const MAX_BROWSER_READY_PROXY_BYTES = 150 * 1024 * 1024; // 150 MiB
+
+function isBrowserReadyMp4(probe: ProbeMetadata, sourceSizeBytes: number): boolean {
+  return (
+    probe.hasVideoStream &&
+    probe.videoCodec === "h264" &&
+    (!probe.audioCodec || probe.audioCodec === "aac") &&
+    probe.formatName.toLowerCase().includes("mp4") &&
+    probe.height <= 720 &&
+    sourceSizeBytes > 0 &&
+    sourceSizeBytes <= MAX_BROWSER_READY_PROXY_BYTES
+  );
+}
 
 export async function processIngestJob(payload: IngestJobPayload): Promise<void> {
   const { projectId } = payload;
@@ -89,55 +103,7 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
 
     const proxyKey = `proxies/${projectId}/proxy.mp4`;
     const audioKey = `audio/${projectId}/audio.mp3`;
-
-    // Generate 480p H.264 browser proxy AND extract/upload 16 kHz mono MP3 in parallel
-    await progress.emit(20, "Preparing preview & audio track...");
-    let lastProxyEmit = 20;
-    const totalUs = Math.max(1, probe.durationSec * 1_000_000);
-
-    const encodeProxy = () =>
-      runFfmpeg({
-        args: [
-          "-y",
-          "-i",
-          sourcePath,
-          "-vf",
-          "scale=-2:'min(ih,480)'",
-          "-c:v",
-          "libx264",
-          "-preset",
-          "ultrafast",
-          "-crf",
-          "27",
-          "-g",
-          "30",
-          "-keyint_min",
-          "30",
-          "-bf",
-          "0",
-          "-sc_threshold",
-          "0",
-          "-pix_fmt",
-          "yuv420p",
-          "-c:a",
-          "aac",
-          "-b:a",
-          "96k",
-          "-movflags",
-          "+faststart",
-          "-progress",
-          "pipe:1",
-          proxyPath,
-        ],
-        timeoutMs: PROXY_ENCODE_TIMEOUT_MS,
-        onProgressUs: (outTimeUs) => {
-          const pct = Math.min(78, 20 + Math.round((outTimeUs / totalUs) * 58));
-          if (pct >= lastProxyEmit + 4) {
-            lastProxyEmit = pct;
-            void progress.emit(pct, "Preparing preview video...");
-          }
-        },
-      });
+    const sourceSizeBytes = (await stat(sourcePath)).size;
 
     const extractAndUploadAudio = async () => {
       await runFfmpeg({
@@ -159,26 +125,127 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
       await uploadFileToS3(audioKey, audioPath, "audio/mpeg");
     };
 
-    await Promise.all([encodeProxy(), extractAndUploadAudio()]);
+    let finalProxyKey = proxyKey;
 
-    // Verify the preview video is complete before saving it (never ship a broken file)
-    const proxyProbe = await runFfprobe(proxyPath, PROBE_TIMEOUT_MS);
-    if (
-      !proxyProbe.hasVideoStream ||
-      Math.abs(proxyProbe.durationSec - probe.durationSec) > Math.max(3, probe.durationSec * 0.03)
-    ) {
-      throw new Error(
-        "The preview video didn't finish building correctly. Please try again.",
-      );
+    if (isBrowserReadyMp4(probe, sourceSizeBytes)) {
+      // Fast path: source is already a compact H.264/AAC MP4 (<=720p, <=150 MiB).
+      // Reuse it directly for preview instead of re-encoding and re-uploading.
+      finalProxyKey = project.source_r2_key;
+      await progress.emit(30, "Extracting audio track...");
+      await runFfmpeg({
+        args: [
+          "-y",
+          "-i",
+          sourcePath,
+          "-vn",
+          "-ac",
+          "1",
+          "-ar",
+          "16000",
+          "-b:a",
+          "24k",
+          audioPath,
+        ],
+        timeoutMs: AUDIO_EXTRACT_TIMEOUT_MS,
+      });
+      await progress.emit(75, "Uploading audio track...");
+      await uploadFileToS3(audioKey, audioPath, "audio/mpeg");
+      await progress.emit(96, "Finalizing media prep...");
+    } else {
+      // Generate compact 480p H.264 browser proxy AND extract/upload 16 kHz mono MP3 in parallel
+      await progress.emit(20, "Preparing preview & audio track...");
+      let lastProxyEmit = 20;
+      const totalUs = Math.max(1, probe.durationSec * 1_000_000);
+
+      const encodeProxy = () =>
+        runFfmpeg({
+          args: [
+            "-y",
+            "-i",
+            sourcePath,
+            "-vf",
+            "scale=-2:'min(ih,480)'",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "superfast",
+            "-crf",
+            "28",
+            "-maxrate",
+            "650k",
+            "-bufsize",
+            "1300k",
+            "-g",
+            "48",
+            "-keyint_min",
+            "48",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+            "-movflags",
+            "+faststart",
+            "-progress",
+            "pipe:1",
+            proxyPath,
+          ],
+          timeoutMs: PROXY_ENCODE_TIMEOUT_MS,
+          onProgressUs: (outTimeUs) => {
+            const pct = Math.min(78, 20 + Math.round((outTimeUs / totalUs) * 58));
+            if (pct >= lastProxyEmit + 4) {
+              lastProxyEmit = pct;
+              void progress.emit(pct, "Preparing preview video...");
+            }
+          },
+        });
+
+      await Promise.all([encodeProxy(), extractAndUploadAudio()]);
+
+      // Verify the preview video is complete before saving it (never ship a broken file)
+      const proxyProbe = await runFfprobe(proxyPath, PROBE_TIMEOUT_MS);
+      if (
+        !proxyProbe.hasVideoStream ||
+        Math.abs(proxyProbe.durationSec - probe.durationSec) > Math.max(3, probe.durationSec * 0.03)
+      ) {
+        throw new Error(
+          "The preview video didn't finish building correctly. Please try again.",
+        );
+      }
+
+      const proxySizeBytes = (await stat(proxyPath)).size;
+      const sourceIsPlayableMp4 =
+        probe.videoCodec === "h264" &&
+        (!probe.audioCodec || probe.audioCodec === "aac") &&
+        probe.formatName.toLowerCase().includes("mp4");
+
+      if (sourceIsPlayableMp4 && proxySizeBytes >= sourceSizeBytes) {
+        // Never upload a proxy that ended up larger than the browser-ready source.
+        finalProxyKey = project.source_r2_key;
+        await progress.emit(96, "Finalizing media prep...");
+      } else {
+        await progress.emit(82, "Uploading preview video...");
+        let lastUploadEmit = 82;
+        await uploadFileToS3(proxyKey, proxyPath, "video/mp4", (loaded, total) => {
+          const pct = Math.min(99, 82 + Math.round((loaded / Math.max(1, total)) * 17));
+          if (pct >= lastUploadEmit + 1) {
+            lastUploadEmit = pct;
+            const loadedMb = (loaded / (1024 * 1024)).toFixed(1);
+            const totalMb = (total / (1024 * 1024)).toFixed(1);
+            void progress.emit(
+              pct,
+              `Uploading preview video (${loadedMb}/${totalMb} MB)...`,
+            );
+          }
+        });
+      }
     }
-
-    await progress.emit(85, "Uploading preview video...");
-    await uploadFileToS3(proxyKey, proxyPath, "video/mp4");
 
     const initialTimeline = buildProjectEditTimeline({
       source: {
         original: project.source_r2_key,
-        proxy: proxyKey,
+        proxy: finalProxyKey,
         fps: probe.fps,
         durationSec: probe.durationSec,
         width: probe.width,
@@ -204,7 +271,7 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
            updated_at = NOW()
        WHERE id = $8`,
       [
-        proxyKey,
+        finalProxyKey,
         audioKey,
         probe.durationSec,
         probe.fps,

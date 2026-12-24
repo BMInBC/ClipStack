@@ -69,16 +69,41 @@ export function createProgressReporter(params: {
 }): ProgressReporter {
   let percent = clampPercent(params.initialPercent ?? 1);
   let label = (params.initialLabel ?? "Starting...").slice(0, 200);
+  let lastRealChangeAt = Date.now();
+  const maxSilentMs = Number(
+    process.env.WORKER_MAX_SILENT_MS || 5 * 60 * 1000,
+  );
   let timer: NodeJS.Timeout | null = null;
 
   const send = async () => {
     await reportStageProgress(params.projectId, params.status, percent, label);
   };
 
+  const touchAlive = async () => {
+    if (Date.now() - lastRealChangeAt >= maxSilentMs) {
+      // Stop touching updated_at if no real progress occurred for maxSilentMs
+      // so the watchdog reliably marks stalled projects failed.
+      return;
+    }
+    await pool
+      .query(
+        `UPDATE projects
+         SET updated_at = NOW()
+         WHERE id = $1 AND status = $2`,
+        [params.projectId, params.status],
+      )
+      .catch(() => {});
+  };
+
   return {
     async emit(nextPercent: number, nextLabel: string) {
-      percent = clampPercent(nextPercent);
-      label = nextLabel.slice(0, 200);
+      const nextPct = clampPercent(nextPercent);
+      const nextLbl = nextLabel.slice(0, 200);
+      if (nextPct !== percent || nextLbl !== label) {
+        lastRealChangeAt = Date.now();
+      }
+      percent = nextPct;
+      label = nextLbl;
       await send();
     },
     getState() {
@@ -88,7 +113,7 @@ export function createProgressReporter(params: {
       if (timer) return;
       const ms = Number.isFinite(intervalMs) && intervalMs >= 1000 ? intervalMs : 10_000;
       timer = setInterval(() => {
-        void send();
+        void touchAlive();
       }, ms);
       timer.unref?.();
     },
