@@ -119,6 +119,8 @@ export async function POST(request: Request) {
     );
 
     const partSize = choosePartSizeBytes(sizeBytes);
+    const expiresInSeconds = 6 * 3600;
+    const expiresAt = new Date(Date.now() + expiresInSeconds * 1000).toISOString();
     let uploadId: string;
     let parts: Array<{ partNumber: number; url: string }>;
     try {
@@ -132,7 +134,7 @@ export async function POST(request: Request) {
             key,
             uploadId,
             partNumber,
-            6 * 3600,
+            expiresInSeconds,
           );
           return { partNumber, url };
         }),
@@ -150,6 +152,7 @@ export async function POST(request: Request) {
       key,
       partSize,
       parts,
+      expiresAt,
     });
   } catch (err) {
     console.error("[POST /api/uploads/init]", err);

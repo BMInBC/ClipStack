@@ -1,0 +1,500 @@
+export interface MultipartPartSpec {
+  partNumber: number;
+  url: string;
+}
+
+export interface ResumableUploadSession {
+  fileKey: string;
+  projectId: string;
+  uploadId: string;
+  partSize: number;
+  parts: MultipartPartSpec[];
+  urlExpiresAtMs: number;
+  /** Map of partNumber -> ETag for every part that finished uploading cleanly */
+  completedParts: Record<number, string>;
+  failedPartNumbers: number[];
+  highestPercent: number;
+}
+
+export type PartUploadErrorKind = "network" | "timeout" | "expired" | "http";
+
+export class PartUploadError extends Error {
+  readonly kind: PartUploadErrorKind;
+  readonly status?: number;
+  readonly retryable: boolean;
+
+  constructor(
+    kind: PartUploadErrorKind,
+    message: string,
+    opts?: { status?: number; retryable?: boolean },
+  ) {
+    super(message);
+    this.name = "PartUploadError";
+    this.kind = kind;
+    this.status = opts?.status;
+    this.retryable = opts?.retryable ?? true;
+  }
+}
+
+export function makeUploadFileKey(file: {
+  name: string;
+  size: number;
+  lastModified: number;
+}): string {
+  return `${file.name}:${file.size}:${file.lastModified}`;
+}
+
+export interface UploadPartXhrOptions {
+  /** Abort only if zero bytes progress for this long (never a hard wall-clock cutoff) */
+  stallTimeoutMs?: number;
+}
+
+/**
+ * Uploads a single multipart chunk using XMLHttpRequest.
+ * Intentionally sets `xhr.timeout = 0` so slow-but-active connections are never cut off
+ * mid-transfer, and uses a progress-resetting stall watchdog instead.
+ */
+export function uploadPartXhr(
+  url: string,
+  blob: Blob,
+  onProgress: (loadedBytes: number) => void,
+  opts?: UploadPartXhrOptions,
+): Promise<string> {
+  const stallTimeoutMs = opts?.stallTimeoutMs ?? 90_000;
+
+  return new Promise<string>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", url, true);
+    xhr.timeout = 0;
+
+    let settled = false;
+    let lastLoaded = 0;
+    let stallTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearWatchdog = () => {
+      if (stallTimer !== null) {
+        clearTimeout(stallTimer);
+        stallTimer = null;
+      }
+    };
+
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearWatchdog();
+      reject(err);
+    };
+
+    const finishResolve = (etag: string) => {
+      if (settled) return;
+      settled = true;
+      clearWatchdog();
+      resolve(etag);
+    };
+
+    const resetWatchdog = () => {
+      clearWatchdog();
+      stallTimer = setTimeout(() => {
+        if (settled) return;
+        try {
+          xhr.abort();
+        } catch {
+          // ignore abort errors
+        }
+        finishReject(
+          new PartUploadError(
+            "timeout",
+            `Chunk upload stalled with no progress for ${Math.round(stallTimeoutMs / 1000)}s`,
+            { retryable: true },
+          ),
+        );
+      }, stallTimeoutMs);
+    };
+
+    resetWatchdog();
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable) {
+        if (ev.loaded > lastLoaded) {
+          lastLoaded = ev.loaded;
+          resetWatchdog();
+        }
+        onProgress(ev.loaded);
+      }
+    };
+
+    xhr.onload = () => {
+      const status = xhr.status;
+      if (status >= 200 && status < 300) {
+        const rawEtag =
+          xhr.getResponseHeader("ETag") || xhr.getResponseHeader("etag");
+        if (!rawEtag || !rawEtag.trim()) {
+          finishReject(
+            new PartUploadError(
+              "http",
+              "Upload succeeded but storage did not return an ETag header (check R2 CORS ExposeHeaders).",
+              { status, retryable: false },
+            ),
+          );
+          return;
+        }
+        finishResolve(rawEtag.trim());
+        return;
+      }
+
+      const bodyText = typeof xhr.responseText === "string" ? xhr.responseText : "";
+      const looksExpired =
+        status === 403 ||
+        (status === 400 && /expired|expiredtoken|request has expired/i.test(bodyText));
+
+      if (looksExpired) {
+        finishReject(
+          new PartUploadError("expired", `Upload link expired (HTTP ${status})`, {
+            status,
+            retryable: true,
+          }),
+        );
+        return;
+      }
+
+      if (status === 0) {
+        finishReject(
+          new PartUploadError("network", "Network error during chunk upload", {
+            status: 0,
+            retryable: true,
+          }),
+        );
+        return;
+      }
+
+      const retryable = status === 429 || status === 408 || status >= 500;
+      finishReject(
+        new PartUploadError("http", `Chunk upload failed with HTTP ${status}`, {
+          status,
+          retryable,
+        }),
+      );
+    };
+
+    xhr.onerror = () => {
+      finishReject(
+        new PartUploadError("network", "Network error during chunk upload", {
+          status: xhr.status || 0,
+          retryable: true,
+        }),
+      );
+    };
+
+    xhr.ontimeout = () => {
+      finishReject(
+        new PartUploadError("timeout", "Chunk upload timed out", {
+          retryable: true,
+        }),
+      );
+    };
+
+    xhr.send(blob);
+  });
+}
+
+export interface MultipartUploadProgress {
+  percent: number;
+  uploadedParts: number;
+  totalParts: number;
+  statusText: string;
+}
+
+export interface MultipartUploadRunResult {
+  completedAll: boolean;
+  uploadedParts: number;
+  totalParts: number;
+  failedPartNumbers: number[];
+  lastErrorMessage: string | null;
+  session: ResumableUploadSession;
+}
+
+export interface RunMultipartUploadParams {
+  file: Pick<Blob, "slice" | "size">;
+  session: ResumableUploadSession;
+  uploadPart?: (
+    url: string,
+    blob: Blob,
+    onProgress: (loadedBytes: number) => void,
+    opts?: UploadPartXhrOptions,
+  ) => Promise<string>;
+  refreshPartUrl: (
+    partNumber: number,
+  ) => Promise<{ url: string; expiresAt?: string }>;
+  /** At most 2 concurrent uploads by default to avoid saturating uplinks / triggering R2 resets */
+  maxConcurrency?: number;
+  /** Drop concurrency to 1 after repeated failures */
+  degradedConcurrency?: number;
+  degradeAfterFailures?: number;
+  /** Retries after initial attempt (5 = up to 6 attempts per part) */
+  maxRetriesPerPart?: number;
+  /** Base exponential delay in ms (1.5s, 3s, 6s, 12s, 24s) */
+  baseRetryDelayMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  stallTimeoutMs?: number;
+  onProgress?: (info: MultipartUploadProgress) => void;
+  onSessionUpdate?: (session: ResumableUploadSession) => void;
+}
+
+function classifyRetryable(err: unknown): {
+  isExpired: boolean;
+  retryable: boolean;
+  message: string;
+} {
+  if (err instanceof PartUploadError) {
+    return {
+      isExpired: err.kind === "expired",
+      retryable: err.retryable,
+      message: err.message,
+    };
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  const isExpired = /403|expired|expiredtoken/i.test(msg);
+  return {
+    isExpired,
+    retryable: true,
+    message: msg || "Network error during chunk upload",
+  };
+}
+
+/**
+ * Resumable multipart uploader:
+ * - Caps concurrency at 2 parts (drops to 1 after repeated failures)
+ * - Retries each failed part up to 5 times with increasing exponential delays
+ * - Refreshes presigned part URLs before expiry, on 403/expired, and after repeated failures
+ * - Keeps all successful parts even if another part fails (never aborts the whole upload)
+ */
+export async function runMultipartUpload(
+  params: RunMultipartUploadParams,
+): Promise<MultipartUploadRunResult> {
+  const {
+    file,
+    session,
+    uploadPart = uploadPartXhr,
+    refreshPartUrl,
+    maxConcurrency = 2,
+    degradedConcurrency = 1,
+    degradeAfterFailures = 2,
+    maxRetriesPerPart = 5,
+    baseRetryDelayMs = 1500,
+    sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+    now = () => Date.now(),
+    stallTimeoutMs,
+    onProgress,
+    onSessionUpdate,
+  } = params;
+
+  const totalParts = session.parts.length;
+  const partSizes = session.parts.map((p) => {
+    const start = (p.partNumber - 1) * session.partSize;
+    const end = Math.min(file.size, start + session.partSize);
+    return Math.max(0, end - start);
+  });
+
+  const inFlightLoaded = new Map<number, number>();
+  let highestPercent = session.highestPercent ?? 0;
+
+  const getUploadedPartsCount = () => Object.keys(session.completedParts).length;
+
+  const emitProgress = (statusText: string) => {
+    let loaded = 0;
+    for (let i = 0; i < session.parts.length; i++) {
+      const partNumber = session.parts[i]!.partNumber;
+      if (session.completedParts[partNumber]) {
+        loaded += partSizes[i]!;
+      } else {
+        loaded += inFlightLoaded.get(partNumber) ?? 0;
+      }
+    }
+    const pct = Math.min(
+      99,
+      Math.round((loaded / Math.max(1, file.size)) * 100),
+    );
+    if (pct > highestPercent) {
+      highestPercent = pct;
+      session.highestPercent = pct;
+    }
+    onProgress?.({
+      percent: highestPercent,
+      uploadedParts: getUploadedPartsCount(),
+      totalParts,
+      statusText,
+    });
+  };
+
+  const pendingIndices: number[] = [];
+  for (let i = 0; i < session.parts.length; i++) {
+    const pn = session.parts[i]!.partNumber;
+    if (!session.completedParts[pn]) {
+      pendingIndices.push(i);
+    }
+  }
+
+  if (pendingIndices.length === 0) {
+    session.failedPartNumbers = [];
+    emitProgress("Finishing upload...");
+    return {
+      completedAll: true,
+      uploadedParts: getUploadedPartsCount(),
+      totalParts,
+      failedPartNumbers: [],
+      lastErrorMessage: null,
+      session,
+    };
+  }
+
+  const EXPIRY_REFRESH_MARGIN_MS = 120_000;
+  let failureCount = 0;
+  let currentConcurrency = Math.max(1, Math.min(maxConcurrency, pendingIndices.length));
+  const failedPartNumbers: number[] = [];
+  let lastErrorMessage: string | null = null;
+  let activeAttempts = 0;
+  const slotWaiters: Array<() => void> = [];
+
+  const acquireAttemptSlot = async (): Promise<void> => {
+    if (activeAttempts < currentConcurrency) {
+      activeAttempts += 1;
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      slotWaiters.push(resolve);
+    });
+  };
+
+  const releaseAttemptSlot = () => {
+    activeAttempts -= 1;
+    while (activeAttempts < currentConcurrency && slotWaiters.length > 0) {
+      const next = slotWaiters.shift()!;
+      activeAttempts += 1;
+      next();
+    }
+  };
+
+  const maybeRefreshUrl = async (part: MultipartPartSpec, force: boolean) => {
+    const expiringSoon =
+      now() >= session.urlExpiresAtMs - EXPIRY_REFRESH_MARGIN_MS;
+    if (!force && !expiringSoon) return;
+    const fresh = await refreshPartUrl(part.partNumber);
+    part.url = fresh.url;
+    if (fresh.expiresAt) {
+      const parsed = Date.parse(fresh.expiresAt);
+      if (Number.isFinite(parsed)) {
+        session.urlExpiresAtMs = parsed;
+      }
+    }
+  };
+
+  const uploadSinglePart = async (partIdx: number) => {
+    const part = session.parts[partIdx]!;
+    const start = (part.partNumber - 1) * session.partSize;
+    const end = Math.min(file.size, start + session.partSize);
+    const chunk = file.slice(start, end);
+
+    let retriesUsed = 0;
+    while (true) {
+      await acquireAttemptSlot();
+      let slotHeld = true;
+      const releaseOnce = () => {
+        if (slotHeld) {
+          slotHeld = false;
+          releaseAttemptSlot();
+        }
+      };
+      try {
+        await maybeRefreshUrl(part, false);
+        emitProgress(
+          currentConcurrency < maxConcurrency
+            ? `Uploading part ${part.partNumber}/${totalParts} (single stream for stability)...`
+            : "Uploading your video...",
+        );
+
+        const etag = await uploadPart(
+          part.url,
+          chunk,
+          (loaded) => {
+            inFlightLoaded.set(part.partNumber, loaded);
+            emitProgress(
+              currentConcurrency < maxConcurrency
+                ? `Uploading part ${part.partNumber}/${totalParts} (single stream for stability)...`
+                : "Uploading your video...",
+            );
+          },
+          stallTimeoutMs !== undefined ? { stallTimeoutMs } : undefined,
+        );
+
+        inFlightLoaded.delete(part.partNumber);
+        session.completedParts[part.partNumber] = etag;
+        onSessionUpdate?.({
+          ...session,
+          completedParts: { ...session.completedParts },
+          failedPartNumbers: [...failedPartNumbers],
+        });
+        emitProgress("Uploading your video...");
+        return;
+      } catch (err) {
+        inFlightLoaded.set(part.partNumber, 0);
+        failureCount += 1;
+        if (failureCount >= degradeAfterFailures && currentConcurrency > degradedConcurrency) {
+          currentConcurrency = Math.max(1, degradedConcurrency);
+        }
+
+        const info = classifyRetryable(err);
+        lastErrorMessage = info.message;
+
+        if (!info.retryable || retriesUsed >= maxRetriesPerPart) {
+          // Record failure and keep all other parts running
+          failedPartNumbers.push(part.partNumber);
+          return;
+        }
+
+        const shouldRefresh = info.isExpired || retriesUsed >= 2;
+        if (shouldRefresh) {
+          try {
+            await maybeRefreshUrl(part, true);
+          } catch (refreshErr) {
+            lastErrorMessage =
+              refreshErr instanceof Error
+                ? refreshErr.message
+                : "Failed to refresh upload link";
+          }
+        }
+
+        const delayMs = baseRetryDelayMs * 2 ** retriesUsed;
+        retriesUsed += 1;
+        emitProgress(
+          `Connection hiccup on part ${part.partNumber} — retrying (${retriesUsed}/${maxRetriesPerPart})...`,
+        );
+        releaseOnce();
+        await sleep(delayMs);
+      } finally {
+        releaseOnce();
+      }
+    }
+  };
+
+  // Run all pending parts through the dynamic concurrency semaphore so lowering
+  // `currentConcurrency` from 2 -> 1 immediately limits both new starts and retries.
+  await Promise.all(pendingIndices.map((idx) => uploadSinglePart(idx)));
+
+  failedPartNumbers.sort((a, b) => a - b);
+  session.failedPartNumbers = failedPartNumbers;
+  onSessionUpdate?.({
+    ...session,
+    completedParts: { ...session.completedParts },
+    failedPartNumbers: [...failedPartNumbers],
+  });
+
+  return {
+    completedAll: failedPartNumbers.length === 0,
+    uploadedParts: getUploadedPartsCount(),
+    totalParts,
+    failedPartNumbers,
+    lastErrorMessage,
+    session,
+  };
+}

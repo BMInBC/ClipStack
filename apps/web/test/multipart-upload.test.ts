@@ -1,0 +1,266 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  makeUploadFileKey,
+  PartUploadError,
+  type ResumableUploadSession,
+  runMultipartUpload,
+  uploadPartXhr,
+} from "../src/lib/multipart-upload.js";
+
+function make93MbSession(): {
+  file: { name: string; size: number; lastModified: number; slice: (start: number, end: number) => Blob };
+  session: ResumableUploadSession;
+} {
+  const size = 93 * 1024 * 1024;
+  const partSize = 8 * 1024 * 1024;
+  const totalParts = Math.ceil(size / partSize); // 12 parts
+  const file = {
+    name: "sample-93mb.mp4",
+    size,
+    lastModified: 1700000000000,
+    slice: (start: number, end: number) => new Blob([new Uint8Array(Math.max(1, Math.min(16, end - start)))]),
+  };
+  const session: ResumableUploadSession = {
+    fileKey: makeUploadFileKey(file),
+    projectId: "00000000-0000-0000-0000-000000000123",
+    uploadId: "upload-93mb",
+    partSize,
+    parts: Array.from({ length: totalParts }, (_, i) => ({
+      partNumber: i + 1,
+      url: `https://r2.example.com/bucket/key?partNumber=${i + 1}&v=1`,
+    })),
+    urlExpiresAtMs: Date.now() + 6 * 3600 * 1000,
+    completedParts: {},
+    failedPartNumbers: [],
+    highestPercent: 0,
+  };
+  return { file, session };
+}
+
+describe("Resumable Multipart Upload", () => {
+  it("caps concurrency at 2, drops to 1 after repeated network errors, and retries up to 5 times with increasing delays", async () => {
+    const { file, session } = make93MbSession();
+    let inFlight = 0;
+    let maxObservedInFlight = 0;
+    let inFlightAfterFailures = 0;
+    let failuresSeen = 0;
+    const attemptsByPart = new Map<number, number>();
+    const retryDelays: number[] = [];
+
+    const result = await runMultipartUpload({
+      file,
+      session,
+      maxConcurrency: 2,
+      degradedConcurrency: 1,
+      degradeAfterFailures: 2,
+      maxRetriesPerPart: 5,
+      baseRetryDelayMs: 100,
+      sleep: async (ms) => {
+        retryDelays.push(ms);
+      },
+      refreshPartUrl: async (pn) => ({
+        url: `https://r2.example.com/bucket/key?partNumber=${pn}&v=fresh`,
+        expiresAt: new Date(Date.now() + 6 * 3600 * 1000).toISOString(),
+      }),
+      uploadPart: async (url) => {
+        const match = url.match(/partNumber=(\d+)/);
+        const pn = Number(match![1]);
+        inFlight += 1;
+        maxObservedInFlight = Math.max(maxObservedInFlight, inFlight);
+        if (failuresSeen >= 2) {
+          inFlightAfterFailures = Math.max(inFlightAfterFailures, inFlight);
+        }
+        try {
+          await new Promise((r) => setTimeout(r, 4));
+          const attempt = (attemptsByPart.get(pn) ?? 0) + 1;
+          attemptsByPart.set(pn, attempt);
+          // Part 2 fails 5 times with Firefox-style network error, succeeds on retry #5 (6th attempt)
+          if (pn === 2 && attempt <= 5) {
+            failuresSeen += 1;
+            throw new PartUploadError("network", "Network error during chunk upload", {
+              status: 0,
+              retryable: true,
+            });
+          }
+          return `"etag-${pn}"`;
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    });
+
+    assert.equal(result.completedAll, true);
+    assert.equal(result.uploadedParts, 12);
+    assert.equal(maxObservedInFlight, 2);
+    assert.equal(inFlightAfterFailures, 1);
+    assert.equal(attemptsByPart.get(2), 6); // 1 initial + 5 retries
+    assert.equal(retryDelays.length, 5);
+    assert.deepEqual(retryDelays, [100, 200, 400, 800, 1600]);
+  });
+
+  it("refreshes presigned URL when a part returns expired (403) or when the link is near expiry", async () => {
+    const { file, session } = make93MbSession();
+    const refreshedParts: number[] = [];
+    const seenUrls: string[] = [];
+
+    // Force part 1 to be near expiry on attempt 1, and part 2 to return 403 expired once
+    session.urlExpiresAtMs = Date.now() + 30_000; // within 120s refresh margin
+    let part2Attempts = 0;
+
+    const result = await runMultipartUpload({
+      file,
+      session,
+      sleep: async () => undefined,
+      refreshPartUrl: async (pn) => {
+        refreshedParts.push(pn);
+        return {
+          url: `https://r2.example.com/bucket/key?partNumber=${pn}&v=refreshed`,
+          expiresAt: new Date(Date.now() + 6 * 3600 * 1000).toISOString(),
+        };
+      },
+      uploadPart: async (url) => {
+        seenUrls.push(url);
+        const pn = Number(url.match(/partNumber=(\d+)/)![1]);
+        if (pn === 2) {
+          part2Attempts += 1;
+          if (part2Attempts === 1) {
+            throw new PartUploadError("expired", "Upload link expired (HTTP 403)", {
+              status: 403,
+              retryable: true,
+            });
+          }
+        }
+        return `"etag-${pn}"`;
+      },
+    });
+
+    assert.equal(result.completedAll, true);
+    assert.ok(refreshedParts.includes(1), "Should refresh near-expiry URL before sending");
+    assert.ok(refreshedParts.includes(2), "Should refresh URL after 403 expired");
+    assert.ok(seenUrls.some((u) => u.includes("partNumber=1&v=refreshed")));
+    assert.ok(seenUrls.some((u) => u.includes("partNumber=2&v=refreshed")));
+  });
+
+  it("keeps all successful parts when one part exhausts retries and Retry uploads only the missing part", async () => {
+    const { file, session } = make93MbSession();
+    const run1Calls: number[] = [];
+
+    // Run 1: Part 3 fails all 6 attempts; all other 11 parts succeed
+    const run1 = await runMultipartUpload({
+      file,
+      session,
+      maxRetriesPerPart: 5,
+      baseRetryDelayMs: 1,
+      sleep: async () => undefined,
+      refreshPartUrl: async (pn) => ({
+        url: `https://r2.example.com/bucket/key?partNumber=${pn}&v=2`,
+      }),
+      uploadPart: async (url) => {
+        const pn = Number(url.match(/partNumber=(\d+)/)![1]);
+        run1Calls.push(pn);
+        if (pn === 3) {
+          throw new PartUploadError("network", "Network error during chunk upload", {
+            status: 0,
+            retryable: true,
+          });
+        }
+        return `"etag-${pn}"`;
+      },
+    });
+
+    assert.equal(run1.completedAll, false);
+    assert.equal(run1.uploadedParts, 11);
+    assert.deepEqual(run1.failedPartNumbers, [3]);
+    assert.equal(Object.keys(run1.session.completedParts).length, 11);
+    assert.equal(run1.session.completedParts[3], undefined);
+    // Every other part (1,2,4..12) finished even though part 3 failed
+    for (let pn = 1; pn <= 12; pn++) {
+      if (pn !== 3) assert.equal(run1.session.completedParts[pn], `"etag-${pn}"`);
+    }
+
+    // Run 2 (Retry button): ONLY part 3 is uploaded; zero re-uploads of parts 1,2,4..12
+    const run2Calls: number[] = [];
+    const run2 = await runMultipartUpload({
+      file,
+      session: run1.session,
+      maxRetriesPerPart: 5,
+      baseRetryDelayMs: 1,
+      sleep: async () => undefined,
+      refreshPartUrl: async (pn) => ({
+        url: `https://r2.example.com/bucket/key?partNumber=${pn}&v=3`,
+      }),
+      uploadPart: async (url) => {
+        const pn = Number(url.match(/partNumber=(\d+)/)![1]);
+        run2Calls.push(pn);
+        return `"etag-${pn}"`;
+      },
+    });
+
+    assert.equal(run2.completedAll, true);
+    assert.deepEqual(run2Calls, [3]);
+    assert.equal(run2.uploadedParts, 12);
+    assert.equal(run2.session.completedParts[3], `"etag-3"`);
+  });
+
+  it("never sets a fixed wall-clock xhr.timeout, lets slow active uploads finish, and aborts only on stall", async () => {
+    const origXhr = (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest;
+
+    class MockXhr {
+      static instances: MockXhr[] = [];
+      static mode: "slow_active" | "stalled" = "slow_active";
+      timeout = -1;
+      status = 200;
+      responseText = "";
+      aborted = false;
+      upload = {
+        onprogress: null as null | ((ev: { lengthComputable: boolean; loaded: number }) => void),
+      };
+      onload: null | (() => void) = null;
+      onerror: null | (() => void) = null;
+      ontimeout: null | (() => void) = null;
+      constructor() {
+        MockXhr.instances.push(this);
+      }
+      open() {}
+      getResponseHeader(name: string) {
+        return name.toLowerCase() === "etag" ? '"etag-slow"' : null;
+      }
+      abort() {
+        this.aborted = true;
+      }
+      send() {
+        if (MockXhr.mode === "slow_active") {
+          // Total duration 140ms > stallTimeoutMs 80ms, but progress ticks every 35ms
+          setTimeout(() => this.upload.onprogress?.({ lengthComputable: true, loaded: 100 }), 35);
+          setTimeout(() => this.upload.onprogress?.({ lengthComputable: true, loaded: 200 }), 70);
+          setTimeout(() => this.upload.onprogress?.({ lengthComputable: true, loaded: 300 }), 105);
+          setTimeout(() => this.onload?.(), 135);
+        }
+        // In "stalled" mode, send nothing so the inactivity watchdog fires
+      }
+    }
+
+    (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = MockXhr;
+    try {
+      MockXhr.mode = "slow_active";
+      const etag = await uploadPartXhr("https://r2.example.com/slow", new Blob(["abc"]), () => {}, {
+        stallTimeoutMs: 80,
+      });
+      assert.equal(etag, '"etag-slow"');
+      assert.equal(MockXhr.instances[0]!.timeout, 0);
+
+      MockXhr.mode = "stalled";
+      await assert.rejects(
+        () =>
+          uploadPartXhr("https://r2.example.com/stalled", new Blob(["abc"]), () => {}, {
+            stallTimeoutMs: 60,
+          }),
+        (err: unknown) => err instanceof PartUploadError && err.kind === "timeout",
+      );
+      assert.equal(MockXhr.instances[1]!.aborted, true);
+    } finally {
+      (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = origXhr;
+    }
+  });
+});

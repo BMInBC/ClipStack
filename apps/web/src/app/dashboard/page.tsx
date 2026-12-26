@@ -15,6 +15,11 @@ import { useAuth } from "@/components/AuthProvider";
 import { StudioNav } from "@/components/StudioNav";
 import { YoutubeFileHelpPanel } from "@/components/YoutubeFileHelpPanel";
 import { formatBytes, formatTimecode } from "@/lib/format";
+import {
+  makeUploadFileKey,
+  type ResumableUploadSession,
+  runMultipartUpload,
+} from "@/lib/multipart-upload";
 import { consumePendingUploadFile } from "@/lib/pending-upload";
 
 interface ProjectSummary {
@@ -137,51 +142,6 @@ function inferMimeType(file: File): string {
   return "video/mp4";
 }
 
-async function uploadPartWithRetry(
-  url: string,
-  blob: Blob,
-  onProgress: (loadedBytes: number) => void,
-  retries = 5,
-  onRetry?: (attempt: number) => void,
-): Promise<string> {
-  let attempt = 0;
-  while (true) {
-    try {
-      const etag = await new Promise<string>((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        xhr.open("PUT", url, true);
-        // Prevent half-open sockets from hanging forever with no retry
-        xhr.timeout = 180_000;
-        xhr.upload.onprogress = (ev) => {
-          if (ev.lengthComputable) {
-            onProgress(ev.loaded);
-          }
-        };
-        xhr.onload = () => {
-          if (xhr.status >= 200 && xhr.status < 300) {
-            const rawEtag =
-              xhr.getResponseHeader("ETag") ||
-              xhr.getResponseHeader("etag") ||
-              `"part-${Date.now()}"`;
-            resolve(rawEtag);
-          } else {
-            reject(new Error(`Chunk upload failed with HTTP ${xhr.status}`));
-          }
-        };
-        xhr.onerror = () => reject(new Error("Network error during chunk upload"));
-        xhr.ontimeout = () => reject(new Error("Chunk upload timed out"));
-        xhr.send(blob);
-      });
-      return etag;
-    } catch (err) {
-      attempt += 1;
-      if (attempt >= retries) throw err;
-      onRetry?.(attempt);
-      await new Promise((r) => setTimeout(r, Math.min(4000, 400 * 2 ** (attempt - 1))));
-    }
-  }
-}
-
 export default function DashboardPage() {
   const router = useRouter();
   const { profile } = useAuth();
@@ -206,6 +166,8 @@ export default function DashboardPage() {
   const [uploading, setUploading] = useState(false);
   const [uploadPercent, setUploadPercent] = useState(0);
   const [uploadStatusText, setUploadStatusText] = useState("");
+  const [uploadSession, setUploadSession] =
+    useState<ResumableUploadSession | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [planSummary, setPlanSummary] = useState<DashboardPlanSummary | null>(null);
   const [selectedTeamId, setSelectedTeamId] = useState<string>("");
@@ -382,6 +344,12 @@ export default function DashboardPage() {
 
   const handleFilePick = (file: File | undefined) => {
     if (!file) return;
+    const nextKey = makeUploadFileKey(file);
+    if (!uploadSession || uploadSession.fileKey !== nextKey) {
+      setUploadSession(null);
+      setUploadPercent(0);
+      setUploadStatusText("");
+    }
     setErrorMsg(null);
     setSelectedFile(file);
     if (!title.trim()) {
@@ -425,111 +393,151 @@ export default function DashboardPage() {
     }
     setErrorMsg(null);
     setUploading(true);
-    setUploadPercent(0);
-    setUploadStatusText("Preparing upload...");
 
     try {
-      const mimeType = inferMimeType(selectedFile);
-      const initRes = await fetch("/api/uploads/init", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          filename: selectedFile.name,
-          mimeType,
-          sizeBytes: selectedFile.size,
-          title: title.trim() || undefined,
-          lens,
-          customPrompt: lens === "custom_prompt" ? customPrompt : undefined,
-          teamId: selectedTeamId || undefined,
-          rightsConfirmed: true,
-          rightsTextVersion: RIGHTS_CONFIRMATION_VERSION,
-        }),
-      });
+      const fileKey = makeUploadFileKey(selectedFile);
+      let activeSession: ResumableUploadSession;
 
-      const initData = (await initRes.json()) as {
-        error?: string;
-        projectId?: string;
-        uploadId?: string;
-        partSize?: number;
-        parts?: Array<{ partNumber: number; url: string }>;
-      };
+      if (uploadSession && uploadSession.fileKey === fileKey) {
+        // Resume existing upload session so already-uploaded parts are never re-sent
+        activeSession = {
+          ...uploadSession,
+          parts: uploadSession.parts.map((p) => ({ ...p })),
+          completedParts: { ...uploadSession.completedParts },
+          failedPartNumbers: [],
+        };
+        setUploadStatusText(
+          `Resuming (${Object.keys(activeSession.completedParts).length}/${activeSession.parts.length} parts kept)...`,
+        );
+      } else {
+        setUploadPercent(0);
+        setUploadStatusText("Preparing upload...");
+        const mimeType = inferMimeType(selectedFile);
+        const initRes = await fetch("/api/uploads/init", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            filename: selectedFile.name,
+            mimeType,
+            sizeBytes: selectedFile.size,
+            title: title.trim() || undefined,
+            lens,
+            customPrompt: lens === "custom_prompt" ? customPrompt : undefined,
+            teamId: selectedTeamId || undefined,
+            rightsConfirmed: true,
+            rightsTextVersion: RIGHTS_CONFIRMATION_VERSION,
+          }),
+        });
 
-      if (
-        !initRes.ok ||
-        !initData.projectId ||
-        !initData.uploadId ||
-        !initData.partSize ||
-        !initData.parts
-      ) {
-        throw new Error(initData.error || "Failed to initialize upload");
+        const initData = (await initRes.json()) as {
+          error?: string;
+          projectId?: string;
+          uploadId?: string;
+          partSize?: number;
+          parts?: Array<{ partNumber: number; url: string }>;
+          expiresAt?: string;
+        };
+
+        if (
+          !initRes.ok ||
+          !initData.projectId ||
+          !initData.uploadId ||
+          !initData.partSize ||
+          !initData.parts
+        ) {
+          throw new Error(initData.error || "Failed to initialize upload");
+        }
+
+        const parsedExpiry = initData.expiresAt
+          ? Date.parse(initData.expiresAt)
+          : NaN;
+        activeSession = {
+          fileKey,
+          projectId: initData.projectId,
+          uploadId: initData.uploadId,
+          partSize: initData.partSize,
+          parts: initData.parts,
+          urlExpiresAtMs: Number.isFinite(parsedExpiry)
+            ? parsedExpiry
+            : Date.now() + 6 * 3600 * 1000,
+          completedParts: {},
+          failedPartNumbers: [],
+          highestPercent: 0,
+        };
+        setUploadSession(activeSession);
       }
 
-      const { projectId, uploadId, partSize, parts } = initData;
-      const partLoadedBytes = new Array<number>(parts.length).fill(0);
-      const completedParts: Array<{ PartNumber: number; ETag: string }> = [];
+      const refreshPartUrl = async (partNumber: number) => {
+        const res = await fetch("/api/uploads/sign-part", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            projectId: activeSession.projectId,
+            uploadId: activeSession.uploadId,
+            partNumber,
+          }),
+        });
+        const data = (await res.json()) as {
+          url?: string;
+          expiresAt?: string;
+          error?: string;
+        };
+        if (!res.ok || !data.url) {
+          throw new Error(data.error || "Failed to refresh upload link");
+        }
+        return { url: data.url, expiresAt: data.expiresAt };
+      };
 
-      // Never let the bar move backwards: when a part is retried its bytes restart
-      // from 0, so hold the highest shown value until real progress catches up.
-      let highestPct = 0;
-      const updateTotalProgress = () => {
-        const sum = partLoadedBytes.reduce((acc, v) => acc + v, 0);
-        const pct = Math.min(
-          99,
-          Math.round((sum / Math.max(1, selectedFile.size)) * 100),
+      const runResult = await runMultipartUpload({
+        file: selectedFile,
+        session: activeSession,
+        refreshPartUrl,
+        maxConcurrency: 2,
+        degradedConcurrency: 1,
+        degradeAfterFailures: 2,
+        maxRetriesPerPart: 5,
+        baseRetryDelayMs: 1500,
+        onProgress: ({ percent, statusText }) => {
+          setUploadPercent(percent);
+          setUploadStatusText(statusText);
+        },
+        onSessionUpdate: (snapshot) => {
+          setUploadSession(snapshot);
+        },
+      });
+
+      setUploadSession({
+        ...runResult.session,
+        completedParts: { ...runResult.session.completedParts },
+        failedPartNumbers: [...runResult.failedPartNumbers],
+      });
+
+      if (!runResult.completedAll) {
+        const reason = runResult.lastErrorMessage || "Network error during chunk upload";
+        setUploadStatusText(
+          `${runResult.uploadedParts}/${runResult.totalParts} parts uploaded`,
         );
-        if (pct > highestPct) {
-          highestPct = pct;
-          setUploadPercent(pct);
-        }
-      };
+        setErrorMsg(
+          `${runResult.uploadedParts} of ${runResult.totalParts} parts uploaded — ${runResult.failedPartNumbers.length} failed (${reason}). Click Retry to upload only the remaining parts.`,
+        );
+        return;
+      }
 
-      const uploadingText = "Uploading your video...";
-      setUploadStatusText(uploadingText);
-
-      // Up to 6 concurrent chunk uploads
-      let cursor = 0;
-      const concurrency = Math.min(6, parts.length);
-
-      const worker = async () => {
-        while (cursor < parts.length) {
-          const idx = cursor;
-          cursor += 1;
-          const part = parts[idx]!;
-          const start = (part.partNumber - 1) * partSize;
-          const end = Math.min(selectedFile.size, start + partSize);
-          const chunk = selectedFile.slice(start, end);
-
-          const etag = await uploadPartWithRetry(
-            part.url,
-            chunk,
-            (loaded) => {
-              partLoadedBytes[idx] = loaded;
-              setUploadStatusText(uploadingText);
-              updateTotalProgress();
-            },
-            5,
-            () => {
-              partLoadedBytes[idx] = 0;
-              setUploadStatusText("Connection hiccup, reconnecting...");
-            },
-          );
-
-          partLoadedBytes[idx] = chunk.size;
-          updateTotalProgress();
-          completedParts.push({ PartNumber: part.partNumber, ETag: etag });
-        }
-      };
-
-      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+      const completedParts = Object.entries(runResult.session.completedParts)
+        .map(([pn, etag]) => ({
+          PartNumber: Number(pn),
+          ETag: etag,
+        }))
+        .sort((a, b) => a.PartNumber - b.PartNumber);
 
       setUploadStatusText("Finishing upload...");
       const completeRes = await fetch("/api/uploads/complete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          projectId,
-          uploadId,
-          parts: completedParts.sort((a, b) => a.PartNumber - b.PartNumber),
+          projectId: runResult.session.projectId,
+          uploadId: runResult.session.uploadId,
+          parts: completedParts,
         }),
       });
 
@@ -539,11 +547,12 @@ export default function DashboardPage() {
       }
 
       setUploadPercent(100);
+      setUploadSession(null);
       setSelectedFile(null);
       setTitle("");
       setRightsConfirmed(false);
       await fetchProjects();
-      router.push(`/projects/${projectId}`);
+      router.push(`/projects/${runResult.session.projectId}`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Upload failed");
     } finally {
@@ -631,6 +640,11 @@ export default function DashboardPage() {
   };
 
   const isSubmitting = uploading || importingLink;
+  const hasResumableSession = Boolean(
+    selectedFile &&
+      uploadSession &&
+      uploadSession.fileKey === makeUploadFileKey(selectedFile),
+  );
 
   return (
     <div className="relative min-h-screen bg-[#ececea] text-[#111111]">
@@ -966,7 +980,7 @@ export default function DashboardPage() {
               )}
 
               {/* Progress / Error */}
-              {uploading && (
+              {(uploading || hasResumableSession) && (
                 <div className="mt-5 rounded-xl border border-black/10 bg-[#111111] p-4 text-white">
                   <div className="flex items-center justify-between text-xs font-medium">
                     <span className="text-white/85">{uploadStatusText}</span>
@@ -984,12 +998,23 @@ export default function DashboardPage() {
               )}
 
               {errorMsg && (
-                <div className="mt-4 flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
-                  <Icon
-                    icon="solar:danger-triangle-linear"
-                    className="h-5 w-5 shrink-0"
-                  />
-                  <span>{errorMsg}</span>
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <Icon
+                      icon="solar:danger-triangle-linear"
+                      className="h-5 w-5 shrink-0"
+                    />
+                    <span>{errorMsg}</span>
+                  </div>
+                  {hasResumableSession && !uploading && (
+                    <button
+                      type="button"
+                      onClick={handleStartUpload}
+                      className="shrink-0 rounded-full border border-red-300 bg-white px-4 py-1.5 text-xs font-semibold text-red-700 transition hover:bg-red-100"
+                    >
+                      Retry
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -1001,6 +1026,10 @@ export default function DashboardPage() {
                         type="button"
                         onClick={() => {
                           setSelectedFile(null);
+                          setUploadSession(null);
+                          setUploadPercent(0);
+                          setUploadStatusText("");
+                          setErrorMsg(null);
                           setTitle("");
                         }}
                         className="rounded-full border border-black/10 bg-white px-5 py-2.5 text-sm font-medium text-[#6f6f6d] hover:text-[#111111]"
@@ -1023,12 +1052,18 @@ export default function DashboardPage() {
                         icon={
                           uploading
                             ? "solar:refresh-linear"
-                            : "solar:clapperboard-play-linear"
+                            : hasResumableSession
+                              ? "solar:refresh-linear"
+                              : "solar:clapperboard-play-linear"
                         }
                         className={`h-4 w-4 ${uploading ? "animate-spin" : ""}`}
                       />
                       <span>
-                        {uploading ? "Uploading..." : "Upload & Start Pipeline"}
+                        {uploading
+                          ? "Uploading..."
+                          : hasResumableSession
+                            ? "Retry Upload"
+                            : "Upload & Start Pipeline"}
                       </span>
                     </button>
                   </>

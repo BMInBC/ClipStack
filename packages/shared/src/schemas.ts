@@ -159,6 +159,12 @@ export const uploadCompleteSchema = z.object({
     .min(1),
 });
 
+export const uploadSignPartSchema = z.object({
+  projectId: z.string().uuid(),
+  uploadId: z.string().min(1),
+  partNumber: z.number().int().positive().max(10000),
+});
+
 export const cropConfigSchema = z.object({
   xOffsetRatio: z.number().min(0).max(1).default(0.5),
   autoTrack: z.boolean().optional(),
