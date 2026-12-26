@@ -38,7 +38,7 @@ import {
   trackMovingSubjectInVideo,
   trackSpeakerInVideo,
 } from "../face-tracker.js";
-import { escapeFilterPath, runFfmpeg } from "../ffmpeg.js";
+import { escapeFilterPath, runFfmpeg, runFfprobe } from "../ffmpeg.js";
 import { publishProjectEvent } from "../redis.js";
 
 function computeLogoOverlayCoords(
@@ -56,6 +56,320 @@ function computeLogoOverlayCoords(
     default:
       return { x: `W-w-${marginPx}`, y: `${marginPx}` };
   }
+}
+
+export interface BuildRenderFfmpegArgsOptions {
+  sourcePath: string;
+  outputPath: string;
+  assPath: string;
+  fontsDir?: string;
+  logoPath?: string | null;
+  logoOverlay?: {
+    position: LogoOverlayPosition;
+    scale: number;
+    opacity: number;
+  } | null;
+  segments: ClipSegment[];
+  words: WordToken[];
+  hasAudio: boolean;
+  layoutMode: LayoutMode;
+  aspectRatio: AspectRatio;
+  resolution: ExportResolution;
+  outW: number;
+  outH: number;
+  cropXExpr: string;
+  cropYExpr: string;
+  fadeOutMs?: number | null;
+  transitions?: ClipEditData["transitions"];
+}
+
+export function buildRenderFfmpegArgs(
+  opts: BuildRenderFfmpegArgsOptions,
+): string[] {
+  const {
+    sourcePath,
+    outputPath,
+    assPath,
+    fontsDir,
+    logoPath,
+    logoOverlay,
+    segments,
+    words,
+    hasAudio,
+    layoutMode,
+    aspectRatio,
+    resolution,
+    outW,
+    outH,
+    cropXExpr,
+    cropYExpr,
+    fadeOutMs,
+    transitions,
+  } = opts;
+
+  const hasLogoOverlay = Boolean(logoPath && logoOverlay);
+  const escapedAss = escapeFilterPath(assPath);
+  const assFilter = fontsDir
+    ? `ass='${escapedAss}':fontsdir='${escapeFilterPath(fontsDir)}'`
+    : `ass='${escapedAss}'`;
+  const aspectExpr =
+    aspectRatio === "1:1" ? "1" : aspectRatio === "16:9" ? "16/9" : "9/16";
+
+  const args: string[] = ["-y"];
+  const filterParts: string[] = [];
+
+  if (segments.length <= 1) {
+    const seg = segments[0]!;
+    const segDur = Math.max(0.5, Number((seg.end_sec - seg.start_sec).toFixed(3)));
+    args.push(
+      "-ss",
+      seg.start_sec.toFixed(3),
+      "-t",
+      segDur.toFixed(3),
+      "-i",
+      sourcePath,
+    );
+    if (hasLogoOverlay && logoPath) {
+      args.push("-i", logoPath);
+    }
+    args.push("-threads", "2");
+
+    if (layoutMode === "fit_blur") {
+      filterParts.push(
+        `[0:v]setpts=PTS-STARTPTS,split=2[bg][fg]`,
+        `[bg]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},boxblur=20:5[blurred]`,
+        `[fg]scale=${outW}:${outH}:force_original_aspect_ratio=decrease[sharp]`,
+        `[blurred][sharp]overlay=(W-w)/2:(H-h)/2[framed]`,
+      );
+    } else if (layoutMode === "split_screen") {
+      const halfH = Math.max(2, Math.floor(outH / 2) - (Math.floor(outH / 2) % 2));
+      const bottomH = outH - halfH;
+      filterParts.push(
+        `[0:v]setpts=PTS-STARTPTS,split=2[leftsrc][rightsrc]`,
+        `[leftsrc]crop=w='floor(iw/2)':h=ih:x=0:y=0,scale=${outW}:${halfH}:force_original_aspect_ratio=increase,crop=${outW}:${halfH}[tophalf]`,
+        `[rightsrc]crop=w='floor(iw/2)':h=ih:x='floor(iw/2)':y=0,scale=${outW}:${bottomH}:force_original_aspect_ratio=increase,crop=${outW}:${bottomH}[bothalf]`,
+        `[tophalf][bothalf]vstack=inputs=2[framed]`,
+      );
+    } else {
+      filterParts.push(
+        `[0:v]setpts=PTS-STARTPTS,crop=w='min(iw,ih*${aspectExpr})':h='min(ih,iw/(${aspectExpr}))':x='${cropXExpr}':y='${cropYExpr}',scale=${outW}:${outH}:flags=lanczos[framed]`,
+      );
+    }
+
+    if (hasLogoOverlay && logoOverlay) {
+      const logoWidthPx = Math.max(48, Math.round(outW * logoOverlay.scale));
+      const marginPx = Math.max(24, Math.round(outW * 0.04));
+      const coords = computeLogoOverlayCoords(logoOverlay.position, marginPx);
+      filterParts.push(
+        `[1:v]scale=${logoWidthPx}:-1,format=rgba,colorchannelmixer=aa=${logoOverlay.opacity.toFixed(2)}[logo]`,
+        `[framed][logo]overlay=${coords.x}:${coords.y}[withlogo]`,
+        `[withlogo]${assFilter}[vout]`,
+      );
+    } else {
+      filterParts.push(`[framed]${assFilter}[vout]`);
+    }
+
+    if (hasAudio && segDur > 0.15) {
+      // Post-speech fade-out only: never fade while the final spoken word (or its 120ms vocal tail) is active
+      const configuredFadeOutSec =
+        fadeOutMs && fadeOutMs > 20
+          ? Math.min(0.12, fadeOutMs / 1000)
+          : 0.06;
+      const safeFadeOut = computeSafeSegmentFadeOut(words, seg, {
+        desiredFadeOutSec: configuredFadeOutSec,
+      });
+      const fadeOutFilter = safeFadeOut.applyFade
+        ? `,afade=t=out:st=${safeFadeOut.fadeOutStartSec.toFixed(3)}:d=${safeFadeOut.fadeOutDurSec.toFixed(3)}:curve=qsin`
+        : "";
+      filterParts.push(
+        `[0:a]asetpts=PTS-STARTPTS,loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000,afade=t=in:st=0:d=0.025:curve=hsin${fadeOutFilter}[aout]`,
+      );
+      args.push(
+        "-filter_complex",
+        filterParts.join(";"),
+        "-map",
+        "[vout]",
+        "-map",
+        "[aout]",
+      );
+    } else if (hasAudio) {
+      args.push(
+        "-filter_complex",
+        filterParts.join(";"),
+        "-map",
+        "[vout]",
+        "-map",
+        "0:a?",
+      );
+    } else {
+      args.push(
+        "-filter_complex",
+        filterParts.join(";"),
+        "-map",
+        "[vout]",
+      );
+    }
+  } else {
+    // Each segment gets its own input-seeking -ss/-t pair so cuts near the end of
+    // long sources never decode from t=0. Logo input index is segments.length.
+    for (const seg of segments) {
+      const segDur = Math.max(0.05, Number((seg.end_sec - seg.start_sec).toFixed(3)));
+      args.push(
+        "-ss",
+        seg.start_sec.toFixed(3),
+        "-t",
+        segDur.toFixed(3),
+        "-i",
+        sourcePath,
+      );
+    }
+    if (hasLogoOverlay && logoPath) {
+      args.push("-i", logoPath);
+    }
+    args.push("-threads", "2");
+
+    const concatInputs: string[] = [];
+
+    segments.forEach((seg, idx) => {
+      const segDur = seg.end_sec - seg.start_sec;
+      const isFirst = idx === 0;
+      const isLast = idx === segments.length - 1;
+      filterParts.push(`[${idx}:v]setpts=PTS-STARTPTS[v${idx}]`);
+
+      if (hasAudio) {
+        if (segDur > 0.15) {
+          // Distinguish hard cuts (crisp 8ms de-click) from short audio crossfades
+          // (smooth equal-power qsin audio fade on outgoing tail & incoming head).
+          // Video always stays a crisp cut — never video crossfade — so A/V and captions stay 100% synced.
+          const prevTransition =
+            !isFirst
+              ? getTransitionSettingForJoin(transitions, idx - 1)
+              : null;
+          const nextTransition =
+            !isLast
+              ? getTransitionSettingForJoin(transitions, idx)
+              : null;
+
+          const maxHalfDur = Math.max(0.01, segDur / 3);
+          const fadeInDur = isFirst
+            ? 0.025
+            : prevTransition?.mode === "audio_crossfade"
+              ? Math.min(maxHalfDur, ((prevTransition.crossfade_ms ?? 80) / 1000) / 2)
+              : 0.008;
+
+          const desiredFadeOutSec = isLast
+            ? fadeOutMs && fadeOutMs > 20
+              ? Math.min(0.12, fadeOutMs / 1000)
+              : 0.06
+            : nextTransition?.mode === "audio_crossfade"
+              ? Math.min(maxHalfDur, ((nextTransition.crossfade_ms ?? 80) / 1000) / 2)
+              : 0.0;
+
+          // Guarantee no automatic fade-out starts before the detected final spoken word finishes
+          const safeFadeOut = computeSafeSegmentFadeOut(words, seg, {
+            desiredFadeOutSec,
+          });
+
+          const fadeInCurve =
+            prevTransition?.mode === "audio_crossfade" ? "qsin" : "hsin";
+          const fadeOutCurve =
+            isLast || nextTransition?.mode === "audio_crossfade" ? "qsin" : "hsin";
+          const fadeOutFilter = safeFadeOut.applyFade
+            ? `,afade=t=out:st=${Math.max(fadeInDur, safeFadeOut.fadeOutStartSec).toFixed(3)}:d=${safeFadeOut.fadeOutDurSec.toFixed(3)}:curve=${fadeOutCurve}`
+            : "";
+          filterParts.push(
+            `[${idx}:a]asetpts=PTS-STARTPTS,afade=t=in:st=0:d=${fadeInDur.toFixed(3)}:curve=${fadeInCurve}${fadeOutFilter}[a${idx}]`,
+          );
+        } else {
+          filterParts.push(`[${idx}:a]asetpts=PTS-STARTPTS[a${idx}]`);
+        }
+        concatInputs.push(`[v${idx}][a${idx}]`);
+      } else {
+        concatInputs.push(`[v${idx}]`);
+      }
+    });
+
+    if (hasAudio) {
+      filterParts.push(
+        `${concatInputs.join("")}concat=n=${segments.length}:v=1:a=1[vcat][acat_raw]`,
+        `[acat_raw]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000[acat]`,
+      );
+    } else {
+      filterParts.push(
+        `${concatInputs.join("")}concat=n=${segments.length}:v=1:a=0[vcat]`,
+      );
+    }
+
+    if (layoutMode === "fit_blur") {
+      filterParts.push(
+        `[vcat]split=2[bg][fg]`,
+        `[bg]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},boxblur=20:5[blurred]`,
+        `[fg]scale=${outW}:${outH}:force_original_aspect_ratio=decrease[sharp]`,
+        `[blurred][sharp]overlay=(W-w)/2:(H-h)/2[framed]`,
+      );
+    } else if (layoutMode === "split_screen") {
+      const halfH = Math.max(2, Math.floor(outH / 2) - (Math.floor(outH / 2) % 2));
+      const bottomH = outH - halfH;
+      filterParts.push(
+        `[vcat]split=2[leftsrc][rightsrc]`,
+        `[leftsrc]crop=w='floor(iw/2)':h=ih:x=0:y=0,scale=${outW}:${halfH}:force_original_aspect_ratio=increase,crop=${outW}:${halfH}[tophalf]`,
+        `[rightsrc]crop=w='floor(iw/2)':h=ih:x='floor(iw/2)':y=0,scale=${outW}:${bottomH}:force_original_aspect_ratio=increase,crop=${outW}:${bottomH}[bothalf]`,
+        `[tophalf][bothalf]vstack=inputs=2[framed]`,
+      );
+    } else {
+      filterParts.push(
+        `[vcat]crop=w='min(iw,ih*${aspectExpr})':h='min(ih,iw/(${aspectExpr}))':x='${cropXExpr}':y='${cropYExpr}',scale=${outW}:${outH}:flags=lanczos[framed]`,
+      );
+    }
+
+    if (hasLogoOverlay && logoOverlay) {
+      const logoWidthPx = Math.max(48, Math.round(outW * logoOverlay.scale));
+      const marginPx = Math.max(24, Math.round(outW * 0.04));
+      const coords = computeLogoOverlayCoords(logoOverlay.position, marginPx);
+      const logoInputIdx = segments.length;
+      filterParts.push(
+        `[${logoInputIdx}:v]scale=${logoWidthPx}:-1,format=rgba,colorchannelmixer=aa=${logoOverlay.opacity.toFixed(2)}[logo]`,
+        `[framed][logo]overlay=${coords.x}:${coords.y}[withlogo]`,
+        `[withlogo]${assFilter}[vout]`,
+      );
+    } else {
+      filterParts.push(`[framed]${assFilter}[vout]`);
+    }
+
+    args.push(
+      "-filter_complex",
+      filterParts.join(";"),
+      "-map",
+      "[vout]",
+    );
+    if (hasAudio) {
+      args.push("-map", "[acat]");
+    }
+  }
+
+  args.push(
+    "-c:v",
+    "libx264",
+    "-preset",
+    "veryfast",
+    "-crf",
+    resolution === "4k" ? "20" : "21",
+    "-pix_fmt",
+    "yuv420p",
+  );
+  if (hasAudio) {
+    args.push("-c:a", "aac", "-b:a", "128k", "-ac", "2");
+  }
+  args.push(
+    "-movflags",
+    "+faststart",
+    "-progress",
+    "pipe:1",
+    "-nostats",
+    outputPath,
+  );
+
+  return args;
 }
 
 export async function processRenderJob(payload: RenderJobPayload): Promise<void> {
@@ -237,6 +551,8 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
     const logoPath = path.join(workDir, "logo.png");
 
     await downloadObjectToFile(row.source_r2_key, sourcePath);
+    const sourceProbe = await runFfprobe(sourcePath);
+    const hasAudio = Boolean(sourceProbe.audioCodec);
 
     let hasLogoOverlay = false;
     const activeOverlay =
@@ -292,13 +608,9 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
     ]);
 
     const fontsDir = process.env.FONTS_DIR || "/app/fonts";
-    const escapedAss = escapeFilterPath(assPath);
-    const escapedFonts = escapeFilterPath(fontsDir);
 
     const targetAspectNumeric =
       aspectRatio === "1:1" ? 1 : aspectRatio === "16:9" ? 16 / 9 : 9 / 16;
-    const aspectExpr =
-      aspectRatio === "1:1" ? "1" : aspectRatio === "16:9" ? "16/9" : "9/16";
 
     let cropXExpr = `(iw-ow)*${xOffsetRatio.toFixed(4)}`;
     let cropYExpr = `(ih-oh)*${yOffsetRatio.toFixed(4)}`;
@@ -348,6 +660,7 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
               videoPath: sourcePath,
               sourceWidth,
               sourceHeight,
+              aspectRatio,
               segments,
               fps: 4,
               rebaseToZero: true,
@@ -363,238 +676,26 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
       }
     }
 
-    const args: string[] = ["-y"];
-    const filterParts: string[] = [];
-
-    if (segments.length <= 1) {
-      const seg = segments[0]!;
-      const segDur = Math.max(0.5, Number((seg.end_sec - seg.start_sec).toFixed(3)));
-      args.push(
-        "-ss",
-        seg.start_sec.toFixed(3),
-        "-i",
-        sourcePath,
-        "-t",
-        segDur.toFixed(3),
-      );
-      if (hasLogoOverlay) {
-        args.push("-i", logoPath);
-      }
-      args.push("-threads", "2");
-
-      if (editData.output.layout_mode === "fit_blur") {
-        filterParts.push(
-          `[0:v]setpts=PTS-STARTPTS,split=2[bg][fg]`,
-          `[bg]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},boxblur=20:5[blurred]`,
-          `[fg]scale=${outW}:${outH}:force_original_aspect_ratio=decrease[sharp]`,
-          `[blurred][sharp]overlay=(W-w)/2:(H-h)/2[framed]`,
-        );
-      } else if (editData.output.layout_mode === "split_screen") {
-        const halfH = Math.max(2, Math.floor(outH / 2) - (Math.floor(outH / 2) % 2));
-        const bottomH = outH - halfH;
-        filterParts.push(
-          `[0:v]setpts=PTS-STARTPTS,split=2[leftsrc][rightsrc]`,
-          `[leftsrc]crop=w='floor(iw/2)':h=ih:x=0:y=0,scale=${outW}:${halfH}:force_original_aspect_ratio=increase,crop=${outW}:${halfH}[tophalf]`,
-          `[rightsrc]crop=w='floor(iw/2)':h=ih:x='floor(iw/2)':y=0,scale=${outW}:${bottomH}:force_original_aspect_ratio=increase,crop=${outW}:${bottomH}[bothalf]`,
-          `[tophalf][bothalf]vstack=inputs=2[framed]`,
-        );
-      } else {
-        filterParts.push(
-          `[0:v]setpts=PTS-STARTPTS,crop=w='min(iw,ih*${aspectExpr})':h='min(ih,iw/(${aspectExpr}))':x='${cropXExpr}':y='${cropYExpr}',scale=${outW}:${outH}:flags=lanczos[framed]`,
-        );
-      }
-
-      if (hasLogoOverlay && activeOverlay) {
-        const logoWidthPx = Math.max(48, Math.round(outW * activeOverlay.scale));
-        const marginPx = Math.max(24, Math.round(outW * 0.04));
-        const coords = computeLogoOverlayCoords(activeOverlay.position, marginPx);
-        filterParts.push(
-          `[1:v]scale=${logoWidthPx}:-1,format=rgba,colorchannelmixer=aa=${activeOverlay.opacity.toFixed(2)}[logo]`,
-          `[framed][logo]overlay=${coords.x}:${coords.y}[withlogo]`,
-          `[withlogo]ass='${escapedAss}':fontsdir='${escapedFonts}'[vout]`,
-        );
-      } else {
-        filterParts.push(
-          `[framed]ass='${escapedAss}':fontsdir='${escapedFonts}'[vout]`,
-        );
-      }
-
-      if (segDur > 0.15) {
-        // Post-speech fade-out only: never fade while the final spoken word (or its 120ms vocal tail) is active
-        const configuredFadeOutSec =
-          editData.audio?.fade_out_ms && editData.audio.fade_out_ms > 20
-            ? Math.min(0.12, editData.audio.fade_out_ms / 1000)
-            : 0.06;
-        const safeFadeOut = computeSafeSegmentFadeOut(words, seg, {
-          desiredFadeOutSec: configuredFadeOutSec,
-        });
-        const fadeOutFilter = safeFadeOut.applyFade
-          ? `,afade=t=out:st=${safeFadeOut.fadeOutStartSec.toFixed(3)}:d=${safeFadeOut.fadeOutDurSec.toFixed(3)}:curve=qsin`
-          : "";
-        filterParts.push(
-          `[0:a]asetpts=PTS-STARTPTS,loudnorm=I=-16:TP=-1.5:LRA=11,afade=t=in:st=0:d=0.025:curve=hsin${fadeOutFilter}[aout]`,
-        );
-        args.push(
-          "-filter_complex",
-          filterParts.join(";"),
-          "-map",
-          "[vout]",
-          "-map",
-          "[aout]",
-        );
-      } else {
-        args.push(
-          "-filter_complex",
-          filterParts.join(";"),
-          "-map",
-          "[vout]",
-          "-map",
-          "0:a?",
-        );
-      }
-    } else {
-      args.push("-i", sourcePath);
-      if (hasLogoOverlay) {
-        args.push("-i", logoPath);
-      }
-      args.push("-threads", "2");
-
-      const concatInputs: string[] = [];
-
-      segments.forEach((seg, idx) => {
-        const s = seg.start_sec.toFixed(3);
-        const e = seg.end_sec.toFixed(3);
-        const segDur = seg.end_sec - seg.start_sec;
-        const isFirst = idx === 0;
-        const isLast = idx === segments.length - 1;
-        filterParts.push(
-          `[0:v]trim=start=${s}:end=${e},setpts=PTS-STARTPTS[v${idx}]`,
-        );
-        if (segDur > 0.15) {
-          // Distinguish hard cuts (crisp 6ms de-click) from short audio crossfades
-          // (smooth equal-power qsin audio fade on outgoing tail & incoming head).
-          // Video always stays a crisp cut — never video crossfade — so A/V and captions stay 100% synced.
-          const prevTransition =
-            !isFirst
-              ? getTransitionSettingForJoin(editData.transitions, idx - 1)
-              : null;
-          const nextTransition =
-            !isLast
-              ? getTransitionSettingForJoin(editData.transitions, idx)
-              : null;
-
-          const maxHalfDur = Math.max(0.01, segDur / 3);
-          const fadeInDur = isFirst
-            ? 0.025
-            : prevTransition?.mode === "audio_crossfade"
-              ? Math.min(maxHalfDur, ((prevTransition.crossfade_ms ?? 80) / 1000) / 2)
-              : 0.008;
-
-          const desiredFadeOutSec = isLast
-            ? editData.audio?.fade_out_ms && editData.audio.fade_out_ms > 20
-              ? Math.min(0.12, editData.audio.fade_out_ms / 1000)
-              : 0.06
-            : nextTransition?.mode === "audio_crossfade"
-              ? Math.min(maxHalfDur, ((nextTransition.crossfade_ms ?? 80) / 1000) / 2)
-              : 0.0;
-
-          // Guarantee no automatic fade-out starts before the detected final spoken word finishes
-          const safeFadeOut = computeSafeSegmentFadeOut(words, seg, {
-            desiredFadeOutSec,
-          });
-
-          const fadeInCurve =
-            prevTransition?.mode === "audio_crossfade" ? "qsin" : "hsin";
-          const fadeOutCurve =
-            isLast || nextTransition?.mode === "audio_crossfade" ? "qsin" : "hsin";
-          const fadeOutFilter = safeFadeOut.applyFade
-            ? `,afade=t=out:st=${Math.max(fadeInDur, safeFadeOut.fadeOutStartSec).toFixed(3)}:d=${safeFadeOut.fadeOutDurSec.toFixed(3)}:curve=${fadeOutCurve}`
-            : "";
-          filterParts.push(
-            `[0:a]atrim=start=${s}:end=${e},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=${fadeInDur.toFixed(3)}:curve=${fadeInCurve}${fadeOutFilter}[a${idx}]`,
-          );
-        } else {
-          filterParts.push(
-            `[0:a]atrim=start=${s}:end=${e},asetpts=PTS-STARTPTS[a${idx}]`,
-          );
-        }
-        concatInputs.push(`[v${idx}][a${idx}]`);
-      });
-
-      filterParts.push(
-        `${concatInputs.join("")}concat=n=${segments.length}:v=1:a=1[vcat][acat_raw]`,
-        `[acat_raw]loudnorm=I=-16:TP=-1.5:LRA=11[acat]`,
-      );
-
-      if (editData.output.layout_mode === "fit_blur") {
-        filterParts.push(
-          `[vcat]split=2[bg][fg]`,
-          `[bg]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},boxblur=20:5[blurred]`,
-          `[fg]scale=${outW}:${outH}:force_original_aspect_ratio=decrease[sharp]`,
-          `[blurred][sharp]overlay=(W-w)/2:(H-h)/2[framed]`,
-        );
-      } else if (editData.output.layout_mode === "split_screen") {
-        const halfH = Math.max(2, Math.floor(outH / 2) - (Math.floor(outH / 2) % 2));
-        const bottomH = outH - halfH;
-        filterParts.push(
-          `[vcat]split=2[leftsrc][rightsrc]`,
-          `[leftsrc]crop=w='floor(iw/2)':h=ih:x=0:y=0,scale=${outW}:${halfH}:force_original_aspect_ratio=increase,crop=${outW}:${halfH}[tophalf]`,
-          `[rightsrc]crop=w='floor(iw/2)':h=ih:x='floor(iw/2)':y=0,scale=${outW}:${bottomH}:force_original_aspect_ratio=increase,crop=${outW}:${bottomH}[bothalf]`,
-          `[tophalf][bothalf]vstack=inputs=2[framed]`,
-        );
-      } else {
-        filterParts.push(
-          `[vcat]crop=w='min(iw,ih*${aspectExpr})':h='min(ih,iw/(${aspectExpr}))':x='${cropXExpr}':y='${cropYExpr}',scale=${outW}:${outH}:flags=lanczos[framed]`,
-        );
-      }
-
-      if (hasLogoOverlay && activeOverlay) {
-        const logoWidthPx = Math.max(48, Math.round(outW * activeOverlay.scale));
-        const marginPx = Math.max(24, Math.round(outW * 0.04));
-        const coords = computeLogoOverlayCoords(activeOverlay.position, marginPx);
-        filterParts.push(
-          `[1:v]scale=${logoWidthPx}:-1,format=rgba,colorchannelmixer=aa=${activeOverlay.opacity.toFixed(2)}[logo]`,
-          `[framed][logo]overlay=${coords.x}:${coords.y}[withlogo]`,
-          `[withlogo]ass='${escapedAss}':fontsdir='${escapedFonts}'[vout]`,
-        );
-      } else {
-        filterParts.push(
-          `[framed]ass='${escapedAss}':fontsdir='${escapedFonts}'[vout]`,
-        );
-      }
-
-      args.push(
-        "-filter_complex",
-        filterParts.join(";"),
-        "-map",
-        "[vout]",
-        "-map",
-        "[acat]",
-      );
-    }
-
-    args.push(
-      "-c:v",
-      "libx264",
-      "-preset",
-      "veryfast",
-      "-crf",
-      resolution === "4k" ? "20" : "21",
-      "-pix_fmt",
-      "yuv420p",
-      "-c:a",
-      "aac",
-      "-b:a",
-      "128k",
-      "-ac",
-      "2",
-      "-movflags",
-      "+faststart",
-      "-progress",
-      "pipe:1",
-      "-nostats",
+    const args = buildRenderFfmpegArgs({
+      sourcePath,
       outputPath,
-    );
+      assPath,
+      fontsDir,
+      logoPath: hasLogoOverlay ? logoPath : null,
+      logoOverlay: hasLogoOverlay && activeOverlay ? activeOverlay : null,
+      segments,
+      words,
+      hasAudio,
+      layoutMode: editData.output.layout_mode,
+      aspectRatio,
+      resolution,
+      outW,
+      outH,
+      cropXExpr,
+      cropYExpr,
+      fadeOutMs: editData.audio?.fade_out_ms ?? null,
+      transitions: editData.transitions,
+    });
 
     const totalUs = totalDurationSec * 1_000_000;
     let lastEmitAt = 0;

@@ -316,11 +316,126 @@ async function streamRawRgbFrames(
   });
 }
 
-function faceCenterToCropRatio(faceCenterX: number, sourceAspect: number): number {
-  const targetAspect = 9 / 16;
+function getTargetAspectNumeric(aspectRatio: AspectRatio = "9:16"): number {
+  return aspectRatio === "1:1" ? 1 : aspectRatio === "16:9" ? 16 / 9 : 9 / 16;
+}
+
+function faceCenterToCropRatio(
+  faceCenterX: number,
+  sourceAspect: number,
+  targetAspect = 9 / 16,
+): number {
   const cropWidthRatio = Math.min(1, targetAspect / Math.max(0.1, sourceAspect));
   if (cropWidthRatio >= 0.995) return 0.5;
   return clamp01((faceCenterX - cropWidthRatio / 2) / (1 - cropWidthRatio));
+}
+
+/**
+ * Shared keyframe sampler for dynamic FFmpeg crop expressions:
+ * - Never exceeds `maxCount` points (120 by default)
+ * - Always keeps the first and last point
+ * - Keeps both sides of segment boundaries first (dt <= 0.02s)
+ * - Next keeps the largest jumps (|dv| >= 0.05, largest first)
+ * - Spreads remaining slots evenly over time
+ */
+export function sampleKeyframesForExpr<T extends { t: number }>(
+  points: T[],
+  getVal: (p: T) => number,
+  maxCount = 120,
+): T[] {
+  if (maxCount <= 0 || points.length === 0) return [];
+  if (points.length <= maxCount) return points;
+  if (maxCount === 1) return [points[0]!];
+  if (maxCount === 2) return [points[0]!, points[points.length - 1]!];
+
+  const lastIdx = points.length - 1;
+  const selected = new Set<number>([0, lastIdx]);
+
+  // 1. Keep both sides of segment boundaries first
+  for (let i = 1; i <= lastIdx && selected.size < maxCount; i++) {
+    const dt = points[i]!.t - points[i - 1]!.t;
+    if (dt <= 0.02) {
+      if (!selected.has(i) && selected.size < maxCount) {
+        selected.add(i);
+      }
+      if (!selected.has(i - 1) && selected.size < maxCount) {
+        selected.add(i - 1);
+      }
+    }
+  }
+
+  // 2. Keep largest jumps next
+  if (selected.size < maxCount) {
+    const jumps: Array<{ idx: number; delta: number }> = [];
+    for (let i = 1; i <= lastIdx; i++) {
+      const delta = Math.abs(getVal(points[i]!) - getVal(points[i - 1]!));
+      if (delta >= 0.05) {
+        jumps.push({ idx: i, delta });
+      }
+    }
+    jumps.sort((a, b) => b.delta - a.delta || a.idx - b.idx);
+    for (const j of jumps) {
+      if (selected.size >= maxCount) break;
+      if (!selected.has(j.idx)) {
+        selected.add(j.idx);
+      }
+      if (selected.size < maxCount && !selected.has(j.idx - 1)) {
+        selected.add(j.idx - 1);
+      }
+    }
+  }
+
+  // 3. Spread remaining slots evenly over time
+  const remaining = maxCount - selected.size;
+  if (remaining > 0) {
+    const tStart = points[0]!.t;
+    const tSpan = points[lastIdx]!.t - tStart;
+    for (let k = 1; k <= remaining; k++) {
+      const targetT = tStart + (tSpan * k) / (remaining + 1);
+      let bestIdx = -1;
+      let bestDist = Infinity;
+      for (let i = 1; i < lastIdx; i++) {
+        if (selected.has(i)) continue;
+        const dist = Math.abs(points[i]!.t - targetT);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx !== -1) {
+        selected.add(bestIdx);
+      }
+    }
+  }
+
+  return [...selected]
+    .sort((a, b) => a - b)
+    .map((idx) => points[idx]!);
+}
+
+/**
+ * Appends a segment's moving-subject keyframes onto the combined timeline,
+ * inserting a hold keyframe 1 ms before the new segment with the previous x/y
+ * so the crop snaps cleanly instead of panning across the cut.
+ */
+export function appendMovingSubjectSegment(
+  all: ReframeKeyframe[],
+  segFrames: ReframeKeyframe[],
+  offsetSec: number,
+): void {
+  if (segFrames.length === 0) return;
+  if (all.length > 0) {
+    const prevLast = all[all.length - 1]!;
+    const holdMs = Math.round(offsetSec * 1000) - 1;
+    if (holdMs > prevLast.t_ms) {
+      all.push({
+        t_ms: holdMs,
+        x: prevLast.x,
+        y: prevLast.y,
+      });
+    }
+  }
+  all.push(...segFrames);
 }
 
 function simplifyKeyframes(keyframes: CropKeyframe[]): CropKeyframe[] {
@@ -348,6 +463,7 @@ async function trackRange(options: {
   session: ort.InferenceSession;
   videoPath: string;
   sourceAspect: number;
+  targetAspect: number;
   fps: number;
   startSec?: number;
   durationSec?: number;
@@ -357,6 +473,7 @@ async function trackRange(options: {
     session,
     videoPath,
     sourceAspect,
+    targetAspect,
     fps,
     startSec,
     durationSec,
@@ -389,7 +506,11 @@ async function trackRange(options: {
         activeSpeakerHoldSec += dt;
         const targetCenter =
           missingFaceSec > 3.0 ? 0.5 : lastFaceCenterX;
-        const targetRatio = faceCenterToCropRatio(targetCenter, sourceAspect);
+        const targetRatio = faceCenterToCropRatio(
+          targetCenter,
+          sourceAspect,
+          targetAspect,
+        );
         smoothedRatio =
           smoothedRatio === null
             ? targetRatio
@@ -452,7 +573,11 @@ async function trackRange(options: {
       }
 
       lastFaceCenterX = chosenFace.cx;
-      const targetRatio = faceCenterToCropRatio(chosenFace.cx, sourceAspect);
+      const targetRatio = faceCenterToCropRatio(
+        chosenFace.cx,
+        sourceAspect,
+        targetAspect,
+      );
 
       if (smoothedRatio === null) {
         smoothedRatio = targetRatio;
@@ -481,12 +606,13 @@ async function trackRange(options: {
 
 /**
  * Tracks faces and active speaker mouth-motion energy across a video (or ordered segments)
- * and outputs normalized 9:16 horizontal crop offset keyframes [{ t, x }].
+ * and outputs normalized horizontal crop offset keyframes [{ t, x }] for the target aspect ratio.
  */
 export async function trackSpeakerInVideo(options: {
   videoPath: string;
   sourceWidth: number;
   sourceHeight: number;
+  aspectRatio?: AspectRatio;
   segments?: ClipSegment[];
   fps?: number;
   rebaseToZero?: boolean;
@@ -495,14 +621,16 @@ export async function trackSpeakerInVideo(options: {
     videoPath,
     sourceWidth,
     sourceHeight,
+    aspectRatio = "9:16",
     segments,
     fps = 1,
     rebaseToZero = false,
   } = options;
 
+  const targetAspect = getTargetAspectNumeric(aspectRatio);
   const sourceAspect = sourceWidth / Math.max(1, sourceHeight);
-  // Already portrait 9:16 (no meaningful horizontal pan room)
-  if (sourceAspect <= 9 / 16 + 0.05) {
+  // Already narrow enough for target aspect (no meaningful horizontal pan room)
+  if (sourceAspect <= targetAspect + 0.05) {
     return [];
   }
 
@@ -513,6 +641,7 @@ export async function trackSpeakerInVideo(options: {
       session,
       videoPath,
       sourceAspect,
+      targetAspect,
       fps,
       offsetSec: 0,
     });
@@ -528,6 +657,7 @@ export async function trackSpeakerInVideo(options: {
       session,
       videoPath,
       sourceAspect,
+      targetAspect,
       fps,
       startSec: seg.start_sec,
       durationSec: segDur,
@@ -574,24 +704,8 @@ export function buildDynamicCropXExpr(
     return `(iw-ow)*${clamp01(keyframes[0]!.x).toFixed(4)}`;
   }
 
-  // Keep expression bounded while preserving jump boundaries and fine motion
-  const MAX_EXPR_KEYFRAMES = 120;
-  let sampled = keyframes;
-  if (keyframes.length > MAX_EXPR_KEYFRAMES) {
-    const picked: CropKeyframe[] = [keyframes[0]!];
-    const step = (keyframes.length - 2) / (MAX_EXPR_KEYFRAMES - 2);
-    for (let i = 1; i < keyframes.length - 1; i++) {
-      const prev = keyframes[i - 1]!;
-      const curr = keyframes[i]!;
-      const isJump = Math.abs(curr.x - prev.x) >= 0.12;
-      const isStrided = Math.floor(i / step) !== Math.floor((i - 1) / step);
-      if (isJump || isStrided) {
-        picked.push(curr);
-      }
-    }
-    picked.push(keyframes[keyframes.length - 1]!);
-    sampled = picked.slice(0, MAX_EXPR_KEYFRAMES);
-  }
+  // Keep expression bounded while preserving endpoints, cut boundaries, largest jumps, and even time coverage
+  const sampled = sampleKeyframesForExpr(keyframes, (k) => k.x, 120);
 
   let expr = clamp01(sampled[sampled.length - 1]!.x).toFixed(4);
   for (let i = sampled.length - 2; i >= 0; i--) {
@@ -675,8 +789,7 @@ export async function trackMovingSubjectInVideo(options: {
     rebaseToZero = true,
   } = options;
 
-  const targetAspect =
-    aspectRatio === "1:1" ? 1 : aspectRatio === "16:9" ? 16 / 9 : 9 / 16;
+  const targetAspect = getTargetAspectNumeric(aspectRatio);
   const sourceAspect = sourceWidth / Math.max(1, sourceHeight);
   const session = await getUltraFaceSession();
 
@@ -780,7 +893,7 @@ export async function trackMovingSubjectInVideo(options: {
   for (const seg of segments) {
     const segDur = Math.max(0.2, seg.end_sec - seg.start_sec);
     const segFrames = await trackSegment(seg.start_sec, segDur, offsetSec);
-    all.push(...segFrames);
+    appendMovingSubjectSegment(all, segFrames, offsetSec);
     offsetSec = Number((offsetSec + segDur).toFixed(3));
   }
   return all;
@@ -800,22 +913,8 @@ export function buildDynamicCropAxisExpr(
     return `${maxSpan}*${clamp01(keyframes[0]!.v).toFixed(4)}`;
   }
 
-  // Stride to bounded points preserving sharp jumps and fine motion
-  const MAX_EXPR_KEYFRAMES = 120;
-  let sampled = keyframes;
-  if (keyframes.length > MAX_EXPR_KEYFRAMES) {
-    const picked: Array<{ t: number; v: number }> = [keyframes[0]!];
-    const step = (keyframes.length - 2) / (MAX_EXPR_KEYFRAMES - 2);
-    for (let i = 1; i < keyframes.length - 1; i++) {
-      const prev = keyframes[i - 1]!;
-      const curr = keyframes[i]!;
-      const isJump = Math.abs(curr.v - prev.v) >= 0.1;
-      const isStrided = Math.floor(i / step) !== Math.floor((i - 1) / step);
-      if (isJump || isStrided) picked.push(curr);
-    }
-    picked.push(keyframes[keyframes.length - 1]!);
-    sampled = picked.slice(0, MAX_EXPR_KEYFRAMES);
-  }
+  // Keep expression bounded while preserving endpoints, cut boundaries, largest jumps, and even time coverage
+  const sampled = sampleKeyframesForExpr(keyframes, (k) => k.v, 120);
 
   let expr = clamp01(sampled[sampled.length - 1]!.v).toFixed(4);
   for (let i = sampled.length - 2; i >= 0; i--) {
