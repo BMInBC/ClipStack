@@ -22,9 +22,13 @@ import {
   scoreBoundaryCandidate,
   type WordToken,
 } from "@clipstack/shared";
-import { checkAndChargeProjectAnalysisCredits } from "../credits.js";
+import {
+  checkAndChargeProjectAnalysisCredits,
+  refundProjectAnalysisCredits,
+  requirePositiveDurationSec,
+} from "../credits.js";
 import { ensureWorkerSchema, pool } from "../db.js";
-import { runClippingPipelineV2 } from "./pipeline-v2.js";
+import { type GroqCallFn, runClippingPipelineV2 } from "./pipeline-v2.js";
 import {
   createProgressReporter,
   markProjectFailed,
@@ -793,14 +797,10 @@ export function buildSnappedMomentExcerpt(
     .map((w) => w.w)
     .join(" ")
     .trim();
-  const excerpt =
-    spoken.length <= 420
-      ? spoken
-      : `${spoken.slice(0, 200).trim()} ... ${spoken.slice(-200).trim()}`;
   return {
     startSec: times.startSec,
     endSec: times.endSec,
-    excerpt,
+    excerpt: spoken,
   };
 }
 
@@ -911,11 +911,7 @@ export function snapSegmentsToWordBoundaries(
   }
 
   if (snappedEntries.length === 0) {
-    const first = words[0]!;
-    const last = words[Math.min(words.length - 1, 60)]!;
-    return [
-      { start_sec: first.s, end_sec: Math.max(first.s + 0.5, last.e) },
-    ];
+    return [];
   }
 
   // Give internal remix cuts enough lead/tail room so final consonants and syllables
@@ -1102,111 +1098,6 @@ function promoteMomentsToClips(moments: RemixMomentItem[], maxCount = 6): Candid
     });
   }
   return picked;
-}
-
-function buildDeterministicFallbackClips(
-  words: WordToken[],
-  projectTitle: string,
-  durationSec: number,
-): CandidateClipItem[] {
-  const lastWordEnd = words.length > 0 ? words[words.length - 1]!.e : 0;
-  const total = Math.max(durationSec, lastWordEnd, 10);
-  const baseTitle = (projectTitle || "Highlight").trim().slice(0, 150);
-
-  if (total <= 65) {
-    return [
-      {
-        title: `${baseTitle} — Highlight`,
-        hook_reason: "Starting highlight draft — review and trim as needed.",
-        start_sec: 0,
-        end_sec: Number(Math.max(4, total).toFixed(2)),
-      },
-    ];
-  }
-
-  const clipCount = total >= 240 ? 3 : 2;
-  const clipLen = Math.min(55, Math.max(35, total / (clipCount + 1)));
-  const clips: CandidateClipItem[] = [];
-  for (let i = 0; i < clipCount; i += 1) {
-    const startSec = Number(
-      Math.max(0, Math.min(total - clipLen, ((i + 0.5) * total) / clipCount - clipLen / 2)).toFixed(2),
-    );
-    const endSec = Number(Math.min(total, startSec + clipLen).toFixed(2));
-    if (endSec > startSec + 3) {
-      clips.push({
-        title: `${baseTitle} — Part ${i + 1}`,
-        hook_reason: "Starting highlight draft — review and refine using the transcript.",
-        start_sec: startSec,
-        end_sec: endSec,
-      });
-    }
-  }
-  return clips.length > 0
-    ? clips
-    : [
-        {
-          title: `${baseTitle} — Highlight`,
-          hook_reason: "Starting highlight draft — review and trim as needed.",
-          start_sec: 0,
-          end_sec: Number(Math.min(total, 60).toFixed(2)),
-        },
-      ];
-}
-
-const GROQ_MAX_CHUNK_CHARS = Math.max(
-  4000,
-  Number.parseInt(process.env.GROQ_MAX_CHUNK_CHARS || "7500", 10) || 7500,
-);
-const GROQ_MAP_CONCURRENCY = Math.max(
-  1,
-  Number.parseInt(process.env.GROQ_MAP_CONCURRENCY || "1", 10) || 1,
-);
-
-async function runRelaxedFallbackClipExtraction(params: {
-  groq: Groq;
-  model: string;
-  projectTitle: string;
-  customPrompt: string | null;
-  transcriptSnippet: string;
-  durationSec: number;
-}): Promise<CandidateClipItem[]> {
-  const { groq, model, projectTitle, customPrompt, transcriptSnippet, durationSec } = params;
-  if (!transcriptSnippet.trim()) return [];
-  const systemPrompt = `You are a helpful video editor. Return ONLY valid JSON with 4 to 6 standalone clips matching this exact shape:
-{
-  "clips": [
-    {
-      "title": "Concise title",
-      "hook_reason": "1 sentence summary",
-      "start_sec": 12.4,
-      "end_sec": 58.0,
-      "start_phrase": "exact first 4 to 6 words",
-      "end_phrase": "exact last 4 to 6 words"
-    }
-  ]
-}
-Always return 4 to 6 clips (even if an exact topic requested isn't named verbatim — pick the closest related or strongest standalone moments). Never return an empty array.`;
-
-  const userPrompt = `Project Title: ${projectTitle}
-${customPrompt?.trim() ? `Creator Focus (match phonetically / by meaning if names differ): ${customPrompt.trim()}\n` : ""}
-Timestamped Transcript Excerpt:
-${transcriptSnippet.slice(0, GROQ_MAX_CHUNK_CHARS)}`;
-
-  try {
-    const content = await createGroqCompletionWithRetry(groq, {
-      model,
-      temperature: 0.4,
-      systemPrompt,
-      userPrompt,
-    });
-    return sanitizeCandidateClips(extractJsonObject(content), durationSec);
-  } catch (err) {
-    console.warn(
-      "[worker:analyze] Relaxed fallback LLM call failed:",
-      err instanceof Error ? err.message : String(err),
-    );
-    return [];
-  }
 }
 
 export function buildClipViralityScore(
@@ -1414,10 +1305,67 @@ function buildMockAnalysis(
   };
 }
 
+export interface ClipInsertRow {
+  title: string;
+  hook_reason: string;
+  start_sec: number;
+  end_sec: number;
+  segments: ClipSegment[];
+  edit_data: ClipEditData;
+}
+
+/**
+ * Replaces draft clips with valid new clips inside a single DB transaction.
+ * Never touches completed/rendering/queued clips, never deletes written_assets,
+ * and never deletes existing drafts when `newClips` is empty.
+ */
+export async function replaceDraftClipsTransactionally(
+  projectId: string,
+  newClips: ClipInsertRow[],
+  options?: { deleteExistingDrafts?: boolean },
+): Promise<number> {
+  if (newClips.length === 0) return 0;
+  const deleteExistingDrafts = options?.deleteExistingDrafts ?? true;
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    if (deleteExistingDrafts) {
+      await client.query(
+        "DELETE FROM clips WHERE project_id = $1 AND status = 'draft'",
+        [projectId],
+      );
+    }
+    for (const clip of newClips) {
+      await client.query(
+        `INSERT INTO clips (project_id, title, hook_reason, start_sec, end_sec, segments, layout_mode, crop_config, caption_preset, edit_data, status)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'crop_9_16', '{"xOffsetRatio": 0.5, "autoTrack": true}'::jsonb, 'karaoke_lime', $7::jsonb, 'draft')`,
+        [
+          projectId,
+          clip.title,
+          clip.hook_reason,
+          clip.start_sec,
+          clip.end_sec,
+          JSON.stringify(clip.segments),
+          JSON.stringify(clip.edit_data),
+        ],
+      );
+    }
+    await client.query("COMMIT");
+    return newClips.length;
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 export async function processAnalyzeJob(
   payload: AnalyzeJobPayload,
+  options?: { isFinalAttempt?: boolean; callGroq?: GroqCallFn },
 ): Promise<void> {
   const { projectId } = payload;
+  const isFinalAttempt = options?.isFinalAttempt ?? true;
   const progress = createProgressReporter({
     projectId,
     status: "analyzing",
@@ -1457,7 +1405,11 @@ export async function processAnalyzeJob(
       throw new Error(`Transcript not found for project ${projectId}`);
     }
 
-    const durationSec = Number.parseFloat(project.duration_sec ?? "0") || 60;
+    // Never default missing/invalid duration to 60s; fail before charging.
+    const durationSec = requirePositiveDurationSec(
+      project.duration_sec,
+      `project ${projectId}`,
+    );
     await progress.emit(15, "Verifying credits & transcript...");
     progress.startHeartbeat();
     // Check balance and charge once per project BEFORE starting AI analysis
@@ -1467,13 +1419,10 @@ export async function processAnalyzeJob(
     const words = Array.isArray(transcript.words) ? transcript.words : [];
 
     let readyLabel = "All clips ready";
+    const clipsToInsert: ClipInsertRow[] = [];
 
     if (process.env.DEV_MOCK_AI === "true") {
       const mock = buildMockAnalysis(words, project.title);
-      await pool.query("DELETE FROM clips WHERE project_id = $1", [projectId]);
-      await pool.query("DELETE FROM written_assets WHERE project_id = $1", [
-        projectId,
-      ]);
 
       for (const clip of mock.single.clips) {
         const snappedSegments = snapSegmentsToWordBoundaries(
@@ -1522,19 +1471,14 @@ export async function processAnalyzeJob(
           captionPreset: "karaoke_lime",
         });
 
-        await pool.query(
-          `INSERT INTO clips (project_id, title, hook_reason, start_sec, end_sec, segments, layout_mode, crop_config, caption_preset, edit_data, status)
-           VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'crop_9_16', '{"xOffsetRatio": 0.5, "autoTrack": true}'::jsonb, 'karaoke_lime', $7::jsonb, 'draft')`,
-          [
-            projectId,
-            clip.title,
-            clip.hook_reason,
-            firstSeg.start_sec,
-            lastSeg.end_sec,
-            JSON.stringify(singleSegment),
-            JSON.stringify(editData),
-          ],
-        );
+        clipsToInsert.push({
+          title: clip.title,
+          hook_reason: clip.hook_reason,
+          start_sec: firstSeg.start_sec,
+          end_sec: lastSeg.end_sec,
+          segments: singleSegment,
+          edit_data: editData,
+        });
       }
 
       for (const rClip of mock.remixes) {
@@ -1572,33 +1516,32 @@ export async function processAnalyzeJob(
           captionPreset: "karaoke_lime",
         });
 
-        await pool.query(
-          `INSERT INTO clips (project_id, title, hook_reason, start_sec, end_sec, segments, layout_mode, crop_config, caption_preset, edit_data, status)
-           VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'crop_9_16', '{"xOffsetRatio": 0.5, "autoTrack": true}'::jsonb, 'karaoke_lime', $7::jsonb, 'draft')`,
-          [
-            projectId,
-            rClip.title,
-            rClip.hook_reason,
-            firstSeg.start_sec,
-            lastSeg.end_sec,
-            JSON.stringify(snappedSegments),
-            JSON.stringify(editData),
-          ],
-        );
+        clipsToInsert.push({
+          title: rClip.title,
+          hook_reason: rClip.hook_reason,
+          start_sec: firstSeg.start_sec,
+          end_sec: lastSeg.end_sec,
+          segments: snappedSegments,
+          edit_data: editData,
+        });
       }
+
+      await replaceDraftClipsTransactionally(projectId, clipsToInsert);
     } else {
       const apiKey = process.env.GROQ_API_KEY?.trim();
-      if (!apiKey) {
+      if (!apiKey && !options?.callGroq) {
         throw new Error(
           "GROQ_API_KEY is not set. Provide a Groq API key or set DEV_MOCK_AI=true.",
         );
       }
 
-      const groq = new Groq({
-        apiKey,
-        timeout: Number(process.env.GROQ_LLM_TIMEOUT_MS || "240000"),
-        maxRetries: 0,
-      });
+      const groq = apiKey
+        ? new Groq({
+            apiKey,
+            timeout: Number(process.env.GROQ_LLM_TIMEOUT_MS || "240000"),
+            maxRetries: 0,
+          })
+        : ({} as Groq);
       const model = process.env.GROQ_LLM_MODEL || "openai/gpt-oss-120b";
 
       const v2 = await runClippingPipelineV2({
@@ -1612,7 +1555,7 @@ export async function processAnalyzeJob(
         durationSec,
         maxClips: project.lens === "custom_prompt" ? 15 : 8,
         maxRemixes: 4,
-        callGroq: createGroqCompletionWithRetry,
+        callGroq: options?.callGroq ?? createGroqCompletionWithRetry,
         extractJson: extractJsonObject,
         onProgress: async (percent, label) => {
           await progress.emit(percent, label);
@@ -1632,19 +1575,15 @@ export async function processAnalyzeJob(
         );
       }
 
-      // Honest zero-clips handling: never invent fake clips when nothing matched.
-      if (v2.selectedClips.length === 0 && v2.partial) {
+      // Honest zero-clips handling:
+      // - No clips AND any call or parse failed -> analysis failed (refunds on final attempt).
+      // - No clips AND every section succeeded -> "no clips found" (keeps charge).
+      if (v2.selectedClips.length === 0 && (v2.partial || v2.parseOrCallError)) {
         throw new Error(
-          "Some parts of the video couldn't be analyzed. Click Try again to retry.",
+          "Analysis failed because one or more transcript sections could not be processed. Please try again.",
         );
       }
 
-      await pool.query("DELETE FROM clips WHERE project_id = $1", [projectId]);
-      await pool.query("DELETE FROM written_assets WHERE project_id = $1", [
-        projectId,
-      ]);
-
-      // Insert judged single clips using exact code-side sentence timestamps & word indices
       for (const clip of v2.selectedClips) {
         const singleSegment: ClipSegment[] = [
           {
@@ -1685,22 +1624,16 @@ export async function processAnalyzeJob(
           captionPreset: "karaoke_lime",
         });
 
-        await pool.query(
-          `INSERT INTO clips (project_id, title, hook_reason, start_sec, end_sec, segments, layout_mode, crop_config, caption_preset, edit_data, status)
-           VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'crop_9_16', '{"xOffsetRatio": 0.5, "autoTrack": true}'::jsonb, 'karaoke_lime', $7::jsonb, 'draft')`,
-          [
-            projectId,
-            clip.title,
-            hookReason,
-            clip.startSec,
-            clip.endSec,
-            JSON.stringify(singleSegment),
-            JSON.stringify(editData),
-          ],
-        );
+        clipsToInsert.push({
+          title: clip.title,
+          hook_reason: hookReason,
+          start_sec: clip.startSec,
+          end_sec: clip.endSec,
+          segments: singleSegment,
+          edit_data: editData,
+        });
       }
 
-      // Insert validated multi-cut remixes built strictly from judged moments
       for (const rClip of v2.remixes) {
         if (rClip.segments.length < 2) continue;
         const firstSeg = rClip.segments[0]!;
@@ -1735,23 +1668,22 @@ export async function processAnalyzeJob(
           captionPreset: "karaoke_lime",
         });
 
-        await pool.query(
-          `INSERT INTO clips (project_id, title, hook_reason, start_sec, end_sec, segments, layout_mode, crop_config, caption_preset, edit_data, status)
-           VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'crop_9_16', '{"xOffsetRatio": 0.5, "autoTrack": true}'::jsonb, 'karaoke_lime', $7::jsonb, 'draft')`,
-          [
-            projectId,
-            rClip.title,
-            rClip.why,
-            firstSeg.start_sec,
-            lastSeg.end_sec,
-            JSON.stringify(rClip.segments),
-            JSON.stringify(editData),
-          ],
-        );
+        clipsToInsert.push({
+          title: rClip.title,
+          hook_reason: rClip.why,
+          start_sec: firstSeg.start_sec,
+          end_sec: lastSeg.end_sec,
+          segments: rClip.segments,
+          edit_data: editData,
+        });
       }
 
+      // Only delete old draft clips when we have at least one valid replacement,
+      // inside a single transaction. Never delete written_assets.
+      await replaceDraftClipsTransactionally(projectId, clipsToInsert);
+
       if (v2.selectedClips.length === 0) {
-        readyLabel = "Ready · No matching clips found for this prompt";
+        readyLabel = "no clips found";
       } else if (v2.partial && v2.coverage.length > 0) {
         const foundCount = v2.coverage.filter((c) => c.status === "found").length;
         readyLabel = `Partial · ${foundCount}/${v2.coverage.length} topics found (${failedChunks.length} section failed)`;
@@ -1773,8 +1705,16 @@ export async function processAnalyzeJob(
     await markProjectReady(projectId, readyLabel);
   } catch (err) {
     progress.stop();
-    const message = err instanceof Error ? err.message : String(err);
-    await markProjectFailed(projectId, message);
+    if (isFinalAttempt) {
+      const message = err instanceof Error ? err.message : String(err);
+      await markProjectFailed(projectId, message);
+      await refundProjectAnalysisCredits(projectId).catch((refundErr) => {
+        console.error(
+          `[worker:analyze] Failed to refund credits for project ${projectId}:`,
+          refundErr instanceof Error ? refundErr.message : String(refundErr),
+        );
+      });
+    }
     throw err;
   }
 }

@@ -69,7 +69,7 @@ export async function GET(request: Request) {
          LEFT JOIN projects p ON p.user_id = u.id
          LEFT JOIN (
            SELECT user_id,
-                  SUM(CASE WHEN amount < 0 THEN -amount ELSE 0 END) AS used_credits
+                  SUM(CASE WHEN amount < 0 OR reason = 'analysis_refund' THEN -amount ELSE 0 END) AS used_credits
            FROM credit_ledger
            WHERE period_key = $1
            GROUP BY user_id

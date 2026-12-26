@@ -8,6 +8,7 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "tsx --test --test-force-exit test/*.test.ts",
     "cleanup:media": "tsx src/cleanup-media-cli.ts"
   },
   "dependencies": {

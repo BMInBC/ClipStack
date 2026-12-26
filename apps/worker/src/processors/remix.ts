@@ -10,11 +10,14 @@ import {
   type WordToken,
 } from "@clipstack/shared";
 import { pool } from "../db.js";
+import { requirePositiveDurationSec } from "../credits.js";
 import { publishProjectEvent } from "../redis.js";
 import {
   buildClipViralityScore,
+  type ClipInsertRow,
   createGroqCompletionWithRetry,
   extractJsonObject,
+  replaceDraftClipsTransactionally,
   syncProjectEditTimeline,
 } from "./analyze.js";
 import { runClippingPipelineV2 } from "./pipeline-v2.js";
@@ -72,10 +75,10 @@ export async function processRemixJob(payload: RemixJobPayload): Promise<void> {
     }
 
     const words = transcript.words;
-    const durationSec =
-      Number.parseFloat(project.duration_sec ?? "0") ||
-      words[words.length - 1]?.e ||
-      60;
+    const durationSec = requirePositiveDurationSec(
+      project.duration_sec,
+      `project ${projectId}`,
+    );
 
     const prepared: Array<{
       title: string;
@@ -178,14 +181,7 @@ export async function processRemixJob(payload: RemixJobPayload): Promise<void> {
       }
     }
 
-    if (replaceExisting) {
-      await pool.query(
-        "DELETE FROM clips WHERE project_id = $1 AND status = 'draft'",
-        [projectId],
-      );
-    }
-
-    let addedCount = 0;
+    const clipsToInsert: ClipInsertRow[] = [];
     for (const clip of prepared) {
       const firstSeg = clip.segments[0];
       const lastSeg = clip.segments[clip.segments.length - 1];
@@ -225,21 +221,23 @@ export async function processRemixJob(payload: RemixJobPayload): Promise<void> {
         captionPreset: "karaoke_lime",
       });
 
-      await pool.query(
-        `INSERT INTO clips (project_id, title, hook_reason, start_sec, end_sec, segments, layout_mode, crop_config, caption_preset, edit_data, status)
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'crop_9_16', '{"xOffsetRatio": 0.5, "autoTrack": true}'::jsonb, 'karaoke_lime', $7::jsonb, 'draft')`,
-        [
-          projectId,
-          clip.title,
-          clip.hook_reason,
-          firstSeg.start_sec,
-          lastSeg.end_sec,
-          JSON.stringify(clip.segments),
-          JSON.stringify(editData),
-        ],
-      );
-      addedCount += 1;
+      clipsToInsert.push({
+        title: clip.title,
+        hook_reason: clip.hook_reason,
+        start_sec: firstSeg.start_sec,
+        end_sec: lastSeg.end_sec,
+        segments: clip.segments,
+        edit_data: editData,
+      });
     }
+
+    // Delete old draft clips only when we have at least one valid replacement,
+    // inside a single transaction. Never delete written_assets.
+    const addedCount = await replaceDraftClipsTransactionally(
+      projectId,
+      clipsToInsert,
+      { deleteExistingDrafts: replaceExisting },
+    );
 
     await syncProjectEditTimeline(projectId);
 

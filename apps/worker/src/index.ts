@@ -34,6 +34,7 @@ import {
   pubRedis,
   publishProjectEvent,
 } from "./redis.js";
+import { refundProjectAnalysisCredits } from "./credits.js";
 import { markProjectFailed } from "./progress.js";
 import { startProjectWatchdog } from "./watchdog.js";
 
@@ -55,9 +56,14 @@ const fastWorker = new Worker(
       case "transcribe":
         await processTranscribeJob(job.data as TranscribeJobPayload);
         break;
-      case "analyze":
-        await processAnalyzeJob(job.data as AnalyzeJobPayload);
+      case "analyze": {
+        const maxAttempts = job.opts?.attempts ?? 1;
+        const isFinalAttempt = job.attemptsMade + 1 >= maxAttempts;
+        await processAnalyzeJob(job.data as AnalyzeJobPayload, {
+          isFinalAttempt,
+        });
         break;
+      }
       case "remix":
         await processRemixJob(job.data as RemixJobPayload);
         break;
@@ -109,7 +115,15 @@ async function reconcileFailedJob(
   jobName: string | undefined,
   jobData: unknown,
   err: Error,
+  attemptsMade?: number,
+  maxAttempts?: number,
 ): Promise<void> {
+  const effectiveMax = maxAttempts ?? 1;
+  const effectiveMade = attemptsMade ?? effectiveMax;
+  if (effectiveMade < effectiveMax) {
+    // Automatic retry pending — do not mark failed or refund yet.
+    return;
+  }
   const expectedStatus =
     jobName === "ingest"
       ? "ingesting"
@@ -129,6 +143,9 @@ async function reconcileFailedJob(
     if (res.rows[0]?.status === expectedStatus) {
       await markProjectFailed(projectId, err.message);
     }
+    if (jobName === "analyze") {
+      await refundProjectAnalysisCredits(projectId);
+    }
   } catch (reconcileErr) {
     console.warn(
       `[worker] failed to reconcile project ${projectId} after job failure:`,
@@ -145,7 +162,13 @@ fastWorker.on("error", (err) => {
 });
 fastWorker.on("failed", (job, err) => {
   console.error(`[media-fast] failed ${job?.name} (${job?.id}):`, err.message);
-  void reconcileFailedJob(job?.name, job?.data, err);
+  void reconcileFailedJob(
+    job?.name,
+    job?.data,
+    err,
+    job?.attemptsMade,
+    job?.opts?.attempts,
+  );
 });
 
 renderWorker.on("completed", (job) => {

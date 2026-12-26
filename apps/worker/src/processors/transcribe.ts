@@ -9,7 +9,10 @@ import {
   type WordToken,
 } from "@clipstack/shared";
 import { downloadObjectToFile } from "@clipstack/shared/storage";
-import { checkProjectCreditBalanceBeforeAnalysis } from "../credits.js";
+import {
+  checkProjectCreditBalanceBeforeAnalysis,
+  requirePositiveDurationSec,
+} from "../credits.js";
 import { ensureWorkerSchema, pool } from "../db.js";
 import { runFfmpeg, runFfprobe } from "../ffmpeg.js";
 import {
@@ -195,8 +198,11 @@ export async function processTranscribeJob(
       throw new Error(`Project audio missing for project ${projectId}`);
     }
 
-    const durationSec = Number.parseFloat(project.duration_sec ?? "0") || 0;
-    await checkProjectCreditBalanceBeforeAnalysis(projectId, durationSec || 60);
+    const durationSec = requirePositiveDurationSec(
+      project.duration_sec,
+      `project ${projectId}`,
+    );
+    await checkProjectCreditBalanceBeforeAnalysis(projectId, durationSec);
     await progress.emit(15, "Downloading audio track...");
     progress.startHeartbeat();
     let language = "en";

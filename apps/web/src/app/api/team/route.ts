@@ -53,7 +53,7 @@ export async function GET(request: Request) {
                   u.email,
                   tm.role,
                   tm.monthly_credit_cap,
-                  COALESCE(SUM(CASE WHEN cl.amount < 0 THEN -cl.amount ELSE 0 END), 0)::text AS used_credits_this_month,
+                  COALESCE(SUM(CASE WHEN cl.amount < 0 OR cl.reason = 'analysis_refund' THEN -cl.amount ELSE 0 END), 0)::text AS used_credits_this_month,
                   tm.created_at
            FROM team_members tm
            JOIN users u ON u.id = tm.user_id

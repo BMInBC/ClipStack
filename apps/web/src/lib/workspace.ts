@@ -151,13 +151,13 @@ export async function getUserPlanAndCreditSummary(
   if (team) {
     const [poolUsageRes, memberUsageRes] = await Promise.all([
       pool.query<{ used: string }>(
-        `SELECT COALESCE(SUM(CASE WHEN amount < 0 THEN -amount ELSE 0 END), 0)::text AS used
+        `SELECT GREATEST(0, COALESCE(SUM(CASE WHEN amount < 0 OR reason = 'analysis_refund' THEN -amount ELSE 0 END), 0))::text AS used
          FROM credit_ledger
          WHERE team_id = $1 AND period_key = $2`,
         [team.id, periodKey],
       ),
       pool.query<{ used: string }>(
-        `SELECT COALESCE(SUM(CASE WHEN amount < 0 THEN -amount ELSE 0 END), 0)::text AS used
+        `SELECT GREATEST(0, COALESCE(SUM(CASE WHEN amount < 0 OR reason = 'analysis_refund' THEN -amount ELSE 0 END), 0))::text AS used
          FROM credit_ledger
          WHERE team_id = $1 AND user_id = $2 AND period_key = $3`,
         [team.id, userId, periodKey],
@@ -167,7 +167,7 @@ export async function getUserPlanAndCreditSummary(
     memberUsedThisMonth = Number.parseInt(memberUsageRes.rows[0]?.used ?? "0", 10) || 0;
   } else {
     const usageRes = await pool.query<{ used: string }>(
-      `SELECT COALESCE(SUM(CASE WHEN amount < 0 THEN -amount ELSE 0 END), 0)::text AS used
+      `SELECT GREATEST(0, COALESCE(SUM(CASE WHEN amount < 0 OR reason = 'analysis_refund' THEN -amount ELSE 0 END), 0))::text AS used
        FROM credit_ledger
        WHERE user_id = $1 AND team_id IS NULL AND period_key = $2`,
       [userId, periodKey],
