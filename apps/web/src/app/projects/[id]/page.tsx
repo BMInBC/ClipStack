@@ -372,6 +372,16 @@ export default function ProjectStudioPage() {
   >(null);
   const [reprocessError, setReprocessError] = useState<string | null>(null);
   const [videoError, setVideoError] = useState(false);
+  const videoRetryCountRef = useRef(0);
+  const videoRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (videoRetryTimerRef.current) {
+        clearTimeout(videoRetryTimerRef.current);
+      }
+    };
+  }, []);
 
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [clipsViewMode, setClipsViewMode] = useState<ClipsViewMode>("list");
@@ -873,6 +883,28 @@ export default function ProjectStudioPage() {
     Boolean(activeClip.preview_url)
       ? "rendered"
       : "proxy";
+
+  const handleProxyVideoError = useCallback(
+    (deck: 0 | 1) => {
+      if (effectivePlayerMode !== "proxy" || activeDeckRef.current !== deck) {
+        return;
+      }
+      // Transient blips or expired presigned R2 URLs should auto-recover silently
+      // by refreshing the signed URL before alarming the user with a rebuild banner.
+      if (videoRetryCountRef.current < 2) {
+        videoRetryCountRef.current += 1;
+        if (videoRetryTimerRef.current) {
+          clearTimeout(videoRetryTimerRef.current);
+        }
+        videoRetryTimerRef.current = setTimeout(() => {
+          void loadProject();
+        }, 1200 * videoRetryCountRef.current);
+        return;
+      }
+      setVideoError(true);
+    },
+    [effectivePlayerMode, loadProject],
+  );
 
   const videoSrc =
     effectivePlayerMode === "rendered" && activeClip?.preview_url
@@ -3092,15 +3124,12 @@ export default function ProjectStudioPage() {
                           }
                           onCanPlay={() => {
                             setPrimaryReady(true);
-                          }}
-                          onError={() => {
-                            if (
-                              effectivePlayerMode === "proxy" &&
-                              activeDeckRef.current === 0
-                            ) {
-                              setVideoError(true);
+                            if (activeDeckRef.current === 0) {
+                              videoRetryCountRef.current = 0;
+                              setVideoError(false);
                             }
                           }}
+                          onError={() => handleProxyVideoError(0)}
                           onLoadedMetadata={(e) => {
                             const v = e.currentTarget;
                             if (effectivePlayerMode === "rendered") {
@@ -3220,14 +3249,13 @@ export default function ProjectStudioPage() {
                               if (e.currentTarget !== getActiveVideo()) return;
                               setIsPlaying(false);
                             }}
-                            onError={() => {
-                              if (
-                                effectivePlayerMode === "proxy" &&
-                                activeDeckRef.current === 1
-                              ) {
-                                setVideoError(true);
+                            onCanPlay={() => {
+                              if (activeDeckRef.current === 1) {
+                                videoRetryCountRef.current = 0;
+                                setVideoError(false);
                               }
                             }}
+                            onError={() => handleProxyVideoError(1)}
                             className={`absolute inset-0 h-full w-full object-contain ${
                               activeDeck === 1
                                 ? "z-[1] opacity-100"

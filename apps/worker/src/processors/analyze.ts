@@ -1832,9 +1832,10 @@ Rules:
             }`;
 
             const candidatesText = allCandidates
+              .slice(0, 24)
               .map(
                 (c, idx) =>
-                  `[${idx}] "${c.title}" (${c.start_sec.toFixed(1)}-${c.end_sec.toFixed(1)}): ${c.hook_reason}`,
+                  `[${idx}] "${c.title.slice(0, 90)}" (${c.start_sec.toFixed(1)}-${c.end_sec.toFixed(1)}): ${c.hook_reason.slice(0, 140)}`,
               )
               .join("\n");
 
@@ -1935,9 +1936,10 @@ Rules:
 - You MUST use exact start_sec and end_sec ranges from the Extracted Moments list below.`;
 
             const momentsListText = allRemixMoments
+              .slice(0, 18)
               .map(
                 (m, i) =>
-                  `[${i + 1}] (${m.start_sec.toFixed(2)} - ${m.end_sec.toFixed(2)}) ${m.label}: ${m.quote_summary}${m.excerpt ? `\n    Excerpt: "${m.excerpt}"` : ""}`,
+                  `[${i + 1}] (${m.start_sec.toFixed(2)} - ${m.end_sec.toFixed(2)}) ${m.label.slice(0, 80)}: ${m.quote_summary.slice(0, 140)}${m.excerpt ? `\n    Excerpt: "${m.excerpt.slice(0, 180)}"` : ""}`,
               )
               .join("\n");
 

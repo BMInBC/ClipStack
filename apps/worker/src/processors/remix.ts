@@ -112,7 +112,11 @@ export async function processRemixJob(payload: RemixJobPayload): Promise<void> {
         maxRetries: 0,
       });
       const model = process.env.GROQ_LLM_MODEL || "openai/gpt-oss-120b";
-      const chunks = splitTranscriptIntoChunks(words, 11500);
+      const maxChunkChars = Math.max(
+        4000,
+        Number.parseInt(process.env.GROQ_MAX_CHUNK_CHARS || "7500", 10) || 7500,
+      );
+      const chunks = splitTranscriptIntoChunks(words, maxChunkChars);
 
       const sharedClipRules = `Rules:
 - ${buildModeInstructions(mode)}
@@ -204,25 +208,42 @@ Rules:
           excerpt?: string;
         }> = [];
 
-        for (let idx = 0; idx < chunks.length; idx++) {
+        const splitTextInHalf = (text: string): [string, string] | null => {
+          const lines = text.split("\n").filter((l) => l.trim().length > 0);
+          if (lines.length < 2) return null;
+          const mid = Math.ceil(lines.length / 2);
+          return [lines.slice(0, mid).join("\n"), lines.slice(mid).join("\n")];
+        };
+
+        const runRemixChunk = async (
+          sectionText: string,
+          sectionLabel: string,
+          allowSplit: boolean,
+        ): Promise<typeof allMoments> => {
           const chunkUserPrompt = `Project Title: ${project.title}
-Section ${idx + 1} of ${chunks.length}
+Section ${sectionLabel}
 Creator Remix Prompt: ${prompt}
 
 Timestamped Transcript Section:
-${chunks[idx]!}`;
+${sectionText}`;
 
-          const chunkContent = await createGroqCompletionWithRetry(groq, {
-            model,
-            temperature: 0.35,
-            systemPrompt: mapSystemPrompt,
-            userPrompt: chunkUserPrompt,
-          });
-          const parsedChunk = momentMapSchema.parse(
-            extractJsonObject(chunkContent),
-          );
-          for (const m of parsedChunk.moments) {
-            if (m.end_sec - m.start_sec >= 6.0) {
+          try {
+            const chunkContent = await createGroqCompletionWithRetry(groq, {
+              model,
+              temperature: 0.35,
+              systemPrompt: mapSystemPrompt,
+              userPrompt: chunkUserPrompt,
+            });
+            const raw = extractJsonObject(chunkContent) as { moments?: unknown };
+            const rawList = Array.isArray(raw?.moments) ? raw.moments : [];
+            const collected: typeof allMoments = [];
+            for (const entry of rawList) {
+              const parsed = momentMapSchema.shape.moments
+                .removeDefault()
+                .element.safeParse(entry);
+              if (!parsed.success) continue;
+              const m = parsed.data;
+              if (m.end_sec - m.start_sec < 6.0) continue;
               const snappedMoment = buildSnappedMomentExcerpt(
                 words,
                 m.start_sec,
@@ -234,7 +255,7 @@ ${chunks[idx]!}`;
                 },
               );
               if (snappedMoment.endSec - snappedMoment.startSec >= 6.0) {
-                allMoments.push({
+                collected.push({
                   ...m,
                   start_sec: snappedMoment.startSec,
                   end_sec: snappedMoment.endSec,
@@ -242,7 +263,42 @@ ${chunks[idx]!}`;
                 });
               }
             }
+            return collected;
+          } catch (chunkErr) {
+            if (allowSplit) {
+              const halves = splitTextInHalf(sectionText);
+              if (halves) {
+                console.warn(
+                  `[worker:remix] Section ${sectionLabel} failed (${chunkErr instanceof Error ? chunkErr.message : String(chunkErr)}); retrying as two halves...`,
+                );
+                const first = await runRemixChunk(
+                  halves[0],
+                  `${sectionLabel} (part a)`,
+                  false,
+                );
+                const second = await runRemixChunk(
+                  halves[1],
+                  `${sectionLabel} (part b)`,
+                  false,
+                );
+                return [...first, ...second];
+              }
+            }
+            console.warn(
+              `[worker:remix] Section ${sectionLabel} skipped:`,
+              chunkErr instanceof Error ? chunkErr.message : String(chunkErr),
+            );
+            return [];
           }
+        };
+
+        for (let idx = 0; idx < chunks.length; idx++) {
+          const found = await runRemixChunk(
+            chunks[idx]!,
+            `${idx + 1} of ${chunks.length}`,
+            true,
+          );
+          allMoments.push(...found);
         }
 
         if (allMoments.length === 0) {
@@ -271,9 +327,10 @@ ${sharedClipRules}
 - You MUST use exact start_sec and end_sec ranges from the Extracted Moments list below (do not invent or modify timestamps).`;
 
         const momentsListText = allMoments
+          .slice(0, 18)
           .map(
             (m, i) =>
-              `[${i + 1}] (${m.start_sec.toFixed(2)} - ${m.end_sec.toFixed(2)}) ${m.label}: ${m.quote_summary}${m.excerpt ? `\n    Excerpt: "${m.excerpt}"` : ""}`,
+              `[${i + 1}] (${m.start_sec.toFixed(2)} - ${m.end_sec.toFixed(2)}) ${m.label.slice(0, 80)}: ${m.quote_summary.slice(0, 140)}${m.excerpt ? `\n    Excerpt: "${m.excerpt.slice(0, 180)}"` : ""}`,
           )
           .join("\n");
 
@@ -429,11 +486,16 @@ ${momentsListText}`;
       timestamp: new Date().toISOString(),
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const raw = err instanceof Error ? err.message : String(err);
+    const friendly = /413|request too large|\btpm\b/i.test(raw)
+      ? "That section was too large for the AI model. Please try a shorter remix prompt."
+      : /429|rate[_ ]?limit/i.test(raw)
+        ? "Our AI service is momentarily busy. Please wait a few seconds and try again."
+        : raw.slice(0, 500);
     await publishProjectEvent({
       type: "project.remix_failed",
       projectId,
-      errorMessage: message.slice(0, 500),
+      errorMessage: friendly,
       timestamp: new Date().toISOString(),
     });
     throw err;

@@ -69,3 +69,38 @@ export async function publishProjectEvent(event: ProjectSseEvent): Promise<void>
     if (timer) clearTimeout(timer);
   }
 }
+
+/**
+ * Enqueue a downstream pipeline job with a timeout and retry so a brief Redis
+ * hiccup never leaves a project stranded between stages.
+ */
+export async function addMediaFastJobSafe(
+  name: string,
+  data: Record<string, unknown>,
+  opts?: { attempts?: number },
+): Promise<void> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        mediaFastQueue.add(name, data, opts),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`Queueing ${name} timed out after 15s`)),
+            15_000,
+          );
+        }),
+      ]);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 3) {
+        await new Promise((r) => setTimeout(r, 1000 * attempt));
+      }
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  throw lastErr;
+}

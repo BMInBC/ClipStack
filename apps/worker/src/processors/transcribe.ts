@@ -17,7 +17,7 @@ import {
   markProjectFailed,
   reportStageProgress,
 } from "../progress.js";
-import { mediaFastQueue } from "../redis.js";
+import { addMediaFastJobSafe } from "../redis.js";
 
 const MAX_WHISPER_FILE_BYTES = 24 * 1024 * 1024; // 24 MiB safety margin under Groq's 25 MB limit
 const AUDIO_CHUNK_SECONDS = 600; // 10-minute chunks keep long recordings reliable and fast
@@ -290,7 +290,7 @@ export async function processTranscribeJob(
 
         let nextIdx = 0;
         let completed = 0;
-        const concurrency = Math.min(3, chunkPaths.length);
+        const concurrency = Math.min(2, chunkPaths.length);
         const runWorker = async () => {
           while (nextIdx < chunkPaths.length) {
             const idx = nextIdx;
@@ -368,7 +368,7 @@ export async function processTranscribeJob(
       "Preparing highlight detection...",
     );
 
-    await mediaFastQueue.add("analyze", { projectId });
+    await addMediaFastJobSafe("analyze", { projectId });
   } catch (err) {
     progress.stop();
     const message = err instanceof Error ? err.message : String(err);

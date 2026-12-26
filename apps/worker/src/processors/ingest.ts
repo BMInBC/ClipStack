@@ -14,7 +14,7 @@ import {
   markProjectFailed,
   reportStageProgress,
 } from "../progress.js";
-import { mediaFastQueue } from "../redis.js";
+import { addMediaFastJobSafe } from "../redis.js";
 
 const MAX_DURATION_SEC = Number.parseInt(
   process.env.MAX_VIDEO_DURATION_SEC || "10800",
@@ -201,7 +201,13 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
           },
         });
 
-      await Promise.all([encodeProxy(), extractAndUploadAudio()]);
+      const settled = await Promise.allSettled([encodeProxy(), extractAndUploadAudio()]);
+      const firstRejected = settled.find(
+        (r): r is PromiseRejectedResult => r.status === "rejected",
+      );
+      if (firstRejected) {
+        throw firstRejected.reason;
+      }
 
       // Verify the preview video is complete before saving it (never ship a broken file)
       const proxyProbe = await runFfprobe(proxyPath, PROBE_TIMEOUT_MS);
@@ -290,14 +296,14 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
       "Starting speech transcription...",
     );
 
-    await mediaFastQueue.add("transcribe", { projectId });
+    await addMediaFastJobSafe("transcribe", { projectId });
 
     // Compute lightweight preview speaker tracking in the background so it never
     // blocks transcription or clip finding (exports compute their own tracking).
     if (probe.width / Math.max(1, probe.height) > 0.62) {
-      await mediaFastQueue
-        .add("track_faces", { projectId }, { attempts: 1 })
-        .catch(() => {});
+      await addMediaFastJobSafe("track_faces", { projectId }, { attempts: 1 }).catch(
+        () => {},
+      );
     }
   } catch (err) {
     progress.stop();

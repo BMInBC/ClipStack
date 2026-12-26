@@ -119,16 +119,30 @@ export async function POST(request: Request) {
     );
 
     const partSize = choosePartSizeBytes(sizeBytes);
-    const uploadId = await initMultipartUpload(key, mimeType);
-    const totalParts = Math.max(1, Math.ceil(sizeBytes / partSize));
-
-    const parts = await Promise.all(
-      Array.from({ length: totalParts }, async (_, idx) => {
-        const partNumber = idx + 1;
-        const url = await getPresignedUploadPartUrl(key, uploadId, partNumber);
-        return { partNumber, url };
-      }),
-    );
+    let uploadId: string;
+    let parts: Array<{ partNumber: number; url: string }>;
+    try {
+      uploadId = await initMultipartUpload(key, mimeType);
+      const totalParts = Math.max(1, Math.ceil(sizeBytes / partSize));
+      parts = await Promise.all(
+        Array.from({ length: totalParts }, async (_, idx) => {
+          const partNumber = idx + 1;
+          // 6-hour expiry so large multi-hour videos never fail mid-upload on slow connections
+          const url = await getPresignedUploadPartUrl(
+            key,
+            uploadId,
+            partNumber,
+            6 * 3600,
+          );
+          return { partNumber, url };
+        }),
+      );
+    } catch (storageErr) {
+      await pool
+        .query("DELETE FROM projects WHERE id = $1", [projectId])
+        .catch(() => {});
+      throw storageErr;
+    }
 
     return NextResponse.json({
       projectId,

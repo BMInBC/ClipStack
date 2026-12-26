@@ -144,6 +144,8 @@ async function uploadPartWithRetry(
       const etag = await new Promise<string>((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         xhr.open("PUT", url, true);
+        // Prevent half-open sockets from hanging forever with no retry
+        xhr.timeout = 180_000;
         xhr.upload.onprogress = (ev) => {
           if (ev.lengthComputable) {
             onProgress(ev.loaded);
@@ -161,6 +163,7 @@ async function uploadPartWithRetry(
           }
         };
         xhr.onerror = () => reject(new Error("Network error during chunk upload"));
+        xhr.ontimeout = () => reject(new Error("Chunk upload timed out"));
         xhr.send(blob);
       });
       return etag;
