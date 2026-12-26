@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
   type AnalyzeJobPayload,
   buildProjectEditTimeline,
+  type ClipCategory,
   type ClipEditData,
   type ClipSegment,
   type ClipViralityScore,
@@ -939,6 +940,8 @@ export function snapSegmentsToWordBoundaries(
 
 function describeLens(lens: ProjectLens, customPrompt: string | null): string {
   switch (lens) {
+    case "auto":
+      return "Find the best standalone moments across the whole video — sharp hooks, actionable advice, contrarian views, memorable stories, and strong answers.";
     case "best_hook":
       return "Focus on the sharpest opening hooks, curiosity gaps, and high-retention story beats.";
     case "contrarian_take":
@@ -1312,6 +1315,7 @@ export interface ClipInsertRow {
   end_sec: number;
   segments: ClipSegment[];
   edit_data: ClipEditData;
+  category?: ClipCategory | null;
 }
 
 /**
@@ -1337,8 +1341,8 @@ export async function replaceDraftClipsTransactionally(
     }
     for (const clip of newClips) {
       await client.query(
-        `INSERT INTO clips (project_id, title, hook_reason, start_sec, end_sec, segments, layout_mode, crop_config, caption_preset, edit_data, status)
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'crop_9_16', '{"xOffsetRatio": 0.5, "autoTrack": true}'::jsonb, 'karaoke_lime', $7::jsonb, 'draft')`,
+        `INSERT INTO clips (project_id, title, hook_reason, start_sec, end_sec, segments, layout_mode, crop_config, caption_preset, edit_data, status, category)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'crop_9_16', '{"xOffsetRatio": 0.5, "autoTrack": true}'::jsonb, 'karaoke_lime', $7::jsonb, 'draft', $8)`,
         [
           projectId,
           clip.title,
@@ -1347,6 +1351,7 @@ export async function replaceDraftClipsTransactionally(
           clip.end_sec,
           JSON.stringify(clip.segments),
           JSON.stringify(clip.edit_data),
+          clip.category ?? null,
         ],
       );
     }
@@ -1594,6 +1599,7 @@ export async function processAnalyzeJob(
           },
         ];
         const hookReason = (clip.judgeReason || clip.why || "Selected clip.").slice(0, 500);
+        const category = clip.category ?? null;
         const clipScore: ClipViralityScore = {
           value: clip.editorialScore,
           hook: Number((clip.hook * 2).toFixed(1)),
@@ -1614,7 +1620,11 @@ export async function processAnalyzeJob(
           },
         });
         const editData = normalizeClipEditData({
-          raw: { score: clipScore, platform_fit: platformFit },
+          raw: {
+            score: clipScore,
+            platform_fit: platformFit,
+            ...(category ? { category, category_reason: hookReason } : {}),
+          },
           startSec: clip.startSec,
           endSec: clip.endSec,
           segments: singleSegment,
@@ -1631,6 +1641,7 @@ export async function processAnalyzeJob(
           end_sec: clip.endSec,
           segments: singleSegment,
           edit_data: editData,
+          category,
         });
       }
 
@@ -1688,9 +1699,15 @@ export async function processAnalyzeJob(
         readyLabel = "no clips found";
       } else if (v2.partial && v2.coverage.length > 0) {
         const foundCount = v2.coverage.filter((c) => c.status === "found").length;
-        readyLabel = `Partial · ${foundCount}/${v2.coverage.length} topics found (${failedChunks.length} section failed)`;
+        readyLabel =
+          failedChunks.length > 0
+            ? `Partial · ${foundCount}/${v2.coverage.length} topics found (${failedChunks.length} section${failedChunks.length === 1 ? "" : "s"} failed)`
+            : `Partial · ${foundCount}/${v2.coverage.length} topics found (some review steps failed)`;
       } else if (v2.partial) {
-        readyLabel = `Partial · ${failedChunks.length} section(s) couldn't be analyzed`;
+        readyLabel =
+          failedChunks.length > 0
+            ? `Partial · ${failedChunks.length} section${failedChunks.length === 1 ? "" : "s"} couldn't be analyzed`
+            : "Partial · some review steps couldn't finish";
       } else if (v2.coverage.length > 0) {
         const foundCount = v2.coverage.filter((c) => c.status === "found").length;
         readyLabel =

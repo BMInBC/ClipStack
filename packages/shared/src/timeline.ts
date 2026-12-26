@@ -8,7 +8,13 @@ import {
   type CutTransitionSetting,
   normalizeCutTransitions,
 } from "./transition-review.js";
-import type { ClipSegment, LayoutMode, WordToken } from "./types.js";
+import {
+  CLIP_CATEGORIES,
+  type ClipCategory,
+  type ClipSegment,
+  type LayoutMode,
+  type WordToken,
+} from "./types.js";
 
 export interface NormalizedCropBox {
   x: number;
@@ -95,6 +101,8 @@ export interface ClipEditData {
   overlays: TimelineOverlay[];
   audio: TimelineAudioSettings;
   transitions?: CutTransitionSetting[];
+  category?: ClipCategory | null;
+  category_reason?: string | null;
   score: ClipViralityScore | null;
   platform_fit?: ClipPlatformFit | null;
   packaging: ClipPackagingData | null;
@@ -123,6 +131,8 @@ export interface TimelineClip {
   overlays: TimelineOverlay[];
   audio: TimelineAudioSettings;
   transitions?: CutTransitionSetting[];
+  category?: ClipCategory | null;
+  category_reason?: string | null;
   score: ClipViralityScore | null;
   platform_fit?: ClipPlatformFit | null;
   packaging: ClipPackagingData | null;
@@ -261,6 +271,16 @@ export function normalizeClipEditData(input: {
       ? rawLayout
       : "crop_9_16";
 
+  const validCategory =
+    typeof raw.category === "string" &&
+    (CLIP_CATEGORIES as readonly string[]).includes(raw.category)
+      ? (raw.category as ClipCategory)
+      : null;
+  const validCategoryReason =
+    typeof raw.category_reason === "string" && raw.category_reason.trim().length > 0
+      ? raw.category_reason.trim().slice(0, 500)
+      : null;
+
   return {
     source_range: {
       start_ms: minStartMs,
@@ -304,6 +324,8 @@ export function normalizeClipEditData(input: {
         typeof raw.audio?.fade_out_ms === "number" ? raw.audio.fade_out_ms : 20,
     },
     transitions: normalizeCutTransitions(raw.transitions, segList.length),
+    ...(validCategory ? { category: validCategory } : {}),
+    ...(validCategoryReason ? { category_reason: validCategoryReason } : {}),
     score: raw.score ?? null,
     platform_fit: raw.platform_fit ?? null,
     packaging: raw.packaging ?? null,
@@ -410,6 +432,8 @@ export function buildProjectEditTimeline(input: {
       overlays: edit.overlays,
       audio: edit.audio,
       transitions: edit.transitions,
+      ...(edit.category ? { category: edit.category } : {}),
+      ...(edit.category_reason ? { category_reason: edit.category_reason } : {}),
       score: edit.score,
       platform_fit: edit.platform_fit ?? null,
       packaging: edit.packaging,

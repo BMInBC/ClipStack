@@ -230,6 +230,18 @@ export function computePlatformFit(input: {
     };
   }
 
+  if (raw && isTargetPlatform(raw.best_platform)) {
+    const reason =
+      typeof raw.reason === "string" && raw.reason.trim().length > 0
+        ? raw.reason.trim().slice(0, 240)
+        : buildFallbackReason(raw.best_platform, durationSec, segmentCount);
+    return {
+      best_platform: raw.best_platform,
+      scores: heuristicScores,
+      reason,
+    };
+  }
+
   const best = pickBestPlatform(heuristicScores);
   return {
     best_platform: best,

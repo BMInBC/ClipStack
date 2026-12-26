@@ -1,5 +1,5 @@
 import type { TargetPlatform } from "./platforms.js";
-import type { ClipSegment, WordToken } from "./types.js";
+import type { ClipCategory, ClipSegment, WordToken } from "./types.js";
 
 export interface SentenceUnit {
   /** Stable sentence identifier sent to the LLM, e.g. "S0001". */
@@ -43,6 +43,13 @@ export interface PipelineChunkRecord {
   error?: string;
 }
 
+export interface VideoProfile {
+  videoType: string;
+  speakers: string[];
+  mainTopics: string[];
+  summary: string;
+}
+
 export interface ExtractedCandidate {
   id: string;
   startId: string;
@@ -52,6 +59,7 @@ export interface ExtractedCandidate {
   startSec: number;
   endSec: number;
   topicIds: string[];
+  category?: ClipCategory;
   title: string;
   why: string;
   openingQuote: string;
@@ -179,7 +187,7 @@ export function chunkSentenceUnits(
 ): SentenceUnit[][] {
   if (sentences.length === 0) return [];
   const maxChars = Math.max(1500, opts?.maxChars ?? 7500);
-  const overlapSec = Math.max(0, opts?.overlapSec ?? 90);
+  const overlapSec = Math.max(0, opts?.overlapSec ?? 120);
 
   const lineLens = sentences.map(
     (s) =>
@@ -384,6 +392,128 @@ export function computeEditorialScoreFromRubric(scores: {
     clamp5(scores.payoff) +
     clamp5(scores.relevance);
   return Math.round((sum / 20) * 100);
+}
+
+/**
+ * Normalizes a free-text clip category into one of the five supported auto-lens
+ * categories (`hook`, `advice`, `contrarian`, `story`, `answer`).
+ */
+export function normalizeClipCategory(
+  raw: string | null | undefined,
+): ClipCategory | undefined {
+  const low = (raw ?? "").trim().toLowerCase().replace(/[_-]+/g, " ");
+  if (!low) return undefined;
+  if (/\b(hook|hooks|best hook|opener|opening)\b/.test(low)) return "hook";
+  if (/\b(advice|tip|tips|actionable|how to|tutorial|framework|lesson|guide)\b/.test(low)) {
+    return "advice";
+  }
+  if (/\b(contrarian|hot take|myth|unpopular|counter|debate|opinion)\b/.test(low)) {
+    return "contrarian";
+  }
+  if (/\b(story|stories|anecdote|personal|journey|narrative|experience)\b/.test(low)) {
+    return "story";
+  }
+  if (/\b(answer|answers|q&a|qa|response|explanation|insight)\b/.test(low)) {
+    return "answer";
+  }
+  return undefined;
+}
+
+function candidatesOverlap(
+  a: { startSec: number; endSec: number },
+  b: { startSec: number; endSec: number },
+): boolean {
+  const inter = Math.max(
+    0,
+    Math.min(a.endSec, b.endSec) - Math.max(a.startSec, b.startSec),
+  );
+  if (inter <= 0) return false;
+  const union = Math.max(a.endSec, b.endSec) - Math.min(a.startSec, b.startSec);
+  const minDur = Math.min(a.endSec - a.startSec, b.endSec - b.startSec);
+  const iou = union > 0 ? inter / union : 0;
+  const containment = minDur > 0 ? inter / minDur : 0;
+  return iou > 0.5 || containment >= 0.78;
+}
+
+/**
+ * Selects passing candidates for the `auto` lens with no minimum count:
+ * 1) Keeps ONLY candidates with verdict !== "reject" (returns [] if none pass).
+ * 2) Removes post-judge overlapping duplicates (keeping the higher-scoring one).
+ * 3) Favours variety: picks the top non-overlapping clip from each distinct
+ *    category first, then fills remaining slots prioritizing least-represented
+ *    categories while breaking ties by editorial score, payoff, and start time.
+ */
+export function selectAutoClipsWithVariety(params: {
+  judged: JudgedCandidate[];
+  maxTotal: number;
+}): JudgedCandidate[] {
+  const { judged, maxTotal } = params;
+  if (maxTotal <= 0) return [];
+
+  const passing = judged
+    .filter((c) => c.verdict !== "reject")
+    .sort(
+      (a, b) =>
+        b.editorialScore - a.editorialScore ||
+        b.payoff - a.payoff ||
+        a.startSec - b.startSec,
+    );
+
+  if (passing.length === 0) return [];
+
+  const selected: JudgedCandidate[] = [];
+  const selectedIds = new Set<string>();
+  const categoryCounts = new Map<string, number>();
+
+  const catKey = (c: JudgedCandidate) => c.category ?? "uncategorized";
+  const canPick = (c: JudgedCandidate) =>
+    !selectedIds.has(c.id) && !selected.some((s) => candidatesOverlap(s, c));
+
+  // Pass 1: one top non-overlapping clip per distinct category (ordered by best score)
+  const categoriesByBestScore: string[] = [];
+  const seenCategories = new Set<string>();
+  for (const cand of passing) {
+    const key = catKey(cand);
+    if (!seenCategories.has(key)) {
+      seenCategories.add(key);
+      categoriesByBestScore.push(key);
+    }
+  }
+
+  for (const key of categoriesByBestScore) {
+    if (selected.length >= maxTotal) break;
+    const best = passing.find((c) => catKey(c) === key && canPick(c));
+    if (!best) continue;
+    selected.push(best);
+    selectedIds.add(best.id);
+    categoryCounts.set(key, (categoryCounts.get(key) ?? 0) + 1);
+  }
+
+  // Pass 2: fill remaining slots favouring least-represented categories first
+  while (selected.length < maxTotal) {
+    const remaining = passing.filter(canPick);
+    if (remaining.length === 0) break;
+
+    remaining.sort((a, b) => {
+      const ca = categoryCounts.get(catKey(a)) ?? 0;
+      const cb = categoryCounts.get(catKey(b)) ?? 0;
+      return (
+        ca - cb ||
+        b.editorialScore - a.editorialScore ||
+        b.payoff - a.payoff ||
+        a.startSec - b.startSec
+      );
+    });
+
+    const pick = remaining[0]!;
+    const key = catKey(pick);
+    selected.push(pick);
+    selectedIds.add(pick.id);
+    categoryCounts.set(key, (categoryCounts.get(key) ?? 0) + 1);
+  }
+
+  selected.sort((a, b) => a.startSec - b.startSec);
+  return selected;
 }
 
 /**

@@ -1,16 +1,24 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  buildProjectEditTimeline,
   buildSentenceUnits,
   chunkSentenceUnits,
   computeEditorialScoreFromRubric,
   dedupeOverlappingCandidates,
+  linkImportSchema,
+  normalizeClipCategory,
+  normalizeClipEditData,
   parseTopicsFallback,
+  projectLensSchema,
   resolveSentenceRangeToClipTimes,
+  selectAutoClipsWithVariety,
   selectClipsWithTopicCoverage,
   sliceAndRebaseWordsForSegments,
+  uploadInitSchema,
   validateLabeledRemixSelection,
   validateRemixSelection,
+  youtubeImportSchema,
   type JudgedCandidate,
   type WordToken,
 } from "../src/index.js";
@@ -370,6 +378,132 @@ describe("Clipping Pipeline v2 helpers", () => {
     assert.equal(rebased[0]!.s, 0);
     assert.ok(rebased[3]!.s >= rebased[2]!.e);
     assert.ok(rebased[3]!.s > 0);
+  });
+
+  it("defaults new project schemas to auto lens while accepting all existing lenses", () => {
+    assert.equal(projectLensSchema.parse("auto"), "auto");
+    assert.equal(projectLensSchema.parse("actionable_tip"), "actionable_tip");
+    assert.equal(projectLensSchema.parse("best_hook"), "best_hook");
+    assert.equal(projectLensSchema.parse("contrarian_take"), "contrarian_take");
+    assert.equal(projectLensSchema.parse("custom_prompt"), "custom_prompt");
+
+    const upload = uploadInitSchema.parse({
+      filename: "talk.mp4",
+      mimeType: "video/mp4",
+      sizeBytes: 1024,
+      rightsConfirmed: true,
+    });
+    assert.equal(upload.lens, "auto");
+
+    const link = linkImportSchema.parse({
+      url: "https://example.com/video.mp4",
+      rightsConfirmed: true,
+    });
+    assert.equal(link.lens, "auto");
+
+    const yt = youtubeImportSchema.parse({
+      url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    });
+    assert.equal(yt.lens, "auto");
+  });
+
+  it("normalizes clip categories and preserves category/category_reason in edit data and timeline", () => {
+    assert.equal(normalizeClipCategory("hook"), "hook");
+    assert.equal(normalizeClipCategory("best_hook"), "hook");
+    assert.equal(normalizeClipCategory("actionable_tip"), "advice");
+    assert.equal(normalizeClipCategory("contrarian view"), "contrarian");
+    assert.equal(normalizeClipCategory("anecdote"), "story");
+    assert.equal(normalizeClipCategory("strong answer"), "answer");
+    assert.equal(normalizeClipCategory("random_label"), undefined);
+
+    const editData = normalizeClipEditData({
+      raw: {
+        category: "contrarian",
+        category_reason: "Challenges conventional advice with evidence.",
+      },
+      startSec: 5,
+      endSec: 35,
+    });
+    assert.equal(editData.category, "contrarian");
+    assert.equal(
+      editData.category_reason,
+      "Challenges conventional advice with evidence.",
+    );
+
+    const timeline = buildProjectEditTimeline({
+      source: { original: "raw.mp4", proxy: "proxy.mp4", fps: 30, durationSec: 120, width: 1920, height: 1080 },
+      clips: [
+        {
+          id: "c1",
+          title: "Bold Take",
+          start_sec: 5,
+          end_sec: 35,
+          layout_mode: "crop_9_16",
+          caption_preset: "karaoke_lime",
+          edit_data: editData,
+        },
+      ],
+    });
+    assert.equal(timeline.clips[0]!.category, "contrarian");
+    assert.equal(
+      timeline.clips[0]!.category_reason,
+      "Challenges conventional advice with evidence.",
+    );
+  });
+
+  it("selects auto-lens clips favouring category variety, removing overlaps, and with no minimum count", () => {
+    const base: Omit<JudgedCandidate, "id" | "startSec" | "endSec" | "category" | "editorialScore" | "verdict"> = {
+      startId: "S0001",
+      endId: "S0005",
+      startWordIdx: 0,
+      endWordIdx: 10,
+      topicIds: [],
+      title: "Clip",
+      why: "why",
+      openingQuote: "hi",
+      text: "hi",
+      sourceChunkIdx: 0,
+      hook: 4,
+      standalone: 4,
+      payoff: 4,
+      relevance: 4,
+      bestPlatform: "tiktok",
+      judgeReason: "solid",
+    };
+
+    // No minimum count: all rejected -> []
+    const nonePass = selectAutoClipsWithVariety({
+      judged: [
+        { ...base, id: "C1", startSec: 10, endSec: 40, category: "advice", editorialScore: 90, verdict: "reject" },
+      ],
+      maxTotal: 4,
+    });
+    assert.deepEqual(nonePass, []);
+
+    // Variety + post-judge overlap removal
+    const picked = selectAutoClipsWithVariety({
+      judged: [
+        { ...base, id: "A1", startSec: 10, endSec: 40, category: "advice", editorialScore: 95, verdict: "keep" },
+        { ...base, id: "A2", startSec: 60, endSec: 90, category: "advice", editorialScore: 94, verdict: "keep" },
+        { ...base, id: "A3", startSec: 110, endSec: 140, category: "advice", editorialScore: 93, verdict: "keep" },
+        // Overlaps A1 with lower score -> must be dropped
+        { ...base, id: "H_OVLP", startSec: 12, endSec: 42, category: "hook", editorialScore: 80, verdict: "keep" },
+        { ...base, id: "S1", startSec: 160, endSec: 190, category: "story", editorialScore: 82, verdict: "keep" },
+        { ...base, id: "C1", startSec: 210, endSec: 240, category: "contrarian", editorialScore: 78, verdict: "fix" },
+        { ...base, id: "R1", startSec: 260, endSec: 290, category: "answer", editorialScore: 50, verdict: "reject" },
+      ],
+      maxTotal: 3,
+    });
+
+    // Must pick 1 advice (A1), 1 story (S1), 1 contrarian (C1) — NOT 3 advice clips!
+    assert.deepEqual(
+      picked.map((c) => c.id),
+      ["A1", "S1", "C1"],
+    );
+    assert.deepEqual(
+      picked.map((c) => c.category),
+      ["advice", "story", "contrarian"],
+    );
   });
 
   it("falls back to extracting numbered/bulleted lines from custom prompt", () => {

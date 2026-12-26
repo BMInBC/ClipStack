@@ -49,6 +49,7 @@ export const brandKitSchema = z.object({
 });
 
 export const projectLensSchema = z.enum([
+  "auto",
   "actionable_tip",
   "best_hook",
   "contrarian_take",
@@ -60,7 +61,7 @@ export const uploadInitSchema = z.object({
   mimeType: z.enum(ALLOWED_VIDEO_MIME_TYPES),
   sizeBytes: z.number().int().positive().max(10 * 1024 * 1024 * 1024), // 10 GiB max
   title: z.string().trim().min(1).max(160).optional(),
-  lens: projectLensSchema.default("actionable_tip"),
+  lens: projectLensSchema.default("auto"),
   customPrompt: z.string().trim().max(1000).optional().nullable(),
   teamId: z.string().uuid().optional().nullable(),
   rightsConfirmed: z.literal(true, {
@@ -79,7 +80,7 @@ export const uploadInitSchema = z.object({
 export const linkImportSchema = z.object({
   url: z.string().trim().url("Please enter a valid http or https URL").max(2048),
   title: z.string().trim().min(1).max(160).optional(),
-  lens: projectLensSchema.default("actionable_tip"),
+  lens: projectLensSchema.default("auto"),
   customPrompt: z.string().trim().max(1000).optional().nullable(),
   teamId: z.string().uuid().optional().nullable(),
   rightsConfirmed: z.literal(true, {
@@ -140,7 +141,7 @@ export const youtubeImportSchema = z.object({
       },
     ),
   title: z.string().trim().min(1).max(160).optional(),
-  lens: projectLensSchema.default("actionable_tip"),
+  lens: projectLensSchema.default("auto"),
   customPrompt: z.string().trim().max(1000).optional().nullable(),
   teamId: z.string().uuid().optional().nullable(),
 });

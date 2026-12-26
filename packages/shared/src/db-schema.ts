@@ -90,7 +90,23 @@ CREATE INDEX IF NOT EXISTS idx_projects_processing_heartbeat
   WHERE status IN ('ingesting', 'transcribing', 'analyzing');
 
 ALTER TABLE clips
-  ADD COLUMN IF NOT EXISTS edit_data JSONB NOT NULL DEFAULT '{}'::jsonb;
+  ADD COLUMN IF NOT EXISTS edit_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+  ADD COLUMN IF NOT EXISTS category TEXT;
+
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'projects_lens_check'
+  ) THEN
+    ALTER TABLE projects DROP CONSTRAINT projects_lens_check;
+  END IF;
+END $$;
+
+ALTER TABLE projects
+  ALTER COLUMN lens SET DEFAULT 'auto';
+
+ALTER TABLE projects
+  ADD CONSTRAINT projects_lens_check CHECK (lens IN ('auto', 'actionable_tip', 'best_hook', 'contrarian_take', 'custom_prompt'));
 
 DO $$
 BEGIN

@@ -28,10 +28,21 @@ export const ALLOWED_VIDEO_MIME_TYPES = [
 export type AllowedVideoMimeType = (typeof ALLOWED_VIDEO_MIME_TYPES)[number];
 
 export type ProjectLens =
+  | "auto"
   | "actionable_tip"
   | "best_hook"
   | "contrarian_take"
   | "custom_prompt";
+
+export const CLIP_CATEGORIES = [
+  "hook",
+  "advice",
+  "contrarian",
+  "story",
+  "answer",
+] as const;
+
+export type ClipCategory = (typeof CLIP_CATEGORIES)[number];
 
 export type ProjectStatus =
   | "uploading"
@@ -347,6 +358,7 @@ export interface ClipRecord {
   layout_mode: LayoutMode;
   crop_config: CropConfig;
   caption_preset: string;
+  category?: ClipCategory | null;
   edit_data?: ClipEditData;
   status: ClipStatus;
   output_r2_key: string | null;

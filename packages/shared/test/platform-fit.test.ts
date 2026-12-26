@@ -70,6 +70,27 @@ test("computePlatformFit penalizes YouTube Shorts when duration exceeds 62s", ()
   assert.equal(fit.best_platform, "instagram_reels");
 });
 
+test("computePlatformFit honors Judge best_platform and reason when scores are omitted", () => {
+  const fit = computePlatformFit({
+    durationSec: 45,
+    segmentCount: 1,
+    title: "Quiet Lesson",
+    hookReason: "Reflective takeaway.",
+    raw: {
+      best_platform: "instagram_reels",
+      reason: "Saveable story arc built for Instagram Reels shares.",
+    },
+  });
+
+  assert.equal(fit.best_platform, "instagram_reels");
+  assert.equal(
+    fit.reason,
+    "Saveable story arc built for Instagram Reels shares.",
+  );
+  // Heuristic fallback scores still populate the backward-compatible shape
+  assert.ok(fit.scores.instagram_reels >= 25 && fit.scores.instagram_reels <= 99);
+});
+
 test("normalizeClipEditData preserves platform_fit and by_platform packaging", () => {
   const fit = computePlatformFit({
     durationSec: 38,

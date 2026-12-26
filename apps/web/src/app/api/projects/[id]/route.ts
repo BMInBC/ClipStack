@@ -42,7 +42,7 @@ export async function GET(
       ),
       pool.query(
         `SELECT id, project_id, title, hook_reason, start_sec, end_sec,
-                segments, layout_mode, crop_config, caption_preset, edit_data,
+                segments, layout_mode, crop_config, caption_preset, category, edit_data,
                 status, output_r2_key, srt_r2_key, created_at
          FROM clips
          WHERE project_id = $1
