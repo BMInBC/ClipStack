@@ -26,11 +26,11 @@ import {
   normalizeClipEditData,
   normalizeClipSegments,
   type RenderJobPayload,
-  resolveAudibleSegmentEndSec,
   resolveEffectivePlanTier,
   type WordToken,
 } from "@clipstack/shared";
 import { downloadObjectToFile, uploadFileToS3 } from "@clipstack/shared/storage";
+import { resolveAudioAwareSegments } from "../audio-boundaries.js";
 import { ensureWorkerSchema, pool } from "../db.js";
 import {
   buildDynamicCropAxisExpr,
@@ -81,6 +81,7 @@ export interface BuildRenderFfmpegArgsOptions {
   cropYExpr: string;
   fadeOutMs?: number | null;
   transitions?: ClipEditData["transitions"];
+  segmentSpeechEndSecs?: Array<number | null>;
 }
 
 export function buildRenderFfmpegArgs(
@@ -105,6 +106,7 @@ export function buildRenderFfmpegArgs(
     cropYExpr,
     fadeOutMs,
     transitions,
+    segmentSpeechEndSecs,
   } = opts;
 
   const hasLogoOverlay = Boolean(logoPath && logoOverlay);
@@ -177,6 +179,7 @@ export function buildRenderFfmpegArgs(
           : 0.06;
       const safeFadeOut = computeSafeSegmentFadeOut(words, seg, {
         desiredFadeOutSec: configuredFadeOutSec,
+        actualSpeechEndSec: segmentSpeechEndSecs?.[0] ?? null,
       });
       const fadeOutFilter = safeFadeOut.applyFade
         ? `,afade=t=out:st=${safeFadeOut.fadeOutStartSec.toFixed(3)}:d=${safeFadeOut.fadeOutDurSec.toFixed(3)}:curve=qsin`
@@ -265,9 +268,10 @@ export function buildRenderFfmpegArgs(
               ? Math.min(maxHalfDur, ((nextTransition.crossfade_ms ?? 80) / 1000) / 2)
               : 0.0;
 
-          // Guarantee no automatic fade-out starts before the detected final spoken word finishes
+          // Guarantee no automatic fade-out starts before the detected final spoken word (or measured acoustic speech stop)
           const safeFadeOut = computeSafeSegmentFadeOut(words, seg, {
             desiredFadeOutSec,
+            actualSpeechEndSec: segmentSpeechEndSecs?.[idx] ?? null,
           });
 
           const fadeInCurve =
@@ -500,26 +504,9 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
           );
 
     const words = Array.isArray(row.words) ? row.words : [];
-    const sourceDurationSec = row.edit_timeline?.source?.duration_ms
+    const timelineDurationSec = row.edit_timeline?.source?.duration_ms
       ? row.edit_timeline.source.duration_ms / 1000
       : null;
-
-    // Ensure every segment preserves enough vocal tail after its final spoken word
-    // (clamped before the next word) so the last word is always fully audible.
-    const segments: ClipSegment[] = rawSegments.map((seg, idx) => ({
-      ...seg,
-      end_sec: resolveAudibleSegmentEndSec(words, seg, {
-        isLastSegment: idx === rawSegments.length - 1,
-        sourceDurationSec,
-      }),
-    }));
-
-    const startSec = segments[0]!.start_sec;
-    const endSec = segments[segments.length - 1]!.end_sec;
-    const totalDurationSec = Math.max(
-      0.5,
-      Number(getSegmentsTotalDuration(segments).toFixed(3)),
-    );
 
     const brandKitsAllowed = hasPlanFeature(effectivePlan, "brand_kits");
     const rawKit = row.team_id ? row.team_brand_kit : row.user_brand_kit;
@@ -553,6 +540,60 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
     await downloadObjectToFile(row.source_r2_key, sourcePath);
     const sourceProbe = await runFfprobe(sourcePath);
     const hasAudio = Boolean(sourceProbe.audioCodec);
+    const sourceDurationSec =
+      sourceProbe.durationSec > 0 ? sourceProbe.durationSec : timelineDurationSec;
+
+    // Resolve every segment's end against real source audio (silencedetect) so early
+    // Whisper timestamps never cut off the final spoken word, while pinning end_word_idx
+    // so video, audio, captions, and crop tracking share the exact same finalized timings.
+    const {
+      segments,
+      speechEndSecs,
+      diagnostics,
+    } = await resolveAudioAwareSegments({
+      sourcePath,
+      hasAudio,
+      words,
+      rawSegments,
+      sourceDurationSec,
+    });
+
+    const configuredFadeOutMs = editData.audio?.fade_out_ms ?? null;
+    for (let idx = 0; idx < diagnostics.length; idx++) {
+      const d = diagnostics[idx]!;
+      const seg = segments[idx]!;
+      const isLast = idx === segments.length - 1;
+      const segDur = Math.max(0, seg.end_sec - seg.start_sec);
+      const nextTrans = !isLast
+        ? getTransitionSettingForJoin(editData.transitions, idx)
+        : null;
+      const desiredFadeOutSec = isLast
+        ? configuredFadeOutMs && configuredFadeOutMs > 20
+          ? Math.min(0.12, configuredFadeOutMs / 1000)
+          : 0.06
+        : nextTrans?.mode === "audio_crossfade"
+          ? Math.min(Math.max(0.01, segDur / 3), ((nextTrans.crossfade_ms ?? 80) / 1000) / 2)
+          : 0.0;
+      const fade = computeSafeSegmentFadeOut(words, seg, {
+        desiredFadeOutSec,
+        actualSpeechEndSec: speechEndSecs[idx] ?? null,
+      });
+      console.log(
+        `[worker:render] clip=${clipId} cut=${idx + 1}/${segments.length} strategy=${d.strategy} ` +
+          `savedEnd=${d.savedEndSec.toFixed(3)} finalEnd=${d.finalRenderEndSec.toFixed(3)} ` +
+          `lastWord=${d.lastWord ?? "-"}@${d.lastWordEndSec?.toFixed(3) ?? "-"} ` +
+          `audioEnd=${d.audioSpeechEndSec?.toFixed(3) ?? "-"} ` +
+          `nextWord=${d.nextWord ?? "-"}@${d.nextWordStartSec?.toFixed(3) ?? "-"} ` +
+          `fadeOut=${fade.applyFade ? `${fade.fadeOutStartSec.toFixed(3)}s/${fade.fadeOutDurSec.toFixed(3)}s` : "none"}`,
+      );
+    }
+
+    const startSec = segments[0]!.start_sec;
+    const endSec = segments[segments.length - 1]!.end_sec;
+    const totalDurationSec = Math.max(
+      0.5,
+      Number(getSegmentsTotalDuration(segments).toFixed(3)),
+    );
 
     let hasLogoOverlay = false;
     const activeOverlay =
@@ -695,6 +736,7 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
       cropYExpr,
       fadeOutMs: editData.audio?.fade_out_ms ?? null,
       transitions: editData.transitions,
+      segmentSpeechEndSecs: speechEndSecs,
     });
 
     const totalUs = totalDurationSec * 1_000_000;

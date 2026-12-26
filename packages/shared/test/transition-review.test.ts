@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import { expandToCompleteSentenceBounds } from "../src/boundary-scorer.js";
 import {
   computeRestorePauseBounds,
+  computeSafeSegmentFadeOut,
   evaluateSegmentTransition,
   getTransitionSettingForJoin,
   isMidWordBoundary,
@@ -219,5 +220,36 @@ describe("Transition-Aware Cut Evaluation & Safe Fallbacks", () => {
     const expanded = expandToCompleteSentenceBounds(words, 0, fasterIdx);
     assert.equal(expanded.startIdx, 0);
     assert.equal(expanded.endIdx, dailyIdx);
+  });
+
+  it("honors pinned end_word_idx and actualSpeechEndSec in computeSafeSegmentFadeOut", () => {
+    // Reproduces Whisper zero-gap where nextWord.s === lastWord.e and actual speech runs +250ms further
+    const words: WordToken[] = [
+      { w: "Build", s: 1.0, e: 1.4, granularity: "word" },
+      { w: "urgency", s: 1.45, e: 2.0, granularity: "word" },
+      { w: "but", s: 2.0, e: 2.9, granularity: "word" },
+    ];
+
+    // Segment extended into Whisper-absorbed silence to 2.40s, pinned to "urgency" (idx 1),
+    // with measured acoustic speech end at 2.25s.
+    const fade = computeSafeSegmentFadeOut(
+      words,
+      { start_sec: 1.0, end_sec: 2.4, start_word_idx: 0, end_word_idx: 1 },
+      { desiredFadeOutSec: 0.06, actualSpeechEndSec: 2.25 },
+    );
+    // Must anchor after 2.25s (offset 1.25s), NOT latch onto "but" (2.9s) and NOT fade at 2.0s!
+    assert.equal(fade.speechEndOffsetSec, 1.25);
+    assert.equal(fade.applyFade, true);
+    assert.ok(fade.fadeOutStartSec >= 1.29, `Expected fadeOutStartSec >= 1.29, got ${fade.fadeOutStartSec}`);
+    assert.equal(fade.fadeOutDurSec, 0.06);
+
+    // If audio stops right at the end (no room after acoustic end + 40ms buffer), fade is disabled
+    const noRoom = computeSafeSegmentFadeOut(
+      words,
+      { start_sec: 1.0, end_sec: 2.28, start_word_idx: 0, end_word_idx: 1 },
+      { desiredFadeOutSec: 0.06, actualSpeechEndSec: 2.25 },
+    );
+    assert.equal(noRoom.applyFade, false);
+    assert.equal(noRoom.fadeOutDurSec, 0);
   });
 });

@@ -156,12 +156,19 @@ export function computeSafeSegmentFadeOut(
   options?: {
     desiredFadeOutSec?: number;
     postSpeechBufferSec?: number;
+    actualSpeechEndSec?: number | null;
     granularityHint?: TranscriptTimingGranularity | null;
   },
 ): SafeSegmentFadeOut {
   const segDur = Math.max(0, seg.end_sec - seg.start_sec);
   const desired = Math.max(0, options?.desiredFadeOutSec ?? 0.06);
-  const vocalTailBufferSec = Math.max(0, options?.postSpeechBufferSec ?? 0.12);
+  const hasAcousticEnd =
+    typeof options?.actualSpeechEndSec === "number" &&
+    Number.isFinite(options.actualSpeechEndSec);
+  const vocalTailBufferSec = Math.max(
+    0,
+    options?.postSpeechBufferSec ?? (hasAcousticEnd ? 0.04 : 0.12),
+  );
 
   if (segDur <= 0.15 || desired <= 0) {
     return {
@@ -185,7 +192,14 @@ export function computeSafeSegmentFadeOut(
     };
   }
 
-  const { endIdx } = findWordSpanForRange(words, seg.start_sec, seg.end_sec);
+  // Honor pinned end_word_idx so extending end_sec into a Whisper-absorbed silence
+  // never accidentally latches onto the next spoken word's timestamp.
+  const endIdx =
+    typeof seg.end_word_idx === "number" &&
+    seg.end_word_idx >= 0 &&
+    seg.end_word_idx < words.length
+      ? seg.end_word_idx
+      : findWordSpanForRange(words, seg.start_sec, seg.end_sec).endIdx;
   if (endIdx === -1) {
     const safeDur = Math.min(desired, segDur * 0.25);
     return {
@@ -198,10 +212,14 @@ export function computeSafeSegmentFadeOut(
   }
 
   const lastWord = words[endIdx]!;
-  // Strictly anchor fade start AFTER the final spoken word + vocal-tail safety buffer
+  const effectiveWordEndSec = hasAcousticEnd
+    ? Math.max(lastWord.e, options!.actualSpeechEndSec!)
+    : lastWord.e;
+  // Strictly anchor fade start AFTER the final spoken word (or measured acoustic speech stop)
+  // plus vocal-tail safety buffer.
   const speechEndOffsetSec = Math.min(
     segDur,
-    Math.max(0, lastWord.e - seg.start_sec),
+    Math.max(0, effectiveWordEndSec - seg.start_sec),
   );
   const safeFadeFloorSec = Math.min(
     segDur,
