@@ -56,6 +56,12 @@ const LENS_OPTIONS: Array<{
   icon: string;
 }> = [
   {
+    id: "auto",
+    label: "Auto",
+    hint: "Finds the best hooks, advice, contrarian takes, stories, and answers",
+    icon: "solar:magic-stick-3-linear",
+  },
+  {
     id: "actionable_tip",
     label: "Actionable Tip",
     hint: "Step-by-step frameworks and practical advice",
@@ -193,7 +199,7 @@ export default function DashboardPage() {
   const [rightsConfirmed, setRightsConfirmed] = useState(false);
   const [showYoutubeHelp, setShowYoutubeHelp] = useState(false);
   const [title, setTitle] = useState("");
-  const [lens, setLens] = useState<ProjectLens>("actionable_tip");
+  const [lens, setLens] = useState<ProjectLens>("auto");
   const [customPrompt, setCustomPrompt] = useState("");
   const [dragging, setDragging] = useState(false);
 
