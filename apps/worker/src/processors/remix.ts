@@ -20,7 +20,7 @@ import {
   replaceDraftClipsTransactionally,
   syncProjectEditTimeline,
 } from "./analyze.js";
-import { runClippingPipelineV2 } from "./pipeline-v2.js";
+import { type GroqCallFn, runClippingPipelineV2 } from "./pipeline-v2.js";
 
 function buildMockRemix(words: WordToken[], prompt: string) {
   const firstStart = words[0]?.s ?? 0;
@@ -45,7 +45,10 @@ function buildMockRemix(words: WordToken[], prompt: string) {
   ];
 }
 
-export async function processRemixJob(payload: RemixJobPayload): Promise<void> {
+export async function processRemixJob(
+  payload: RemixJobPayload,
+  options?: { callGroq?: GroqCallFn },
+): Promise<void> {
   const { projectId, prompt, mode, replaceExisting = false } = payload;
 
   try {
@@ -93,17 +96,19 @@ export async function processRemixJob(payload: RemixJobPayload): Promise<void> {
       prepared.push(...buildMockRemix(words, prompt));
     } else {
       const apiKey = process.env.GROQ_API_KEY?.trim();
-      if (!apiKey) {
+      if (!apiKey && !options?.callGroq) {
         throw new Error(
           "GROQ_API_KEY is not set. Provide a Groq API key or set DEV_MOCK_AI=true.",
         );
       }
 
-      const groq = new Groq({
-        apiKey,
-        timeout: Number(process.env.GROQ_LLM_TIMEOUT_MS || "240000"),
-        maxRetries: 0,
-      });
+      const groq = apiKey
+        ? new Groq({
+            apiKey,
+            timeout: Number(process.env.GROQ_LLM_TIMEOUT_MS || "240000"),
+            maxRetries: 0,
+          })
+        : ({} as Groq);
       const model = process.env.GROQ_LLM_MODEL || "openai/gpt-oss-120b";
 
       // Unified v2 pipeline: Extract (sentence IDs) -> Validate -> Dedupe -> Judge -> Remix
@@ -120,7 +125,7 @@ export async function processRemixJob(payload: RemixJobPayload): Promise<void> {
         maxRemixes: mode === "single" ? 0 : 5,
         remixRequestPrompt: prompt,
         skipRemixStage: mode === "single",
-        callGroq: createGroqCompletionWithRetry,
+        callGroq: options?.callGroq ?? createGroqCompletionWithRetry,
         extractJson: extractJsonObject,
       });
 
@@ -161,6 +166,7 @@ export async function processRemixJob(payload: RemixJobPayload): Promise<void> {
 
       if (mode === "mix" || mode === "both") {
         for (const remix of v2.remixes) {
+          if (remix.segments.length < 2) continue;
           prepared.push({
             title: remix.title,
             hook_reason: remix.why,
@@ -170,6 +176,9 @@ export async function processRemixJob(payload: RemixJobPayload): Promise<void> {
       }
 
       if (prepared.length === 0) {
+        if (mode === "mix") {
+          throw new Error("couldn't build a remix from this video");
+        }
         if (v2.partial) {
           throw new Error(
             "Some parts of the video couldn't be analyzed. Please try again.",
@@ -183,9 +192,11 @@ export async function processRemixJob(payload: RemixJobPayload): Promise<void> {
 
     const clipsToInsert: ClipInsertRow[] = [];
     for (const clip of prepared) {
-      const firstSeg = clip.segments[0];
-      const lastSeg = clip.segments[clip.segments.length - 1];
-      if (!firstSeg || !lastSeg) continue;
+      if (clip.segments.length === 0) continue;
+      // Bounding span keeps start_sec < end_sec even for out-of-order remixes;
+      // `segments` strictly retains play order (hook first, support(s), payoff last).
+      const rangeStartSec = Math.min(...clip.segments.map((s) => s.start_sec));
+      const rangeEndSec = Math.max(...clip.segments.map((s) => s.end_sec));
 
       const clipScore = buildClipViralityScore(
         clip.score,
@@ -212,8 +223,8 @@ export async function processRemixJob(payload: RemixJobPayload): Promise<void> {
         });
       const editData = normalizeClipEditData({
         raw: { score: clipScore, platform_fit: platformFit },
-        startSec: firstSeg.start_sec,
-        endSec: lastSeg.end_sec,
+        startSec: rangeStartSec,
+        endSec: rangeEndSec,
         segments: clip.segments,
         layoutMode: "crop_9_16",
         xOffsetRatio: 0.5,
@@ -224,8 +235,8 @@ export async function processRemixJob(payload: RemixJobPayload): Promise<void> {
       clipsToInsert.push({
         title: clip.title,
         hook_reason: clip.hook_reason,
-        start_sec: firstSeg.start_sec,
-        end_sec: lastSeg.end_sec,
+        start_sec: rangeStartSec,
+        end_sec: rangeEndSec,
         segments: clip.segments,
         edit_data: editData,
       });
@@ -259,7 +270,7 @@ export async function processRemixJob(payload: RemixJobPayload): Promise<void> {
       projectId,
       errorMessage: friendly,
       timestamp: new Date().toISOString(),
-    });
+    }).catch(() => undefined);
     throw err;
   }
 }

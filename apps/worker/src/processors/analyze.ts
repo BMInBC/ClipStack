@@ -1636,8 +1636,10 @@ export async function processAnalyzeJob(
 
       for (const rClip of v2.remixes) {
         if (rClip.segments.length < 2) continue;
-        const firstSeg = rClip.segments[0]!;
-        const lastSeg = rClip.segments[rClip.segments.length - 1]!;
+        // Bounding span keeps start_sec < end_sec even when cuts play out of chronological order;
+        // `segments` strictly retains play order (hook first, support(s), payoff last).
+        const rangeStartSec = Math.min(...rClip.segments.map((s) => s.start_sec));
+        const rangeEndSec = Math.max(...rClip.segments.map((s) => s.end_sec));
         const clipScore = buildClipViralityScore(
           undefined,
           rClip.why,
@@ -1659,8 +1661,8 @@ export async function processAnalyzeJob(
         });
         const editData = normalizeClipEditData({
           raw: { score: clipScore, platform_fit: platformFit },
-          startSec: firstSeg.start_sec,
-          endSec: lastSeg.end_sec,
+          startSec: rangeStartSec,
+          endSec: rangeEndSec,
           segments: rClip.segments,
           layoutMode: "crop_9_16",
           xOffsetRatio: 0.5,
@@ -1671,8 +1673,8 @@ export async function processAnalyzeJob(
         clipsToInsert.push({
           title: rClip.title,
           hook_reason: rClip.why,
-          start_sec: firstSeg.start_sec,
-          end_sec: lastSeg.end_sec,
+          start_sec: rangeStartSec,
+          end_sec: rangeEndSec,
           segments: rClip.segments,
           edit_data: editData,
         });

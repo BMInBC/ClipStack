@@ -8,6 +8,8 @@ import {
   parseTopicsFallback,
   resolveSentenceRangeToClipTimes,
   selectClipsWithTopicCoverage,
+  sliceAndRebaseWordsForSegments,
+  validateLabeledRemixSelection,
   validateRemixSelection,
   type JudgedCandidate,
   type WordToken,
@@ -181,6 +183,193 @@ describe("Clipping Pipeline v2 helpers", () => {
     assert.equal(validateRemixSelection(["C1", "C1"], map), null); // duplicate
     assert.equal(validateRemixSelection(["C1", "C4"], map, { minTotalSec: 40, maxTotalSec: 95 }), null); // too short
     assert.equal(validateRemixSelection(["C1"], map), null); // <2 moments
+  });
+
+  it("validates labeled remix cuts (hook -> support -> payoff), preserves out-of-order play order, and drops invalid cuts", () => {
+    const map = new Map([
+      // Early segment (support)
+      ["M1", { startSec: 10, endSec: 30, startWordIdx: 0, endWordIdx: 20 }], // 20s
+      // Middle segment (payoff)
+      ["M2", { startSec: 60, endSec: 85, startWordIdx: 30, endWordIdx: 55 }], // 25s
+      // Late segment (hook - out of chronological order!)
+      ["M3", { startSec: 120, endSec: 140, startWordIdx: 80, endWordIdx: 100 }], // 20s
+      // Overlaps M1
+      ["M4", { startSec: 25, endSec: 45, startWordIdx: 15, endWordIdx: 35 }], // 20s
+      // Too short when paired with M1 (20 + 10 = 30 < 35)
+      ["M5", { startSec: 200, endSec: 210, startWordIdx: 110, endWordIdx: 120 }], // 10s
+      // Very long moment to exceed 95s
+      ["M6", { startSec: 300, endSec: 380, startWordIdx: 130, endWordIdx: 210 }], // 80s
+    ]);
+
+    // Valid out-of-chronological-order remix: [M3 hook, M1 support, M2 payoff] = 65s
+    const valid = validateLabeledRemixSelection(
+      [
+        { momentId: "M3", role: "hook" },
+        { momentId: "M1", role: "support" },
+        { momentId: "M2", role: "payoff" },
+      ],
+      map,
+    );
+    assert.ok(valid);
+    assert.deepEqual(
+      valid.map((s) => s.start_sec),
+      [120, 10, 60],
+    );
+
+    // Valid 2-cut remix: hook + payoff = 45s
+    const validTwo = validateLabeledRemixSelection(
+      [
+        { momentId: "M3", role: "hook" },
+        { momentId: "M2", role: "payoff" },
+      ],
+      map,
+    );
+    assert.ok(validTwo);
+    assert.deepEqual(
+      validTwo.map((s) => s.start_sec),
+      [120, 60],
+    );
+
+    // Wrong first role
+    assert.equal(
+      validateLabeledRemixSelection(
+        [
+          { momentId: "M1", role: "support" },
+          { momentId: "M2", role: "payoff" },
+        ],
+        map,
+      ),
+      null,
+    );
+    // Wrong last role
+    assert.equal(
+      validateLabeledRemixSelection(
+        [
+          { momentId: "M1", role: "hook" },
+          { momentId: "M2", role: "support" },
+        ],
+        map,
+      ),
+      null,
+    );
+    // Non-support role in middle
+    assert.equal(
+      validateLabeledRemixSelection(
+        [
+          { momentId: "M3", role: "hook" },
+          { momentId: "M1", role: "hook" },
+          { momentId: "M2", role: "payoff" },
+        ],
+        map,
+      ),
+      null,
+    );
+    assert.equal(
+      validateLabeledRemixSelection(
+        [
+          { momentId: "M3", role: "hook" },
+          { momentId: "M1", role: "payoff" },
+          { momentId: "M2", role: "payoff" },
+        ],
+        map,
+      ),
+      null,
+    );
+    // Duplicate ID
+    assert.equal(
+      validateLabeledRemixSelection(
+        [
+          { momentId: "M2", role: "hook" },
+          { momentId: "M2", role: "payoff" },
+        ],
+        map,
+      ),
+      null,
+    );
+    // Unknown ID
+    assert.equal(
+      validateLabeledRemixSelection(
+        [
+          { momentId: "M99", role: "hook" },
+          { momentId: "M2", role: "payoff" },
+        ],
+        map,
+      ),
+      null,
+    );
+    // Overlapping source times
+    assert.equal(
+      validateLabeledRemixSelection(
+        [
+          { momentId: "M1", role: "hook" },
+          { momentId: "M4", role: "payoff" },
+        ],
+        map,
+      ),
+      null,
+    );
+    // Total duration < 35s
+    assert.equal(
+      validateLabeledRemixSelection(
+        [
+          { momentId: "M1", role: "hook" },
+          { momentId: "M5", role: "payoff" },
+        ],
+        map,
+      ),
+      null,
+    );
+    // Total duration > 95s
+    assert.equal(
+      validateLabeledRemixSelection(
+        [
+          { momentId: "M1", role: "hook" },
+          { momentId: "M6", role: "payoff" },
+        ],
+        map,
+      ),
+      null,
+    );
+    // Fewer than 2 cuts
+    assert.equal(
+      validateLabeledRemixSelection([{ momentId: "M1", role: "hook" }], map),
+      null,
+    );
+    // More than 4 cuts
+    assert.equal(
+      validateLabeledRemixSelection(
+        [
+          { momentId: "M1", role: "hook" },
+          { momentId: "M2", role: "support" },
+          { momentId: "M3", role: "support" },
+          { momentId: "M5", role: "support" },
+          { momentId: "M6", role: "payoff" },
+        ],
+        map,
+      ),
+      null,
+    );
+  });
+
+  it("rebases caption words in exact play order for out-of-chronological-order segments", () => {
+    const words = makeWords(["Early context line.", "Late opening hook."], 0, 0.5, 10);
+    // Sentence 1 is early (0..~1.65s), Sentence 2 is late (~12.65..~14.3s)
+    const earlyEnd = words[2]!.e;
+    const lateStart = words[3]!.s;
+    const lateEnd = words[5]!.e;
+
+    const rebased = sliceAndRebaseWordsForSegments(words, [
+      { start_sec: lateStart, end_sec: lateEnd },
+      { start_sec: 0, end_sec: earlyEnd },
+    ]);
+
+    assert.deepEqual(
+      rebased.map((w) => w.w),
+      ["Late", "opening", "hook.", "Early", "context", "line."],
+    );
+    assert.equal(rebased[0]!.s, 0);
+    assert.ok(rebased[3]!.s >= rebased[2]!.e);
+    assert.ok(rebased[3]!.s > 0);
   });
 
   it("falls back to extracting numbered/bulleted lines from custom prompt", () => {

@@ -460,6 +460,96 @@ export function selectClipsWithTopicCoverage(params: {
   return { selected, coverage };
 }
 
+export type RemixCutRole = "hook" | "support" | "payoff";
+
+export interface RemixCut {
+  momentId: string;
+  role: RemixCutRole;
+}
+
+/**
+ * Validates labeled remix cuts in play order:
+ * - 2–4 cuts (configurable via minMoments/maxMoments)
+ * - no duplicate moment IDs; every ID must exist in momentMap
+ * - exactly one `hook` first, one `payoff` last, and `support` for any middle cuts
+ * - non-overlapping in source media time
+ * - total duration strictly within [minTotalSec, maxTotalSec] (35–95s by default)
+ *
+ * Preserves the exact play order (so out-of-chronological-order hooks work).
+ */
+export function validateLabeledRemixSelection(
+  cuts: RemixCut[],
+  momentMap: Map<
+    string,
+    {
+      startSec: number;
+      endSec: number;
+      startWordIdx: number;
+      endWordIdx: number;
+    }
+  >,
+  opts?: {
+    minMoments?: number;
+    maxMoments?: number;
+    minTotalSec?: number;
+    maxTotalSec?: number;
+  },
+): ClipSegment[] | null {
+  const minMoments = opts?.minMoments ?? 2;
+  const maxMoments = opts?.maxMoments ?? 4;
+  const minTotalSec = opts?.minTotalSec ?? 35;
+  const maxTotalSec = opts?.maxTotalSec ?? 95;
+
+  if (!Array.isArray(cuts) || cuts.length < minMoments || cuts.length > maxMoments) {
+    return null;
+  }
+
+  // Enforce one hook first, one payoff last, and support for middle cuts.
+  if (cuts[0]?.role !== "hook") return null;
+  if (cuts[cuts.length - 1]?.role !== "payoff") return null;
+  for (let i = 1; i < cuts.length - 1; i += 1) {
+    if (cuts[i]?.role !== "support") return null;
+  }
+
+  const seen = new Set<string>();
+  const resolved: ClipSegment[] = [];
+
+  for (const cut of cuts) {
+    const id = cut.momentId.trim().toUpperCase();
+    if (!id || seen.has(id)) return null;
+    seen.add(id);
+    const m = momentMap.get(id);
+    if (!m) return null;
+    if (!Number.isFinite(m.startSec) || !Number.isFinite(m.endSec) || m.endSec <= m.startSec) {
+      return null;
+    }
+    resolved.push({
+      start_sec: m.startSec,
+      end_sec: m.endSec,
+      start_word_idx: m.startWordIdx,
+      end_word_idx: m.endWordIdx,
+    });
+  }
+
+  // Reject overlapping moments using a sorted copy (keep `resolved` in play order)
+  const byTime = [...resolved].sort((a, b) => a.start_sec - b.start_sec);
+  for (let i = 1; i < byTime.length; i += 1) {
+    if (byTime[i]!.start_sec < byTime[i - 1]!.end_sec - 0.1) {
+      return null;
+    }
+  }
+
+  const totalSec = resolved.reduce(
+    (sum, s) => sum + Math.max(0, s.end_sec - s.start_sec),
+    0,
+  );
+  if (totalSec < minTotalSec || totalSec > maxTotalSec) {
+    return null;
+  }
+
+  return resolved;
+}
+
 /**
  * Validates model-returned remix moment IDs and enforces 2–4 non-overlapping
  * moments within the total duration window (35–95s by default).
