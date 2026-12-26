@@ -7,6 +7,7 @@ export * from "./ssrf.js";
 export * from "./timeline.js";
 export * from "./boundary-scorer.js";
 export * from "./context-review.js";
+export * from "./pipeline-v2.js";
 export * from "./transition-review.js";
 export * from "./db-schema.js";
 export * from "./schemas.js";
