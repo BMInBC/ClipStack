@@ -1,11 +1,18 @@
 import { NextResponse } from "next/server";
 import {
-  getAuthenticatedUser,
+  resolveAuthenticatedSession,
   SESSION_COOKIE_NAME,
   upsertUserFromFirebaseToken,
   verifyFirebaseIdToken,
 } from "@/lib/auth";
 import { getUserPlanAndCreditSummary } from "@/lib/workspace";
+
+function safeErrorCode(err: unknown): string {
+  if (err && typeof err === "object" && "code" in err) {
+    return String((err as { code?: unknown }).code);
+  }
+  return err instanceof Error ? err.name : "unknown";
+}
 
 function clearSessionCookie(response: NextResponse): NextResponse {
   response.cookies.set({
@@ -21,34 +28,61 @@ function clearSessionCookie(response: NextResponse): NextResponse {
 }
 
 export async function GET(request: Request) {
-  const user = await getAuthenticatedUser(request);
-  if (!user) {
+  const session = await resolveAuthenticatedSession(request);
+  if (session.status === "unavailable") {
+    return NextResponse.json(
+      {
+        error: "Account service is temporarily unavailable. Please try again shortly.",
+        code: "SERVICE_UNAVAILABLE",
+      },
+      { status: 503 },
+    );
+  }
+  if (session.status === "unauthenticated") {
     const response = NextResponse.json(
       { user: null, planSummary: null, authenticated: false },
       { status: 401 },
     );
     return clearSessionCookie(response);
   }
-  const planSummary = await getUserPlanAndCreditSummary(user.id).catch(
+  const planSummary = await getUserPlanAndCreditSummary(session.user.id).catch(
     () => null,
   );
-  return NextResponse.json({ user, planSummary, authenticated: true });
+  return NextResponse.json({ user: session.user, planSummary, authenticated: true });
 }
 
 export async function POST(request: Request) {
+  let idToken = "";
   try {
     const body = (await request.json()) as { idToken?: unknown };
-    const idToken =
-      typeof body?.idToken === "string" ? body.idToken.trim() : "";
+    idToken = typeof body?.idToken === "string" ? body.idToken.trim() : "";
+  } catch {
+    return NextResponse.json(
+      { error: "Invalid request body" },
+      { status: 400 },
+    );
+  }
 
-    if (!idToken) {
-      return NextResponse.json(
-        { error: "Missing Firebase idToken" },
-        { status: 400 },
-      );
-    }
+  if (!idToken) {
+    return NextResponse.json(
+      { error: "Missing Firebase idToken" },
+      { status: 400 },
+    );
+  }
 
-    const verified = await verifyFirebaseIdToken(idToken);
+  let verified;
+  try {
+    verified = await verifyFirebaseIdToken(idToken);
+  } catch (err) {
+    console.warn(`[POST /api/auth/session] token verification failed (${safeErrorCode(err)})`);
+    const response = NextResponse.json(
+      { error: "Failed to verify Firebase session" },
+      { status: 401 },
+    );
+    return clearSessionCookie(response);
+  }
+
+  try {
     const user = await upsertUserFromFirebaseToken(verified);
     const planSummary = await getUserPlanAndCreditSummary(user.id).catch(
       () => null,
@@ -66,20 +100,17 @@ export async function POST(request: Request) {
     });
     return response;
   } catch (err) {
-    const code =
-      err && typeof err === "object" && "code" in err
-        ? String((err as { code?: unknown }).code)
-        : err instanceof Error
-          ? err.name
-          : "unknown";
-    console.warn(`[POST /api/auth/session] failed (${code})`);
-    const response = NextResponse.json(
+    const code = safeErrorCode(err);
+    console.error(`[POST /api/auth/session] db error (${code})`);
+    // Do NOT clear the session cookie or return 401 on database/resource errors (e.g. 53000),
+    // otherwise the client falsely signs out and triggers a login retry storm.
+    return NextResponse.json(
       {
-        error: "Failed to verify Firebase session",
+        error: "Database temporarily unavailable. Please try again in a moment.",
+        code: "SERVICE_UNAVAILABLE",
       },
-      { status: 401 },
+      { status: 503 },
     );
-    return clearSessionCookie(response);
   }
 }
 

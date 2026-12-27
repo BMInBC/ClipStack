@@ -140,26 +140,54 @@ async function extractIdToken(request?: Request): Promise<string | null> {
   return cookieToken || null;
 }
 
+function safeErrorCode(err: unknown): string {
+  if (err && typeof err === "object" && "code" in err) {
+    return String((err as { code?: unknown }).code);
+  }
+  return err instanceof Error ? err.name : "unknown";
+}
+
+export type SessionLookupResult =
+  | { status: "ok"; user: AuthenticatedUser }
+  | { status: "unauthenticated" }
+  | { status: "unavailable"; code: string };
+
+/**
+ * Verifies the Firebase ID token strictly, then loads/upserts the user in Postgres.
+ * Distinguishes invalid/missing tokens (`unauthenticated` -> 401) from database
+ * outages (`unavailable` -> 503) so DB errors never masquerade as signed-out sessions.
+ */
+export async function resolveAuthenticatedSession(
+  request?: Request,
+): Promise<SessionLookupResult> {
+  const token = await extractIdToken(request);
+  if (!token) return { status: "unauthenticated" };
+
+  let verified: VerifiedFirebaseToken;
+  try {
+    verified = await verifyFirebaseIdToken(token);
+  } catch (err) {
+    const code = safeErrorCode(err);
+    // Log only non-secret error classification — never log the token or full payload.
+    console.warn(`[auth] session token verification failed (${code})`);
+    return { status: "unauthenticated" };
+  }
+
+  try {
+    const user = await upsertUserFromFirebaseToken(verified);
+    return { status: "ok", user };
+  } catch (err) {
+    const code = safeErrorCode(err);
+    console.error(`[auth] user lookup failed (${code})`);
+    return { status: "unavailable", code };
+  }
+}
+
 export async function getAuthenticatedUser(
   request?: Request,
 ): Promise<AuthenticatedUser | null> {
-  const token = await extractIdToken(request);
-  if (!token) return null;
-
-  try {
-    const verified = await verifyFirebaseIdToken(token);
-    return await upsertUserFromFirebaseToken(verified);
-  } catch (err) {
-    const code =
-      err && typeof err === "object" && "code" in err
-        ? String((err as { code?: unknown }).code)
-        : err instanceof Error
-          ? err.name
-          : "unknown";
-    // Log only non-secret error classification — never log the token or full payload.
-    console.warn(`[auth] session token verification failed (${code})`);
-    return null;
-  }
+  const res = await resolveAuthenticatedSession(request);
+  return res.status === "ok" ? res.user : null;
 }
 
 export type RequireAuthResult =
@@ -170,8 +198,21 @@ export async function requireAuthenticatedUser(
   request?: Request,
   options?: { allowSuspended?: boolean },
 ): Promise<RequireAuthResult> {
-  const user = await getAuthenticatedUser(request);
-  if (!user) {
+  const session = await resolveAuthenticatedSession(request);
+  if (session.status === "unavailable") {
+    return {
+      user: null,
+      response: NextResponse.json(
+        {
+          error:
+            "Account service is temporarily unavailable. Please try again in a moment.",
+          code: "SERVICE_UNAVAILABLE",
+        },
+        { status: 503 },
+      ),
+    };
+  }
+  if (session.status === "unauthenticated") {
     return {
       user: null,
       response: NextResponse.json(
@@ -180,6 +221,7 @@ export async function requireAuthenticatedUser(
       ),
     };
   }
+  const user = session.user;
   if (
     user.suspended_at &&
     !options?.allowSuspended &&

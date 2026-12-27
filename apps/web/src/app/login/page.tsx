@@ -50,7 +50,9 @@ function LoginForm() {
   const searchParams = useSearchParams();
   const rawNextPath = searchParams.get("next") || "/dashboard";
   const safeNextPath =
-    rawNextPath.startsWith("/") && !rawNextPath.startsWith("//")
+    rawNextPath.startsWith("/") &&
+    !rawNextPath.startsWith("//") &&
+    !rawNextPath.startsWith("/login")
       ? rawNextPath
       : "/dashboard";
 

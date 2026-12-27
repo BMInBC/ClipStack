@@ -178,6 +178,32 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [planSummary, setPlanSummary] = useState<ClientPlanSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
+  const inFlightSyncRef = useRef<
+    Promise<{
+      user: ClipStackUserProfile | null;
+      planSummary: ClientPlanSummary | null;
+    }> | null
+  >(null);
+  const lastSyncSuccessAtRef = useRef<number>(0);
+
+  const performServerSync = useCallback(
+    async (user: User, forceRefresh = false) => {
+      if (inFlightSyncRef.current) {
+        return inFlightSyncRef.current;
+      }
+      const promise = syncServerSession(user, forceRefresh)
+        .then((res) => {
+          lastSyncSuccessAtRef.current = Date.now();
+          return res;
+        })
+        .finally(() => {
+          inFlightSyncRef.current = null;
+        });
+      inFlightSyncRef.current = promise;
+      return promise;
+    },
+    [],
+  );
 
   const clearAuthError = useCallback(() => {
     setAuthError(null);
@@ -188,13 +214,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const auth = getFirebaseAuth();
       await firebaseSignOut(auth).catch(() => {});
       await fetch("/api/auth/session", { method: "DELETE" }).catch(() => {});
+      lastSyncSuccessAtRef.current = 0;
       setFirebaseUser(null);
       setProfile(null);
       setPlanSummary(null);
-      if (redirectToLogin) {
-        const nextPath = explicitNext || getCurrentReturnPath(pathnameRef.current);
+      const currentPath = pathnameRef.current;
+      if (redirectToLogin && !currentPath.startsWith("/login")) {
+        const nextPath = explicitNext || getCurrentReturnPath(currentPath);
         const safeNext =
-          nextPath.startsWith("/") && !nextPath.startsWith("//")
+          nextPath.startsWith("/") &&
+          !nextPath.startsWith("//") &&
+          !nextPath.startsWith("/login")
             ? nextPath
             : "/dashboard";
         router.replace(`/login?next=${encodeURIComponent(safeNext)}`);
@@ -208,13 +238,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const current = auth.currentUser;
     if (current) {
       try {
-        const synced = await syncServerSession(current, true);
+        const synced = await performServerSync(current, true);
         if (synced.user) {
           setProfile(synced.user);
           setPlanSummary(synced.planSummary);
           return true;
         }
-        await clearInvalidSessionAndRedirect(isProtectedPath(pathname));
+        await clearInvalidSessionAndRedirect(isProtectedPath(pathnameRef.current));
         return false;
       } catch (err) {
         console.warn(
@@ -222,7 +252,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           err instanceof Error ? err.name : "unknown",
         );
         if (isInvalidSessionError(err)) {
-          await clearInvalidSessionAndRedirect(isProtectedPath(pathname));
+          await clearInvalidSessionAndRedirect(isProtectedPath(pathnameRef.current));
         }
         return false;
       }
@@ -241,13 +271,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
       }
       if (res.status === 401 || res.status === 403 || res.ok) {
-        await clearInvalidSessionAndRedirect(isProtectedPath(pathname));
+        await clearInvalidSessionAndRedirect(isProtectedPath(pathnameRef.current));
       }
       return false;
     } catch {
       return false;
     }
-  }, [clearInvalidSessionAndRedirect, pathname]);
+  }, [clearInvalidSessionAndRedirect, performServerSync]);
 
   useEffect(() => {
     void initFirebaseAnalytics();
@@ -328,10 +358,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             planSummary: ClientPlanSummary | null;
           };
           try {
-            synced = await syncServerSession(user, false);
-          } catch {
-            // Cached ID token may have just expired while the tab was idle; force-refresh once.
-            synced = await syncServerSession(user, true);
+            synced = await performServerSync(user, false);
+          } catch (firstErr) {
+            if (isInvalidSessionError(firstErr)) {
+              // Cached ID token may have just expired while the tab was idle; force-refresh once.
+              synced = await performServerSync(user, true);
+            } else {
+              throw firstErr;
+            }
           }
           if (active) {
             setProfile(synced.user);
@@ -349,6 +383,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           if (active) setLoading(false);
         }
       } else {
+        lastSyncSuccessAtRef.current = 0;
         setFirebaseUser(null);
         setProfile(null);
         setPlanSummary(null);
@@ -358,11 +393,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     });
 
     // Proactively refresh the Firebase ID token + server cookie every 45 minutes
-    // and whenever the user returns to a backgrounded tab.
+    // and when returning to a backgrounded tab (throttled so popup close / tab switches
+    // never stampede /api/auth/session).
     const refreshCookie = () => {
       const current = auth.currentUser;
       if (!current) return;
-      void syncServerSession(current, true)
+      if (pathnameRef.current.startsWith("/login")) return;
+      if (Date.now() - lastSyncSuccessAtRef.current < 60_000) return;
+      void performServerSync(current, true)
         .then((synced) => {
           if (!active) return;
           if (synced.user) setProfile(synced.user);
@@ -389,7 +427,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       clearInterval(refreshInterval);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [clearInvalidSessionAndRedirect]);
+  }, [clearInvalidSessionAndRedirect, performServerSync]);
 
   const protectedRoute = isProtectedPath(pathname);
 
@@ -441,30 +479,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } catch {
       // Ignore restricted sessionStorage errors.
     }
-    const synced = await syncServerSession(user);
+    const synced = await performServerSync(user);
     setFirebaseUser(user);
     setProfile(synced.user);
     setPlanSummary(synced.planSummary);
     return true;
-  }, [signInWithGoogleRedirect]);
+  }, [performServerSync, signInWithGoogleRedirect]);
 
   const signInWithEmail = useCallback(async (email: string, password: string) => {
     const auth = getFirebaseAuth();
     const cred = await signInWithEmailAndPassword(auth, email, password);
-    const synced = await syncServerSession(cred.user);
+    const synced = await performServerSync(cred.user);
     setFirebaseUser(cred.user);
     setProfile(synced.user);
     setPlanSummary(synced.planSummary);
-  }, []);
+  }, [performServerSync]);
 
   const signUpWithEmail = useCallback(async (email: string, password: string) => {
     const auth = getFirebaseAuth();
     const cred = await createUserWithEmailAndPassword(auth, email, password);
-    const synced = await syncServerSession(cred.user);
+    const synced = await performServerSync(cred.user);
     setFirebaseUser(cred.user);
     setProfile(synced.user);
     setPlanSummary(synced.planSummary);
-  }, []);
+  }, [performServerSync]);
 
   const signOut = useCallback(
     async (opts?: { redirectNext?: string }) => {

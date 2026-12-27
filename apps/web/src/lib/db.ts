@@ -45,15 +45,25 @@ async function withTransientDbRetry<T>(fn: () => Promise<T>, maxAttempts = 3): P
   throw lastErr;
 }
 
+const DEFAULT_POOL_MAX = process.env.VERCEL ? 3 : 5;
+const configuredPoolMax = Number.parseInt(
+  process.env.PG_POOL_MAX || String(DEFAULT_POOL_MAX),
+  10,
+);
+const POOL_MAX =
+  Number.isFinite(configuredPoolMax) && configuredPoolMax > 0
+    ? configuredPoolMax
+    : DEFAULT_POOL_MAX;
+
 const rawPool =
   globalForPg.clipstackPool ??
   new Pool({
     connectionString:
       process.env.DATABASE_URL ||
       "postgresql://clipstack:clipstack@localhost:5432/clipstack",
-    max: 15,
-    idleTimeoutMillis: 20_000,
-    connectionTimeoutMillis: 25_000,
+    max: POOL_MAX,
+    idleTimeoutMillis: 10_000,
+    connectionTimeoutMillis: 15_000,
     keepAlive: true,
     keepAliveInitialDelayMillis: 10_000,
   });
@@ -74,6 +84,7 @@ pool.on("error", (err) => {
   console.error("[web:db] Idle Postgres client error:", err.message);
 });
 
-if (process.env.NODE_ENV !== "production") {
-  globalForPg.clipstackPool = pool;
-}
+// Always cache the pool on globalThis (including production) so warm serverless
+// instances and re-evaluated route modules reuse one small pool instead of
+// spawning extra pools and exhausting Postgres connections (53000).
+globalForPg.clipstackPool = pool;

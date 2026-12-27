@@ -49,12 +49,17 @@ async function withTransientDbRetry<T>(fn: () => Promise<T>, maxAttempts = 3): P
   throw lastErr;
 }
 
+const WORKER_POOL_MAX = Math.max(
+  1,
+  Number.parseInt(process.env.PG_POOL_MAX || "5", 10) || 5,
+);
+
 export const pool = new Pool({
   connectionString:
     process.env.DATABASE_URL ||
     "postgresql://clipstack:clipstack@localhost:5432/clipstack",
-  max: 10,
-  idleTimeoutMillis: 15_000,
+  max: WORKER_POOL_MAX,
+  idleTimeoutMillis: 10_000,
   connectionTimeoutMillis: 30_000,
   keepAlive: true,
   keepAliveInitialDelayMillis: 10_000,
