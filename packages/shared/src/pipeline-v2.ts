@@ -76,13 +76,14 @@ export type JudgeRatingSource =
 
 export interface JudgedCandidate extends ExtractedCandidate {
   verdict: JudgeVerdict;
-  hook: number;
-  standalone: number;
-  payoff: number;
-  relevance: number;
+  hook: number | null;
+  standalone: number | null;
+  payoff: number | null;
+  relevance: number | null;
   bestPlatform: TargetPlatform;
   judgeReason: string;
-  editorialScore: number;
+  /** Null when all dimensions were missing/unscored (default_fallback). */
+  editorialScore: number | null;
   judgeSource?: JudgeRatingSource;
   scoreIsDefault?: boolean;
   defaultedFields?: string[];
@@ -546,6 +547,31 @@ export function computeEditorialScoreFromRubric(scores: {
 }
 
 /**
+ * Computes a 0–100 editorial score strictly from genuinely scored (1–5)
+ * dimensions. Returns `null` when no dimensions were validly scored so an
+ * unscored clip is never silently treated as a 60.
+ */
+export function computePartialEditorialScore(scores: {
+  hook: number | null;
+  standalone: number | null;
+  payoff: number | null;
+  relevance: number | null;
+}): number | null {
+  const valid = [
+    scores.hook,
+    scores.standalone,
+    scores.payoff,
+    scores.relevance,
+  ].filter(
+    (v): v is number =>
+      typeof v === "number" && Number.isFinite(v) && v >= 1 && v <= 5,
+  );
+  if (valid.length === 0) return null;
+  const sum = valid.reduce((acc, v) => acc + v, 0);
+  return Math.round((sum / (valid.length * 5)) * 100);
+}
+
+/**
  * Normalizes a free-text clip category into one of the five supported auto-lens
  * categories (`hook`, `advice`, `contrarian`, `story`, `answer`).
  */
@@ -586,13 +612,19 @@ function candidatesOverlap(
   return iou > 0.5 || containment >= 0.78;
 }
 
+function judgeSourceRank(c: JudgedCandidate): number {
+  if (c.judgeSource === "default_fallback" || c.editorialScore === null) return 2;
+  if (c.judgeSource === "judge_partial_default" || c.scoreIsDefault) return 1;
+  return 0;
+}
+
 /**
  * Selects passing candidates for the `auto` lens with no minimum count:
  * 1) Keeps ONLY candidates with verdict !== "reject" (returns [] if none pass).
  * 2) Removes post-judge overlapping duplicates (keeping the higher-scoring one).
- * 3) Favours variety: picks the top non-overlapping clip from each distinct
- *    category first, then fills remaining slots prioritizing least-represented
- *    categories while breaking ties by editorial score, payoff, and start time.
+ * 3) Ranks genuinely scored clips ahead of partial defaults ahead of unscored
+ *    fallbacks, favours category variety, and distributes ties / fallbacks
+ *    across video sections so later sections of long videos get fair coverage.
  */
 export function selectAutoClipsWithVariety(params: {
   judged: JudgedCandidate[];
@@ -605,9 +637,9 @@ export function selectAutoClipsWithVariety(params: {
     .filter((c) => c.verdict !== "reject")
     .sort(
       (a, b) =>
-        Number(Boolean(a.scoreIsDefault)) - Number(Boolean(b.scoreIsDefault)) ||
-        b.editorialScore - a.editorialScore ||
-        b.payoff - a.payoff ||
+        judgeSourceRank(a) - judgeSourceRank(b) ||
+        (b.editorialScore ?? -1) - (a.editorialScore ?? -1) ||
+        (b.payoff ?? -1) - (a.payoff ?? -1) ||
         a.startSec - b.startSec,
     );
 
@@ -616,10 +648,18 @@ export function selectAutoClipsWithVariety(params: {
   const selected: JudgedCandidate[] = [];
   const selectedIds = new Set<string>();
   const categoryCounts = new Map<string, number>();
+  const sectionCounts = new Map<number, number>();
 
   const catKey = (c: JudgedCandidate) => c.category ?? "uncategorized";
   const canPick = (c: JudgedCandidate) =>
     !selectedIds.has(c.id) && !selected.some((s) => candidatesOverlap(s, c));
+  const recordPick = (c: JudgedCandidate) => {
+    const key = catKey(c);
+    selected.push(c);
+    selectedIds.add(c.id);
+    categoryCounts.set(key, (categoryCounts.get(key) ?? 0) + 1);
+    sectionCounts.set(c.sourceChunkIdx, (sectionCounts.get(c.sourceChunkIdx) ?? 0) + 1);
+  };
 
   // Pass 1: one top non-overlapping clip per distinct category (ordered by best score)
   const categoriesByBestScore: string[] = [];
@@ -634,14 +674,22 @@ export function selectAutoClipsWithVariety(params: {
 
   for (const key of categoriesByBestScore) {
     if (selected.length >= maxTotal) break;
-    const best = passing.find((c) => catKey(c) === key && canPick(c));
-    if (!best) continue;
-    selected.push(best);
-    selectedIds.add(best.id);
-    categoryCounts.set(key, (categoryCounts.get(key) ?? 0) + 1);
+    const eligible = passing.filter((c) => catKey(c) === key && canPick(c));
+    if (eligible.length === 0) continue;
+    eligible.sort(
+      (a, b) =>
+        judgeSourceRank(a) - judgeSourceRank(b) ||
+        (b.editorialScore ?? -1) - (a.editorialScore ?? -1) ||
+        (sectionCounts.get(a.sourceChunkIdx) ?? 0) -
+          (sectionCounts.get(b.sourceChunkIdx) ?? 0) ||
+        (b.payoff ?? -1) - (a.payoff ?? -1) ||
+        a.startSec - b.startSec,
+    );
+    recordPick(eligible[0]!);
   }
 
-  // Pass 2: fill remaining slots favouring least-represented categories first
+  // Pass 2: fill remaining slots favouring scored clips, least-represented
+  // categories, highest score, and least-represented sections on ties.
   while (selected.length < maxTotal) {
     const remaining = passing.filter(canPick);
     if (remaining.length === 0) break;
@@ -649,20 +697,19 @@ export function selectAutoClipsWithVariety(params: {
     remaining.sort((a, b) => {
       const ca = categoryCounts.get(catKey(a)) ?? 0;
       const cb = categoryCounts.get(catKey(b)) ?? 0;
+      const sa = sectionCounts.get(a.sourceChunkIdx) ?? 0;
+      const sb = sectionCounts.get(b.sourceChunkIdx) ?? 0;
       return (
+        judgeSourceRank(a) - judgeSourceRank(b) ||
         ca - cb ||
-        Number(Boolean(a.scoreIsDefault)) - Number(Boolean(b.scoreIsDefault)) ||
-        b.editorialScore - a.editorialScore ||
-        b.payoff - a.payoff ||
+        (b.editorialScore ?? -1) - (a.editorialScore ?? -1) ||
+        sa - sb ||
+        (b.payoff ?? -1) - (a.payoff ?? -1) ||
         a.startSec - b.startSec
       );
     });
 
-    const pick = remaining[0]!;
-    const key = catKey(pick);
-    selected.push(pick);
-    selectedIds.add(pick.id);
-    categoryCounts.set(key, (categoryCounts.get(key) ?? 0) + 1);
+    recordPick(remaining[0]!);
   }
 
   selected.sort((a, b) => a.startSec - b.startSec);
@@ -689,9 +736,9 @@ export function selectClipsWithTopicCoverage(params: {
     .filter((c) => c.verdict !== "reject")
     .sort(
       (a, b) =>
-        Number(Boolean(a.scoreIsDefault)) - Number(Boolean(b.scoreIsDefault)) ||
-        b.editorialScore - a.editorialScore ||
-        b.payoff - a.payoff ||
+        judgeSourceRank(a) - judgeSourceRank(b) ||
+        (b.editorialScore ?? -1) - (a.editorialScore ?? -1) ||
+        (b.payoff ?? -1) - (a.payoff ?? -1) ||
         a.startSec - b.startSec,
     );
 

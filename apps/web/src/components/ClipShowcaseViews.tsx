@@ -649,11 +649,18 @@ function GridClipCard({
             })()}
           </div>
           <div className="flex items-center gap-1">
-            {!clip.score_locked && clip.edit_data?.score && (
-              <span className="font-mono-tech rounded-full bg-[#f2503f] px-2 py-0.5 text-[10px] font-bold text-white shadow-sm">
-                {Math.round(clip.edit_data.score.value)}
-              </span>
-            )}
+            {!clip.score_locked &&
+              clip.edit_data?.score &&
+              (clip.edit_data.score.value === null ||
+              clip.edit_data.score.judge_source === "default_fallback" ? (
+                <span className="font-mono-tech rounded-full bg-[#ececea]/95 px-2 py-0.5 text-[10px] font-bold text-[#555553] shadow-sm">
+                  Unscored
+                </span>
+              ) : (
+                <span className="font-mono-tech rounded-full bg-[#f2503f] px-2 py-0.5 text-[10px] font-bold text-white shadow-sm">
+                  {Math.round(clip.edit_data.score.value)}
+                </span>
+              ))}
             <span className="font-mono-tech rounded-full bg-[#111111]/80 px-2 py-0.5 text-[10px] font-semibold text-white backdrop-blur-sm">
               {Math.round(totalDur)}s
             </span>

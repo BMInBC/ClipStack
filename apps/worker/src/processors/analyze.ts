@@ -1115,12 +1115,39 @@ export function buildClipViralityScore(
     Math.min(max, Math.max(min, v));
 
   if (rawScore) {
+    const isUnscored =
+      rawScore.value === null || rawScore.judge_source === "default_fallback";
     return {
-      value: Math.round(clamp(rawScore.value, 0, 100)),
-      hook: Number(clamp(rawScore.hook, 0, 10).toFixed(1)),
-      completeness: Number(clamp(rawScore.completeness, 0, 10).toFixed(1)),
-      payoff: Number(clamp(rawScore.payoff, 0, 10).toFixed(1)),
+      value: isUnscored ? null : Math.round(clamp(rawScore.value!, 0, 100)),
+      hook:
+        !isUnscored && typeof rawScore.hook === "number"
+          ? Number(clamp(rawScore.hook, 0, 10).toFixed(1))
+          : null,
+      completeness:
+        !isUnscored && typeof rawScore.completeness === "number"
+          ? Number(clamp(rawScore.completeness, 0, 10).toFixed(1))
+          : null,
+      payoff:
+        !isUnscored && typeof rawScore.payoff === "number"
+          ? Number(clamp(rawScore.payoff, 0, 10).toFixed(1))
+          : null,
+      ...(rawScore.relevance !== undefined
+        ? {
+            relevance:
+              !isUnscored && typeof rawScore.relevance === "number"
+                ? Number(clamp(rawScore.relevance, 0, 10).toFixed(1))
+                : null,
+          }
+        : {}),
       reason: rawScore.reason.trim().slice(0, 280),
+      ...(rawScore.judge_source ? { judge_source: rawScore.judge_source } : {}),
+      ...(typeof rawScore.score_is_default === "boolean"
+        ? { score_is_default: rawScore.score_is_default }
+        : {}),
+      ...(rawScore.defaulted_fields && rawScore.defaulted_fields.length > 0
+        ? { defaulted_fields: rawScore.defaulted_fields }
+        : {}),
+      ...(rawScore.raw_ratings ? { raw_ratings: rawScore.raw_ratings } : {}),
     };
   }
 
@@ -1628,12 +1655,35 @@ export async function processAnalyzeJob(
         ];
         const hookReason = (clip.judgeReason || clip.why || "Selected clip.").slice(0, 500);
         const category = clip.category ?? null;
+        const isUnscoredFallback =
+          clip.judgeSource === "default_fallback" || clip.editorialScore === null;
         const clipScore: ClipViralityScore = {
-          value: clip.editorialScore,
-          hook: Number((clip.hook * 2).toFixed(1)),
-          completeness: Number((clip.standalone * 2).toFixed(1)),
-          payoff: Number((clip.payoff * 2).toFixed(1)),
+          value: isUnscoredFallback ? null : clip.editorialScore,
+          hook:
+            !isUnscoredFallback && clip.hook !== null
+              ? Number((clip.hook * 2).toFixed(1))
+              : null,
+          completeness:
+            !isUnscoredFallback && clip.standalone !== null
+              ? Number((clip.standalone * 2).toFixed(1))
+              : null,
+          payoff:
+            !isUnscoredFallback && clip.payoff !== null
+              ? Number((clip.payoff * 2).toFixed(1))
+              : null,
+          relevance:
+            !isUnscoredFallback && clip.relevance !== null
+              ? Number((clip.relevance * 2).toFixed(1))
+              : null,
           reason: hookReason.slice(0, 220),
+          ...(clip.judgeSource ? { judge_source: clip.judgeSource } : {}),
+          ...(typeof clip.scoreIsDefault === "boolean"
+            ? { score_is_default: clip.scoreIsDefault }
+            : {}),
+          ...(clip.defaultedFields && clip.defaultedFields.length > 0
+            ? { defaulted_fields: clip.defaultedFields }
+            : {}),
+          ...(clip.rawRatings ? { raw_ratings: clip.rawRatings } : {}),
         };
         const platformFit = computePlatformFit({
           durationSec: getSegmentsTotalDuration(singleSegment),

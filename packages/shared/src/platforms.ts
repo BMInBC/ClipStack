@@ -139,10 +139,26 @@ export function computePlatformFit(input: {
   const combinedText = `${input.title ?? ""} ${input.hookReason ?? ""} ${input.transcriptText ?? ""}`;
 
   // Base heuristic scores (0-100) from duration, pacing, virality subscores, and content cues
-  const baseVal = input.score ? Math.min(88, Math.max(62, input.score.value)) : 76;
-  const hookBoost = input.score ? (input.score.hook - 7.5) * 3 : 0;
-  const completeBoost = input.score ? (input.score.completeness - 7.5) * 3 : 0;
-  const payoffBoost = input.score ? (input.score.payoff - 7.5) * 3 : 0;
+  const hasNumericScore =
+    input.score != null &&
+    typeof input.score.value === "number" &&
+    Number.isFinite(input.score.value) &&
+    input.score.judge_source !== "default_fallback";
+  const baseVal = hasNumericScore
+    ? Math.min(88, Math.max(62, input.score!.value!))
+    : 76;
+  const hookBoost =
+    hasNumericScore && typeof input.score!.hook === "number"
+      ? (input.score!.hook - 7.5) * 3
+      : 0;
+  const completeBoost =
+    hasNumericScore && typeof input.score!.completeness === "number"
+      ? (input.score!.completeness - 7.5) * 3
+      : 0;
+  const payoffBoost =
+    hasNumericScore && typeof input.score!.payoff === "number"
+      ? (input.score!.payoff - 7.5) * 3
+      : 0;
 
   let shorts = baseVal + completeBoost * 1.1 + payoffBoost * 0.6;
   let tiktok = baseVal + hookBoost * 1.3 + (segmentCount > 1 ? 6 : 0);

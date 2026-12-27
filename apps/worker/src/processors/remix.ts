@@ -140,16 +140,40 @@ export async function processRemixJob(
             },
           ];
           const hookReason = (clip.judgeReason || clip.why).slice(0, 500);
+          const isUnscored =
+            clip.judgeSource === "default_fallback" ||
+            clip.editorialScore === null;
           prepared.push({
             title: clip.title,
             hook_reason: hookReason,
             segments: singleSeg,
             score: {
-              value: clip.editorialScore,
-              hook: Number((clip.hook * 2).toFixed(1)),
-              completeness: Number((clip.standalone * 2).toFixed(1)),
-              payoff: Number((clip.payoff * 2).toFixed(1)),
+              value: isUnscored ? null : clip.editorialScore,
+              hook:
+                !isUnscored && clip.hook !== null
+                  ? Number((clip.hook * 2).toFixed(1))
+                  : null,
+              completeness:
+                !isUnscored && clip.standalone !== null
+                  ? Number((clip.standalone * 2).toFixed(1))
+                  : null,
+              payoff:
+                !isUnscored && clip.payoff !== null
+                  ? Number((clip.payoff * 2).toFixed(1))
+                  : null,
+              relevance:
+                !isUnscored && clip.relevance !== null
+                  ? Number((clip.relevance * 2).toFixed(1))
+                  : null,
               reason: hookReason.slice(0, 220),
+              ...(clip.judgeSource ? { judge_source: clip.judgeSource } : {}),
+              ...(typeof clip.scoreIsDefault === "boolean"
+                ? { score_is_default: clip.scoreIsDefault }
+                : {}),
+              ...(clip.defaultedFields && clip.defaultedFields.length > 0
+                ? { defaulted_fields: clip.defaultedFields }
+                : {}),
+              ...(clip.rawRatings ? { raw_ratings: clip.rawRatings } : {}),
             },
             platform_fit: computePlatformFit({
               durationSec: getSegmentsTotalDuration(singleSeg),

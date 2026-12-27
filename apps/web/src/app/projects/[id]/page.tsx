@@ -5452,26 +5452,76 @@ export default function ProjectStudioPage() {
                                     </span>
                                   </div>
                                 ) : clip.edit_data?.score ? (
-                                  <div className="space-y-1.5">
-                                    <div className="flex items-center justify-between gap-2">
-                                      <div className="flex items-center gap-2">
-                                        <span className="font-mono-tech rounded-full bg-[#f2503f] px-2.5 py-0.5 text-[10px] font-bold text-white">
-                                          {Math.round(clip.edit_data.score.value)}/100
-                                        </span>
-                                        <span className="text-[10px] font-medium text-[#9a9a98]">
-                                          Estimate (not a prediction)
-                                        </span>
+                                  (() => {
+                                    const sc = clip.edit_data.score;
+                                    const isUnscored =
+                                      sc.value === null ||
+                                      sc.judge_source === "default_fallback";
+                                    const isPartial =
+                                      !isUnscored &&
+                                      (sc.judge_source === "judge_partial_default" ||
+                                        Boolean(sc.score_is_default));
+                                    if (isUnscored) {
+                                      return (
+                                        <div className="space-y-1.5">
+                                          <div className="flex items-center justify-between gap-2">
+                                            <div className="flex items-center gap-2">
+                                              <span className="font-mono-tech rounded-full border border-[#d6d6d0] bg-[#ececea] px-2.5 py-0.5 text-[10px] font-bold text-[#555553]">
+                                                Unscored
+                                              </span>
+                                              <span className="text-[10px] font-medium text-[#9a9a98]">
+                                                Not scored by AI judge
+                                              </span>
+                                            </div>
+                                          </div>
+                                          {sc.reason && (
+                                            <p className="text-[11px] text-[#6f6f6d]">
+                                              {sc.reason}
+                                            </p>
+                                          )}
+                                        </div>
+                                      );
+                                    }
+                                    return (
+                                      <div className="space-y-1.5">
+                                        <div className="flex items-center justify-between gap-2">
+                                          <div className="flex items-center gap-2">
+                                            <span className="font-mono-tech rounded-full bg-[#f2503f] px-2.5 py-0.5 text-[10px] font-bold text-white">
+                                              {Math.round(sc.value!)}/100
+                                            </span>
+                                            <span className="text-[10px] font-medium text-[#9a9a98]">
+                                              {isPartial
+                                                ? "Partial score (some criteria unscored)"
+                                                : "Estimate (not a prediction)"}
+                                            </span>
+                                          </div>
+                                          <div className="flex items-center gap-2 text-[10px] text-[#6f6f6d]">
+                                            <span>
+                                              Hook{" "}
+                                              {typeof sc.hook === "number"
+                                                ? sc.hook.toFixed(1)
+                                                : "–"}
+                                            </span>
+                                            <span>
+                                              Complete{" "}
+                                              {typeof sc.completeness === "number"
+                                                ? sc.completeness.toFixed(1)
+                                                : "–"}
+                                            </span>
+                                            <span>
+                                              Payoff{" "}
+                                              {typeof sc.payoff === "number"
+                                                ? sc.payoff.toFixed(1)
+                                                : "–"}
+                                            </span>
+                                          </div>
+                                        </div>
+                                        <p className="text-[11px] text-[#6f6f6d]">
+                                          {sc.reason}
+                                        </p>
                                       </div>
-                                      <div className="flex items-center gap-2 text-[10px] text-[#6f6f6d]">
-                                        <span>Hook {clip.edit_data.score.hook.toFixed(1)}</span>
-                                        <span>Complete {clip.edit_data.score.completeness.toFixed(1)}</span>
-                                        <span>Payoff {clip.edit_data.score.payoff.toFixed(1)}</span>
-                                      </div>
-                                    </div>
-                                    <p className="text-[11px] text-[#6f6f6d]">
-                                      {clip.edit_data.score.reason}
-                                    </p>
-                                  </div>
+                                    );
+                                  })()
                                 ) : (
                                   <span className="text-[11px] text-[#9a9a98]">
                                     Virality score estimate unavailable for this clip.

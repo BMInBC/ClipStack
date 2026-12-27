@@ -28,12 +28,28 @@ export interface ReframeKeyframe {
   y: number;
 }
 
+export type ClipScoreSource =
+  | "judge"
+  | "judge_partial_default"
+  | "default_fallback";
+
 export interface ClipViralityScore {
-  value: number;
-  hook: number;
-  completeness: number;
-  payoff: number;
+  /** Null when the clip was not genuinely scored by the Judge (default_fallback). */
+  value: number | null;
+  hook: number | null;
+  completeness: number | null;
+  payoff: number | null;
+  relevance?: number | null;
   reason: string;
+  judge_source?: ClipScoreSource;
+  score_is_default?: boolean;
+  defaulted_fields?: string[];
+  raw_ratings?: {
+    hook: unknown;
+    standalone: unknown;
+    payoff: unknown;
+    relevance: unknown;
+  };
 }
 
 export interface ClipPackagingData {
