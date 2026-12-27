@@ -376,8 +376,57 @@ export function buildRenderFfmpegArgs(
   return args;
 }
 
+export const RENDER_CAPTION_TIMING_OFFSET_SEC = -0.08;
+
+export interface BuildRenderCaptionsOptions {
+  words: WordToken[];
+  segments: ClipSegment[];
+  brandKit: BrandKit;
+  captionPreset: string;
+  playResX: number;
+  playResY: number;
+  timingOffsetSec?: number;
+}
+
+/**
+ * Generates ASS and SRT captions together in the worker AFTER audio-aware
+ * segment boundaries are finalized, using the exact same segments, user-edited
+ * transcript words, wordsPerLine, and timing offset so ASS, SRT, and audio agree.
+ */
+export function buildRenderCaptions(opts: BuildRenderCaptionsOptions): {
+  ass: string;
+  srt: string;
+} {
+  const startSec = opts.segments[0]!.start_sec;
+  const endSec = opts.segments[opts.segments.length - 1]!.end_sec;
+  const timingOffsetSec = opts.timingOffsetSec ?? RENDER_CAPTION_TIMING_OFFSET_SEC;
+
+  const ass = generateAssCaptions({
+    words: opts.words,
+    clipStartSec: startSec,
+    clipEndSec: endSec,
+    segments: opts.segments,
+    brandKit: opts.brandKit,
+    captionPreset: opts.captionPreset,
+    playResX: opts.playResX,
+    playResY: opts.playResY,
+    timingOffsetSec,
+  });
+
+  const srt = generateSrtCaptions({
+    words: opts.words,
+    clipStartSec: startSec,
+    clipEndSec: endSec,
+    segments: opts.segments,
+    wordsPerLine: opts.brandKit.wordsPerLine,
+    timingOffsetSec,
+  });
+
+  return { ass, srt };
+}
+
 export async function processRenderJob(payload: RenderJobPayload): Promise<void> {
-  const { projectId, clipId, assContent } = payload;
+  const { projectId, clipId } = payload;
   const workDir = path.join(os.tmpdir(), "jobs", `render-${clipId}`);
 
   try {
@@ -630,26 +679,13 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
       }
     }
 
-    const finalAss =
-      assContent ||
-      generateAssCaptions({
-        words,
-        clipStartSec: startSec,
-        clipEndSec: endSec,
-        segments,
-        brandKit,
-        captionPreset: editData.captions.style_id || row.caption_preset,
-        playResX: outW,
-        playResY: outH,
-        timingOffsetSec: -0.08,
-      });
-
-    const finalSrt = generateSrtCaptions({
+    const { ass: finalAss, srt: finalSrt } = buildRenderCaptions({
       words,
-      clipStartSec: startSec,
-      clipEndSec: endSec,
       segments,
-      wordsPerLine: brandKit.wordsPerLine,
+      brandKit,
+      captionPreset: editData.captions.style_id || row.caption_preset,
+      playResX: outW,
+      playResY: outH,
     });
 
     await Promise.all([

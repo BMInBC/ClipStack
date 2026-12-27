@@ -8,9 +8,7 @@ import {
   type ClipSegment,
   DEFAULT_BRAND_KIT,
   evaluateDailyExportCap,
-  generateAssCaptions,
   getPlanConfig,
-  getResolutionDimensions,
   hasPlanFeature,
   type LayoutMode,
   normalizeClipEditData,
@@ -193,22 +191,6 @@ export async function POST(
       : { ...DEFAULT_BRAND_KIT };
     const words = Array.isArray(row.words) ? row.words : [];
 
-    const { width: playResX, height: playResY } = getResolutionDimensions(
-      requestedAspect,
-      requestedResolution,
-    );
-
-    const assContent = generateAssCaptions({
-      words,
-      clipStartSec: startSec,
-      clipEndSec: endSec,
-      segments,
-      brandKit,
-      captionPreset: editData.captions.style_id || row.caption_preset,
-      playResX,
-      playResY,
-    });
-
     const updatedEditData: ClipEditData = {
       ...editData,
       output: {
@@ -278,7 +260,6 @@ export async function POST(
       await addMediaRenderJob("render", {
         projectId: row.project_id,
         clipId: row.clip_id,
-        assContent,
         resolution: requestedResolution,
         aspectRatio: requestedAspect,
         timelineClip: timeline.clips[0],

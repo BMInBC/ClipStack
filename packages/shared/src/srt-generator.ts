@@ -27,6 +27,8 @@ export interface GenerateSrtOptions {
   clipEndSec: number;
   segments?: ClipSegment[];
   wordsPerLine?: number;
+  /** Shifts caption timestamps in seconds (negative = earlier to match ASS/audio onset). */
+  timingOffsetSec?: number;
 }
 
 /**
@@ -39,6 +41,7 @@ export function generateSrtCaptions(options: GenerateSrtOptions): string {
     clipEndSec,
     segments,
     wordsPerLine = 5,
+    timingOffsetSec = 0,
   } = options;
   const normalizedSegments = normalizeClipSegments(
     clipStartSec,
@@ -46,20 +49,48 @@ export function generateSrtCaptions(options: GenerateSrtOptions): string {
     segments,
   );
   const rebased = sliceAndRebaseWordsForSegments(words, normalizedSegments);
+  const totalClipDur = normalizedSegments.reduce(
+    (acc, seg) => acc + Math.max(0, seg.end_sec - seg.start_sec),
+    0,
+  );
+  const shiftedRebased =
+    timingOffsetSec !== 0
+      ? rebased.map((token) => {
+          const s = Math.max(0, Number((token.s + timingOffsetSec).toFixed(3)));
+          const e = Math.min(
+            totalClipDur,
+            Math.max(s + 0.02, Number((token.e + timingOffsetSec).toFixed(3))),
+          );
+          return { ...token, s, e };
+        })
+      : rebased;
   const chunkSize = Math.max(1, Math.min(12, wordsPerLine));
+
+  const lines: WordToken[][] = [];
+  for (let i = 0; i < shiftedRebased.length; i += chunkSize) {
+    lines.push(shiftedRebased.slice(i, i + chunkSize));
+  }
 
   const blocks: string[] = [];
   let cueIndex = 1;
 
-  for (let i = 0; i < rebased.length; i += chunkSize) {
-    const chunk = rebased.slice(i, i + chunkSize);
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const chunk = lines[lineIdx]!;
     const first = chunk[0];
     const last = chunk[chunk.length - 1];
     if (!first || !last) continue;
 
+    const nextFirst = lines[lineIdx + 1]?.[0];
+    const lineStart = first.s;
+    const rawLineEnd = last.e;
+    const lineEnd =
+      nextFirst && nextFirst.s > lineStart
+        ? Math.min(rawLineEnd, nextFirst.s)
+        : rawLineEnd;
+
     const text = chunk.map((w) => w.w).join(" ");
     blocks.push(
-      `${cueIndex}\n${formatSrtTimestamp(first.s)} --> ${formatSrtTimestamp(last.e)}\n${text}`,
+      `${cueIndex}\n${formatSrtTimestamp(lineStart)} --> ${formatSrtTimestamp(lineEnd)}\n${text}`,
     );
     cueIndex += 1;
   }
