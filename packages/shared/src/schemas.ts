@@ -296,7 +296,7 @@ export const teamInviteSchema = z.object({
 });
 
 export const teamMemberUpdateSchema = z.object({
-  role: z.enum(["owner", "editor", "viewer"]).optional(),
+  role: z.enum(["editor", "viewer"]).optional(),
   monthly_credit_cap: z.number().int().nonnegative().max(100000).nullable().optional(),
 });
 

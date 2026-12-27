@@ -49,6 +49,24 @@ export async function PATCH(
       );
     }
 
+    const targetRes = await pool.query<{ user_id: string; role: string }>(
+      "SELECT user_id, role FROM team_members WHERE id = $1 AND team_id = $2",
+      [memberId, summary.team.id],
+    );
+    const target = targetRes.rows[0];
+    if (!target) {
+      return NextResponse.json({ error: "Member not found" }, { status: 404 });
+    }
+    if (
+      parsed.data.role !== undefined &&
+      target.user_id === summary.team.owner_user_id
+    ) {
+      return NextResponse.json(
+        { error: "The team owner's role cannot be changed." },
+        { status: 400 },
+      );
+    }
+
     values.push(memberId, summary.team.id);
     const res = await pool.query(
       `UPDATE team_members

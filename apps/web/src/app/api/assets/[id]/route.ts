@@ -1,7 +1,9 @@
 import { NextResponse } from "next/server";
 import { assetUpdateSchema } from "@clipstack/shared";
+import { evaluateAssetEditPermission } from "@/lib/asset-permissions";
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { pool } from "@/lib/db";
+import { resolveProjectAccess } from "@/lib/workspace";
 
 export async function PATCH(
   request: Request,
@@ -22,15 +24,33 @@ export async function PATCH(
       );
     }
 
+    const lookup = await pool.query<{ id: string; project_id: string }>(
+      "SELECT id, project_id FROM written_assets WHERE id = $1",
+      [id],
+    );
+    const existing = lookup.rows[0];
+    if (!existing) {
+      return NextResponse.json(
+        { error: "Written asset not found" },
+        { status: 404 },
+      );
+    }
+
+    const access = await resolveProjectAccess(auth.user.id, existing.project_id);
+    const decision = evaluateAssetEditPermission(access);
+    if (!decision.allowed) {
+      return NextResponse.json(
+        { error: decision.error },
+        { status: decision.status },
+      );
+    }
+
     const res = await pool.query(
-      `UPDATE written_assets wa
+      `UPDATE written_assets
        SET content_md = $1, updated_at = NOW()
-       FROM projects p
-       WHERE wa.project_id = p.id
-         AND wa.id = $2
-         AND p.user_id = $3
-       RETURNING wa.id, wa.project_id, wa.clip_id, wa.platform, wa.content_md, wa.updated_at`,
-      [parsed.data.content_md, id, auth.user.id],
+       WHERE id = $2
+       RETURNING id, project_id, clip_id, platform, content_md, updated_at`,
+      [parsed.data.content_md, id],
     );
 
     const asset = res.rows[0];
