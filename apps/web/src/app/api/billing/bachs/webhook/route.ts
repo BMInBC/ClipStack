@@ -1,12 +1,12 @@
 import { NextResponse } from "next/server";
 import { isAdminEmail, type SubscriptionStatus } from "@clipstack/shared";
+import { normalizeDocId, nowIso } from "@clipstack/shared/firestore";
 import {
   recordAndApplyBachsUpgrade,
   resolvePaidPlanTierFromBachsPayload,
   verifyBachsWebhookSignature,
 } from "@/lib/bachs";
-import { pool } from "@/lib/db";
-import { ensureAppSchema } from "@/lib/schema";
+import { COLLECTIONS, db } from "@/lib/db";
 
 interface BachsWebhookPayload {
   id?: string;
@@ -41,38 +41,73 @@ async function resolveUserId(params: {
     typeof params.metadataUserId === "string" &&
     params.metadataUserId.trim().length > 0
   ) {
-    const byId = await pool.query<{ id: string }>(
-      "SELECT id FROM users WHERE id = $1 LIMIT 1",
-      [params.metadataUserId.trim()],
-    );
-    if (byId.rows[0]?.id) return byId.rows[0].id;
+    const snap = await db
+      .collection(COLLECTIONS.users)
+      .doc(params.metadataUserId.trim())
+      .get();
+    if (snap.exists) return snap.id;
   }
 
   if (params.subscriptionId) {
-    const bySub = await pool.query<{ id: string }>(
-      "SELECT id FROM users WHERE bachs_subscription_id = $1 LIMIT 1",
-      [params.subscriptionId],
-    );
-    if (bySub.rows[0]?.id) return bySub.rows[0].id;
+    const snap = await db
+      .collection(COLLECTIONS.users)
+      .where("bachs_subscription_id", "==", params.subscriptionId)
+      .limit(1)
+      .get();
+    if (!snap.empty) return snap.docs[0]!.id;
   }
 
   if (params.customerId) {
-    const byCust = await pool.query<{ id: string }>(
-      "SELECT id FROM users WHERE bachs_customer_id = $1 LIMIT 1",
-      [params.customerId],
-    );
-    if (byCust.rows[0]?.id) return byCust.rows[0].id;
+    const snap = await db
+      .collection(COLLECTIONS.users)
+      .where("bachs_customer_id", "==", params.customerId)
+      .limit(1)
+      .get();
+    if (!snap.empty) return snap.docs[0]!.id;
   }
 
   if (params.email) {
-    const byEmail = await pool.query<{ id: string }>(
-      "SELECT id FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1",
-      [params.email.trim()],
-    );
-    if (byEmail.rows[0]?.id) return byEmail.rows[0].id;
+    const snap = await db
+      .collection(COLLECTIONS.users)
+      .where("email", "==", params.email.trim().toLowerCase())
+      .limit(1)
+      .get();
+    if (!snap.empty) return snap.docs[0]!.id;
   }
 
   return null;
+}
+
+async function writeBillingEventIdempotent(doc: {
+  eventKey: string;
+  eventType: string;
+  userId: string;
+  planTier: string | null;
+  amountMinor: number | null;
+  currency: string;
+  reference: string | null;
+  subscriptionId: string | null;
+  rawPayload: unknown;
+}): Promise<void> {
+  const docId = normalizeDocId(doc.eventKey);
+  const ref = db.collection(COLLECTIONS.billingEvents).doc(docId);
+  const snap = await ref.get();
+  if (!snap.exists) {
+    await ref.set({
+      id: docId,
+      provider: "bachs",
+      event_key: doc.eventKey,
+      event_type: doc.eventType,
+      user_id: doc.userId,
+      plan_tier: doc.planTier,
+      amount_kobo: doc.amountMinor,
+      currency: doc.currency,
+      reference: doc.reference,
+      subscription_code: doc.subscriptionId,
+      raw_payload: doc.rawPayload ?? {},
+      created_at: nowIso(),
+    });
+  }
 }
 
 export async function POST(request: Request) {
@@ -106,8 +141,6 @@ export async function POST(request: Request) {
       return NextResponse.json({ received: true });
     }
 
-    await ensureAppSchema();
-
     const customerId = rawData.customer_id ?? rawData.customer?.id ?? null;
     const subscriptionId =
       eventType.startsWith("customer.subscription.")
@@ -140,6 +173,7 @@ export async function POST(request: Request) {
         : typeof rawData.amount === "number"
           ? rawData.amount
           : null;
+    const currency = (rawData.currency || "USD").toUpperCase();
 
     if (
       eventType === "checkout.completed" ||
@@ -159,7 +193,7 @@ export async function POST(request: Request) {
           userId,
           planTier,
           amountMinor,
-          currency: rawData.currency ?? "USD",
+          currency,
           reference,
           customerId,
           subscriptionId,
@@ -171,15 +205,16 @@ export async function POST(request: Request) {
       return NextResponse.json({ received: true });
     }
 
+    const userRef = db.collection(COLLECTIONS.users).doc(userId);
+
     if (eventType === "customer.subscription.updated") {
-      const subStatus: SubscriptionStatus =
-        rawData.cancel_at_period_end
-          ? "non_renewing"
-          : rawData.status === "past_due"
-            ? "past_due"
-            : rawData.status === "canceled" || rawData.status === "cancelled"
-              ? "cancelled"
-              : "active";
+      const subStatus: SubscriptionStatus = rawData.cancel_at_period_end
+        ? "non_renewing"
+        : rawData.status === "past_due"
+          ? "past_due"
+          : rawData.status === "canceled" || rawData.status === "cancelled"
+            ? "cancelled"
+            : "active";
 
       const planTier = resolvePaidPlanTierFromBachsPayload({
         productId,
@@ -187,101 +222,66 @@ export async function POST(request: Request) {
         amountCents: amountMinor,
       });
 
-      await pool.query(
-        `INSERT INTO billing_events (
-           provider, event_key, event_type, user_id, plan_tier, amount_kobo, currency, reference, subscription_code, raw_payload
-         ) VALUES ('bachs', $1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
-         ON CONFLICT (event_key) DO NOTHING`,
-        [
-          eventKey,
-          eventType,
-          userId,
-          planTier,
-          amountMinor,
-          (rawData.currency || "USD").toUpperCase(),
-          reference,
-          subscriptionId,
-          JSON.stringify(payload),
-        ],
-      );
+      await writeBillingEventIdempotent({
+        eventKey,
+        eventType,
+        userId,
+        planTier,
+        amountMinor,
+        currency,
+        reference,
+        subscriptionId,
+        rawPayload: payload,
+      });
 
-      await pool.query(
-        `UPDATE users
-         SET subscription_status = $2,
-             plan_tier = COALESCE($3, plan_tier),
-             bachs_customer_id = COALESCE($4, bachs_customer_id),
-             bachs_subscription_id = COALESCE($5, bachs_subscription_id),
-             current_period_end = COALESCE($6::timestamptz, current_period_end)
-         WHERE id = $1`,
-        [
-          userId,
-          subStatus,
-          planTier,
-          customerId,
-          subscriptionId,
-          rawData.current_period_end ?? null,
-        ],
-      );
-
+      const patch: Record<string, unknown> = { subscription_status: subStatus };
+      if (planTier) patch.plan_tier = planTier;
+      if (customerId) patch.bachs_customer_id = customerId;
+      if (subscriptionId) patch.bachs_subscription_id = subscriptionId;
+      if (rawData.current_period_end) {
+        patch.current_period_end = rawData.current_period_end;
+      }
+      await userRef.update(patch);
       return NextResponse.json({ received: true });
     }
 
     if (eventType === "collection.failed") {
-      await pool.query(
-        `INSERT INTO billing_events (
-           provider, event_key, event_type, user_id, plan_tier, amount_kobo, currency, reference, subscription_code, raw_payload
-         ) VALUES ('bachs', $1, $2, $3, NULL, $4, $5, $6, $7, $8::jsonb)
-         ON CONFLICT (event_key) DO NOTHING`,
-        [
-          eventKey,
-          eventType,
-          userId,
-          amountMinor,
-          (rawData.currency || "USD").toUpperCase(),
-          reference,
-          subscriptionId,
-          JSON.stringify(payload),
-        ],
-      );
-      await pool.query(
-        `UPDATE users SET subscription_status = 'past_due' WHERE id = $1`,
-        [userId],
-      );
+      await writeBillingEventIdempotent({
+        eventKey,
+        eventType,
+        userId,
+        planTier: null,
+        amountMinor,
+        currency,
+        reference,
+        subscriptionId,
+        rawPayload: payload,
+      });
+      await userRef.update({ subscription_status: "past_due" });
       return NextResponse.json({ received: true });
     }
 
     if (eventType === "customer.subscription.deleted") {
-      const userRes = await pool.query<{ email: string }>(
-        "SELECT email FROM users WHERE id = $1 LIMIT 1",
-        [userId],
-      );
-      const userEmail = userRes.rows[0]?.email;
+      const userSnap = await userRef.get();
+      const userEmail = userSnap.data()?.email as string | undefined;
       const downgradeTier = isAdminEmail(userEmail) ? "pro" : "free";
 
-      await pool.query(
-        `INSERT INTO billing_events (
-           provider, event_key, event_type, user_id, plan_tier, amount_kobo, currency, reference, subscription_code, raw_payload
-         ) VALUES ('bachs', $1, $2, $3, $4, NULL, $5, $6, $7, $8::jsonb)
-         ON CONFLICT (event_key) DO NOTHING`,
-        [
-          eventKey,
-          eventType,
-          userId,
-          downgradeTier,
-          (rawData.currency || "USD").toUpperCase(),
-          reference,
-          subscriptionId,
-          JSON.stringify(payload),
-        ],
-      );
+      await writeBillingEventIdempotent({
+        eventKey,
+        eventType,
+        userId,
+        planTier: downgradeTier,
+        amountMinor: null,
+        currency,
+        reference,
+        subscriptionId,
+        rawPayload: payload,
+      });
 
-      await pool.query(
-        `UPDATE users
-         SET plan_tier = $2,
-             subscription_status = 'cancelled'
-         WHERE id = $1`,
-        [userId, downgradeTier],
-      );
+      await userRef.update({
+        plan_tier: downgradeTier,
+        subscription_status: "cancelled",
+      });
       return NextResponse.json({ received: true });
     }
 

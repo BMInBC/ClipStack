@@ -2,14 +2,18 @@ import { mkdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { CropKeyframe, TrackFacesJobPayload } from "@clipstack/shared";
-import { downloadObjectToFile } from "@clipstack/shared/storage";
-import { ensureWorkerSchema, pool } from "../db.js";
+import { COLLECTIONS, nowIso } from "@clipstack/shared/firestore";
+import {
+  downloadObjectToFile,
+  faceTrackBlobKey,
+  putJsonToS3,
+} from "@clipstack/shared/storage";
+import { db } from "../db.js";
 import { trackSpeakerInVideo } from "../face-tracker.js";
 
 /**
- * Compute lightweight preview face-tracking keyframes in the background so
- * ingest never blocks transcription or clip finding. Export renders always
- * compute their own per-clip tracking.
+ * Compute lightweight preview face-tracking keyframes in the background and
+ * store them in R2 (avoids Firestore's 1 MiB doc cap and egress fees).
  */
 export async function processTrackFacesJob(
   payload: TrackFacesJobPayload,
@@ -18,32 +22,23 @@ export async function processTrackFacesJob(
   const workDir = path.join(os.tmpdir(), "jobs", `track-faces-${projectId}-${Date.now()}`);
 
   try {
-    await ensureWorkerSchema();
-    const res = await pool.query<{
-      proxy_r2_key: string | null;
-      width: number | null;
-      height: number | null;
-      duration_sec: string | null;
-    }>(
-      `SELECT proxy_r2_key, width, height, duration_sec
-       FROM projects
-       WHERE id = $1`,
-      [projectId],
-    );
+    const snap = await db.collection(COLLECTIONS.projects).doc(projectId).get();
+    if (!snap.exists) return;
+    const project = snap.data() as Record<string, unknown>;
+    const proxyKey =
+      typeof project.proxy_r2_key === "string" ? project.proxy_r2_key : null;
+    if (!proxyKey) return;
 
-    const project = res.rows[0];
-    if (!project?.proxy_r2_key) return;
-
-    const width = project.width ?? 0;
-    const height = project.height ?? 0;
+    const width = Number(project.width ?? 0) || 0;
+    const height = Number(project.height ?? 0) || 0;
     if (width <= 0 || height <= 0 || width / Math.max(1, height) <= 0.62) {
       return;
     }
 
-    const durationSec = Number.parseFloat(project.duration_sec ?? "0") || 0;
+    const durationSec = Number.parseFloat(String(project.duration_sec ?? "0")) || 0;
     await mkdir(workDir, { recursive: true });
     const proxyPath = path.join(workDir, "proxy.mp4");
-    await downloadObjectToFile(project.proxy_r2_key, proxyPath);
+    await downloadObjectToFile(proxyKey, proxyPath);
 
     const fps = durationSec <= 300 ? 1 : durationSec <= 1200 ? 0.5 : 0.25;
     const faceTrack: CropKeyframe[] = await trackSpeakerInVideo({
@@ -54,10 +49,12 @@ export async function processTrackFacesJob(
     });
 
     if (faceTrack.length > 0) {
-      await pool.query(
-        "UPDATE projects SET face_track = $1::jsonb WHERE id = $2",
-        [JSON.stringify(faceTrack), projectId],
-      );
+      const key = faceTrackBlobKey(projectId);
+      await putJsonToS3(key, faceTrack);
+      await db.collection(COLLECTIONS.projects).doc(projectId).update({
+        face_track_r2_key: key,
+        updated_at: nowIso(),
+      });
     }
   } catch (err) {
     console.warn(

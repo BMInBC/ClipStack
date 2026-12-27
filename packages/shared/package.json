@@ -13,6 +13,10 @@
     "./storage": {
       "types": "./dist/storage.d.ts",
       "import": "./dist/storage.js"
+    },
+    "./firestore": {
+      "types": "./dist/firestore.d.ts",
+      "import": "./dist/firestore.js"
     }
   },
   "scripts": {
@@ -23,6 +27,7 @@
   "dependencies": {
     "@aws-sdk/client-s3": "^3.750.0",
     "@aws-sdk/s3-request-presigner": "^3.750.0",
+    "firebase-admin": "^14.7.0",
     "zod": "^3.24.2"
   },
   "devDependencies": {

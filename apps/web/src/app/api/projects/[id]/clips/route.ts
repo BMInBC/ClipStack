@@ -5,8 +5,9 @@ import {
   normalizeClipEditData,
   normalizeClipSegments,
 } from "@clipstack/shared";
+import { newId, nowIso } from "@clipstack/shared/firestore";
 import { requireAuthenticatedUser } from "@/lib/auth";
-import { pool } from "@/lib/db";
+import { COLLECTIONS, db } from "@/lib/db";
 import { syncWebProjectEditTimeline } from "@/lib/timeline-sync";
 import {
   requireProjectRole,
@@ -101,62 +102,27 @@ export async function POST(
       captionPreset,
     });
 
-    const insertRes = await pool.query<{
-      id: string;
-      project_id: string;
-      title: string;
-      hook_reason: string;
-      start_sec: string;
-      end_sec: string;
-      segments: unknown;
-      layout_mode: string;
-      crop_config: { xOffsetRatio: number; autoTrack: boolean };
-      caption_preset: string;
-      edit_data: Record<string, unknown>;
-      status: string;
-      output_r2_key: string | null;
-      srt_r2_key: string | null;
-      created_at: string;
-    }>(
-      `INSERT INTO clips (
-         project_id,
-         title,
-         hook_reason,
-         start_sec,
-         end_sec,
-         segments,
-         layout_mode,
-         crop_config,
-         caption_preset,
-         edit_data,
-         status
-       )
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8::jsonb, $9, $10::jsonb, 'draft')
-       RETURNING id, project_id, title, hook_reason, start_sec, end_sec,
-                 segments, layout_mode, crop_config, caption_preset, edit_data,
-                 status, output_r2_key, srt_r2_key, created_at`,
-      [
-        id,
-        title,
-        hookReason,
-        startSec,
-        endSec,
-        JSON.stringify(segments),
-        layoutMode,
-        JSON.stringify(cropConfig),
-        captionPreset,
-        JSON.stringify(editData),
-      ],
-    );
+    const clipId = newId();
+    const inserted = {
+      id: clipId,
+      project_id: id,
+      title,
+      hook_reason: hookReason,
+      start_sec: startSec,
+      end_sec: endSec,
+      segments,
+      layout_mode: layoutMode,
+      crop_config: cropConfig,
+      caption_preset: captionPreset,
+      category: null,
+      edit_data: editData,
+      status: "draft",
+      output_r2_key: null,
+      srt_r2_key: null,
+      created_at: nowIso(),
+    };
 
-    const inserted = insertRes.rows[0];
-    if (!inserted) {
-      return NextResponse.json(
-        { error: "Failed to create clip" },
-        { status: 500 },
-      );
-    }
-
+    await db.collection(COLLECTIONS.clips).doc(clipId).set(inserted);
     await syncWebProjectEditTimeline(id);
 
     const viralityAllowed = hasPlanFeature(
@@ -178,8 +144,8 @@ export async function POST(
       {
         clip: {
           ...inserted,
-          start_sec: Number(inserted.start_sec),
-          end_sec: Number(inserted.end_sec),
+          start_sec: startSec,
+          end_sec: endSec,
           segments,
           edit_data: gatedEditData,
           score_locked: !viralityAllowed,

@@ -3,8 +3,9 @@ import { readdir, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { ProjectSseEvent } from "@clipstack/shared";
+import { COLLECTIONS, nowIso } from "@clipstack/shared/firestore";
 import { refundProjectAnalysisCredits, type RefundResult } from "./credits.js";
-import { ensureWorkerSchema, pool } from "./db.js";
+import { db } from "./db.js";
 import { mediaFastQueue, publishProjectEvent } from "./redis.js";
 
 const WATCHDOG_INTERVAL_MS = Number.parseInt(
@@ -33,11 +34,20 @@ export interface QueueJobLike {
   discard?: () => void;
 }
 
+export interface StaleProjectRow {
+  id: string;
+  status: string;
+  stale_ms: number;
+}
+
 export interface WatchdogDeps {
-  query?: (
-    sql: string,
-    values?: unknown[],
-  ) => Promise<{ rowCount: number | null; rows: Record<string, unknown>[] }>;
+  markFailed?: (
+    projectId: string,
+    expectedStatus: string,
+    message: string,
+    fencedRunId: string,
+  ) => Promise<boolean>;
+  listStaleProjects?: (minStallMs: number) => Promise<StaleProjectRow[]>;
   publish?: (event: ProjectSseEvent) => Promise<void>;
   refund?: (projectId: string) => Promise<RefundResult>;
   getJobs?: (
@@ -84,34 +94,64 @@ async function cleanupStaleWorkDirs(): Promise<void> {
   }
 }
 
+async function defaultMarkFailed(
+  projectId: string,
+  expectedStatus: string,
+  message: string,
+  fencedRunId: string,
+): Promise<boolean> {
+  const ref = db.collection(COLLECTIONS.projects).doc(projectId);
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) return false;
+    if (snap.data()?.status !== expectedStatus) return false;
+    tx.update(ref, {
+      status: "failed",
+      error_message: message,
+      progress_percent: null,
+      progress_label: null,
+      pipeline_run_id: fencedRunId,
+      updated_at: nowIso(),
+    });
+    return true;
+  });
+}
+
+async function defaultListStaleProjects(minStallMs: number): Promise<StaleProjectRow[]> {
+  const cutoffIso = new Date(Date.now() - minStallMs).toISOString();
+  const snap = await db
+    .collection(COLLECTIONS.projects)
+    .where("status", "in", ["ingesting", "transcribing", "analyzing"])
+    .where("updated_at", "<", cutoffIso)
+    .limit(25)
+    .get();
+  const now = Date.now();
+  return snap.docs.map((doc) => {
+    const d = doc.data() as Record<string, unknown>;
+    const updatedMs = Date.parse(String(d.updated_at ?? "")) || 0;
+    return {
+      id: doc.id,
+      status: String(d.status ?? ""),
+      stale_ms: Math.max(0, now - updatedMs),
+    };
+  });
+}
+
 export async function failStalledProject(
   projectId: string,
   expectedStatus: string,
   reason: string,
   deps?: WatchdogDeps,
 ): Promise<{ markedFailed: boolean; refunded: number }> {
-  const query = deps?.query ?? ((sql, values) => pool.query(sql, values));
+  const markFailed = deps?.markFailed ?? defaultMarkFailed;
   const publish = deps?.publish ?? publishProjectEvent;
   const refund = deps?.refund ?? refundProjectAnalysisCredits;
 
   const message =
     "Processing stopped unexpectedly before finishing. Your video is saved — click Try again to restart.";
-  // Rotate pipeline_run_id atomically so the stalled run is fenced off and
-  // cannot save clips or mark the project ready if it wakes up later.
   const fencedRunId = `watchdog-failed-${randomUUID()}`;
-  const res = await query(
-    `UPDATE projects
-     SET status = 'failed',
-         error_message = $3,
-         progress_percent = NULL,
-         progress_label = NULL,
-         pipeline_run_id = $4,
-         updated_at = NOW()
-     WHERE id = $1 AND status = $2
-     RETURNING id`,
-    [projectId, expectedStatus, message, fencedRunId],
-  );
-  if ((res.rowCount ?? res.rows.length) === 0) {
+  const updated = await markFailed(projectId, expectedStatus, message, fencedRunId);
+  if (!updated) {
     return { markedFailed: false, refunded: 0 };
   }
 
@@ -124,7 +164,7 @@ export async function failStalledProject(
     status: "failed",
     errorMessage: message,
     runId: fencedRunId,
-    timestamp: new Date().toISOString(),
+    timestamp: nowIso(),
   }).catch(() => {});
 
   let refunded = 0;
@@ -146,7 +186,7 @@ export async function failStalledProject(
 export async function sweepStalledProjects(
   deps?: WatchdogDeps,
 ): Promise<{ failedProjects: string[]; refundedProjects: string[] }> {
-  const query = deps?.query ?? ((sql, values) => pool.query(sql, values));
+  const listStale = deps?.listStaleProjects ?? defaultListStaleProjects;
   const getJobs =
     deps?.getJobs ??
     ((types, start, end) =>
@@ -189,8 +229,6 @@ export async function sweepStalledProjects(
     return { failedProjects, refundedProjects };
   }
 
-  // Distinguish active jobs from merely queued jobs so long uploads waiting
-  // behind another encode are never failed.
   try {
     const active = await getActive(0, 500);
     for (const job of active) {
@@ -208,62 +246,34 @@ export async function sweepStalledProjects(
     );
   }
 
-  const stale = await query(
-    `SELECT id, status,
-            EXTRACT(EPOCH FROM (NOW() - updated_at)) * 1000 AS stale_ms
-     FROM projects
-     WHERE status IN ('ingesting', 'transcribing', 'analyzing')
-       AND updated_at < NOW() - ($1::double precision * INTERVAL '1 millisecond')
-     LIMIT 25`,
-    [Math.min(activeJobStallMs, noJobStallMs)],
-  );
+  const stale = await listStale(Math.min(activeJobStallMs, noJobStallMs));
 
-  for (const rawRow of stale.rows) {
-    const row = rawRow as { id: string; status: string; stale_ms: string | number };
-    const staleMs =
-      typeof row.stale_ms === "number"
-        ? row.stale_ms
-        : Number.parseFloat(row.stale_ms) || 0;
+  for (const row of stale) {
     const activeJob = activeJobs.get(row.id);
     const isActive = Boolean(activeJob);
 
-    // Never fail or refund a project that is queued or waiting for an automatic retry.
-    if (delayedOrWaitingJobs.has(row.id)) {
-      continue;
-    }
-    if (!isActive && queuedJobs.has(row.id)) {
-      continue;
-    }
-    if (isActive && activeJob && hasRemainingRetries(activeJob)) {
-      // Automatic BullMQ retry is still available; let the queue retry before failing.
-      continue;
-    }
-    if (isActive && staleMs < activeJobStallMs) {
-      continue;
-    }
-    if (!isActive && staleMs < noJobStallMs) {
-      continue;
-    }
+    if (delayedOrWaitingJobs.has(row.id)) continue;
+    if (!isActive && queuedJobs.has(row.id)) continue;
+    if (isActive && activeJob && hasRemainingRetries(activeJob)) continue;
+    if (isActive && row.stale_ms < activeJobStallMs) continue;
+    if (!isActive && row.stale_ms < noJobStallMs) continue;
 
     if (activeJob && typeof activeJob.discard === "function") {
       try {
         activeJob.discard();
       } catch {
-        // best effort
+        // non-fatal
       }
     }
 
-    const result = await failStalledProject(
-      row.id,
-      row.status,
-      isActive
-        ? `no heartbeat for ${Math.round(staleMs / 1000)}s while job active`
-        : `no queue job and no heartbeat for ${Math.round(staleMs / 1000)}s`,
-      deps,
-    );
-    if (result.markedFailed) {
+    const reason = isActive
+      ? `active job silent for ${Math.round(row.stale_ms / 60000)}m`
+      : `no queued job for ${Math.round(row.stale_ms / 60000)}m`;
+
+    const outcome = await failStalledProject(row.id, row.status, reason, deps);
+    if (outcome.markedFailed) {
       failedProjects.push(row.id);
-      if (result.refunded > 0) {
+      if (outcome.refunded > 0) {
         refundedProjects.push(row.id);
       }
     }
@@ -272,30 +282,29 @@ export async function sweepStalledProjects(
   return { failedProjects, refundedProjects };
 }
 
-export function startProjectWatchdog(): () => void {
+export function startProjectWatchdog(): NodeJS.Timeout {
+  const safeInterval =
+    Number.isFinite(WATCHDOG_INTERVAL_MS) && WATCHDOG_INTERVAL_MS >= 10_000
+      ? WATCHDOG_INTERVAL_MS
+      : 60_000;
   let running = false;
-  const run = async () => {
+  const tick = async () => {
     if (running) return;
     running = true;
     try {
-      await ensureWorkerSchema();
       await sweepStalledProjects();
+      await cleanupStaleWorkDirs();
     } catch (err) {
       console.warn(
-        "[worker:watchdog] sweep failed:",
+        "[worker:watchdog] Sweep error:",
         err instanceof Error ? err.message : String(err),
       );
     } finally {
       running = false;
     }
   };
-
-  void cleanupStaleWorkDirs().catch(() => {});
-  console.log(
-    `[worker:watchdog] watching processing projects every ${Math.round(WATCHDOG_INTERVAL_MS / 1000)}s`,
-  );
-  void run();
-  const timer = setInterval(() => void run(), WATCHDOG_INTERVAL_MS);
+  void tick();
+  const timer = setInterval(() => void tick(), safeInterval);
   timer.unref?.();
-  return () => clearInterval(timer);
+  return timer;
 }

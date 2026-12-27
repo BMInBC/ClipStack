@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type Groq from "groq-sdk";
 import type { ClipCategory, ClipEditData, ClipSegment, WordToken } from "@clipstack/shared";
-import { pool } from "../src/db.js";
+import { COLLECTIONS } from "@clipstack/shared/firestore";
+import { transcriptBlobKey } from "@clipstack/shared/storage";
+import { installInMemoryFirestore } from "./mock-firestore.js";
 import { extractJsonObject, processAnalyzeJob } from "../src/processors/analyze.js";
 import { runClippingPipelineV2 } from "../src/processors/pipeline-v2.js";
 
@@ -82,153 +84,41 @@ interface FakeState {
 }
 
 function installFakePool(state: FakeState) {
-  const execQuery = async (
-    sql: string,
-    params: unknown[] = [],
-  ): Promise<{ rows: unknown[]; rowCount: number }> => {
-    const norm = sql.replace(/\s+/g, " ").trim();
-
-    if (
-      norm === "BEGIN" ||
-      norm === "COMMIT" ||
-      norm === "ROLLBACK" ||
-      norm.startsWith("DO $$") ||
-      norm.startsWith("ALTER TABLE") ||
-      norm.startsWith("CREATE TABLE") ||
-      norm.startsWith("CREATE INDEX")
-    ) {
-      return { rows: [], rowCount: 0 };
-    }
-
-    if (norm.includes("pg_advisory_xact_lock")) {
-      return { rows: [{ pg_advisory_xact_lock: "" }], rowCount: 1 };
-    }
-
-    if (
-      norm.includes("FROM projects") &&
-      (norm.includes("WHERE id = $1") || norm.includes("WHERE p.id = $1"))
-    ) {
-      return {
-        rows: [
-          {
-            ...state.project,
-            project_id: state.project.id,
-            billing_plan_tier: state.user.plan_tier,
-            billing_extra_seats: state.user.extra_seats,
-            billing_owner_email: state.user.email,
-            member_monthly_cap: null,
-          },
-        ],
-        rowCount: 1,
-      };
-    }
-
-    if (norm.includes("FROM users p_owner")) {
-      return {
-        rows: [
-          {
-            billing_plan_tier: state.user.plan_tier,
-            billing_extra_seats: state.user.extra_seats,
-            billing_owner_email: state.user.email,
-            member_monthly_cap: null,
-          },
-        ],
-        rowCount: 1,
-      };
-    }
-
-    if (norm.includes("FROM transcripts WHERE project_id = $1")) {
-      return {
-        rows: [{ full_text: state.words.map((w) => w.w).join(" "), words: state.words }],
-        rowCount: 1,
-      };
-    }
-
-    if (norm.includes("FROM credit_ledger") && norm.includes("SUM(CASE WHEN amount < 0 OR reason = 'analysis_refund'")) {
-      const periodKey = String(params[params.length - 1]);
-      const sum = state.ledger
-        .filter((l) => l.period_key === periodKey && l.user_id === String(params[0]))
-        .reduce((acc, row) => (row.amount < 0 || row.reason === "analysis_refund" ? acc - row.amount : acc), 0);
-      return { rows: [{ used: String(sum) }], rowCount: 1 };
-    }
-
-    if (norm.startsWith("INSERT INTO credit_ledger")) {
-      const isRefund = norm.includes("'analysis_refund'");
-      state.ledger.push({
-        user_id: String(params[0]),
-        team_id: params[1] ? String(params[1]) : null,
-        project_id: params[2] ? String(params[2]) : null,
-        amount: Number(params[3]),
-        reason: isRefund ? "analysis_refund" : "project_analysis",
-        period_key: String(params[4]),
-        created_at: new Date(),
-      });
-      return { rows: [], rowCount: 1 };
-    }
-
-    if (norm.startsWith("UPDATE projects SET analysis_credits_charged = $1")) {
-      state.project.analysis_credits_charged = Number(params[0]);
-      state.project.analysis_charged_at = new Date().toISOString();
-      return { rows: [], rowCount: 1 };
-    }
-
-    if (norm.startsWith("UPDATE projects SET status = 'ready'")) {
-      state.project.status = "ready";
-      state.project.error_message = null;
-      state.project.progress_label = String(params[0] ?? "");
-      return { rows: [], rowCount: 1 };
-    }
-
-    if (norm.startsWith("UPDATE users SET monthly_sec_used = monthly_sec_used + $1")) {
-      state.user.monthly_sec_used += Number(params[0]);
-      return { rows: [], rowCount: 1 };
-    }
-
-    if (norm.startsWith("DELETE FROM clips WHERE project_id = $1 AND status = 'draft'")) {
-      state.clips = state.clips.filter((c) => c.status !== "draft");
-      return { rows: [], rowCount: 1 };
-    }
-
-    if (norm.startsWith("INSERT INTO clips")) {
-      state.clips.push({
-        id: `clip-${state.clips.length + 1}`,
-        project_id: String(params[0]),
-        title: String(params[1]),
-        hook_reason: String(params[2]),
-        status: "draft",
-        start_sec: Number(params[3]),
-        end_sec: Number(params[4]),
-        segments: JSON.parse(String(params[5] ?? "[]")) as ClipSegment[],
-        edit_data: JSON.parse(String(params[6] ?? "{}")) as ClipEditData,
-        category: (params[7] as ClipCategory | null | undefined) ?? null,
-      });
-      return { rows: [], rowCount: 1 };
-    }
-
-    if (norm.includes("FROM clips WHERE project_id = $1")) {
-      return {
-        rows: state.clips.map((c) => ({
-          id: c.id,
-          start_sec: String(c.start_sec),
-          end_sec: String(c.end_sec),
-          segments: c.segments,
-          layout_mode: "crop_9_16",
-          crop_config: { xOffsetRatio: 0.5, autoTrack: true },
-          caption_preset: "karaoke_lime",
-          edit_data: c.edit_data,
-        })),
-        rowCount: state.clips.length,
-      };
-    }
-
-    return { rows: [], rowCount: 0 };
-  };
-
-  (pool as unknown as { query: typeof execQuery }).query = execQuery;
-  (pool as unknown as { connect: () => Promise<unknown> }).connect = async () => ({
-    query: execQuery,
-    release: () => undefined,
+  const fs = installInMemoryFirestore();
+  fs.seedDoc(COLLECTIONS.users, state.user.id, { ...state.user });
+  fs.seedDoc(COLLECTIONS.projects, state.project.id, {
+    ...state.project,
+    duration_sec: Number(state.project.duration_sec),
+    clip_count: state.clips.length,
   });
+  const tKey = transcriptBlobKey(state.project.id);
+  fs.setBlob(tKey, {
+    full_text: state.words.map((w) => w.w).join(" "),
+    words: state.words,
+  });
+  fs.seedDoc(COLLECTIONS.transcripts, state.project.id, {
+    project_id: state.project.id,
+    language: "en",
+    timing_granularity: "word",
+    words_r2_key: tKey,
+    word_count: state.words.length,
+  });
+  for (const c of state.clips) {
+    fs.seedDoc(COLLECTIONS.clips, c.id, { ...c });
+  }
+  return () => {
+    const p = fs.getDoc(COLLECTIONS.projects, state.project.id);
+    if (p) {
+      Object.assign(state.project, {
+        ...p,
+        duration_sec: String(p.duration_sec ?? state.project.duration_sec),
+      });
+    }
+    const u = fs.getDoc(COLLECTIONS.users, state.user.id);
+    if (u) Object.assign(state.user, u);
+    state.clips = fs.listDocs(COLLECTIONS.clips) as unknown as StoredClip[];
+    state.ledger = fs.listDocs(COLLECTIONS.creditLedger) as unknown as FakeState["ledger"];
+  };
 }
 
 function makeState(words: WordToken[], lens = "auto"): FakeState {
@@ -270,7 +160,7 @@ describe("Auto Lens (whole-video profile, single-pass extraction, variety judgin
       })),
     );
     const state = makeState(words, "auto");
-    installFakePool(state);
+    const sync = installFakePool(state);
 
     const callOrder: string[] = [];
     let extractPrompt = "";
@@ -376,6 +266,7 @@ describe("Auto Lens (whole-video profile, single-pass extraction, variety judgin
     assert.match(extractPrompt, /hiring early engineers/);
 
     // 3 passed, 1 rejected -> 3 saved with category & reason in both DB column and edit_data
+    sync();
     assert.equal(state.project.status, "ready");
     assert.equal(state.clips.length, 3);
 
@@ -469,7 +360,7 @@ describe("Auto Lens (whole-video profile, single-pass extraction, variety judgin
       })),
     );
     const state = makeState(words, "auto");
-    installFakePool(state);
+    const sync = installFakePool(state);
 
     const prevMock = process.env.DEV_MOCK_AI;
     process.env.DEV_MOCK_AI = "false";
@@ -519,6 +410,7 @@ describe("Auto Lens (whole-video profile, single-pass extraction, variety judgin
       if (prevMock !== undefined) process.env.DEV_MOCK_AI = prevMock;
     }
 
+    sync();
     assert.equal(state.project.status, "ready");
     assert.equal(state.project.progress_label, "no clips found");
     assert.equal(state.clips.length, 0);

@@ -1,8 +1,7 @@
 import { NextResponse } from "next/server";
 import { adminFounderMessageUpdateSchema } from "@clipstack/shared";
 import { requireAdminUser } from "@/lib/auth";
-import { pool } from "@/lib/db";
-import { ensureAppSchema } from "@/lib/schema";
+import { COLLECTIONS, db } from "@/lib/db";
 
 export async function PATCH(
   request: Request,
@@ -12,7 +11,6 @@ export async function PATCH(
     const auth = await requireAdminUser(request);
     if (auth.response) return auth.response;
 
-    await ensureAppSchema();
     const { id } = await context.params;
     const body = (await request.json()) as unknown;
     const parsed = adminFounderMessageUpdateSchema.safeParse(body);
@@ -24,20 +22,21 @@ export async function PATCH(
       );
     }
 
-    const updateRes = await pool.query(
-      `UPDATE founder_messages
-       SET status = $1,
-           admin_notes = COALESCE($2, admin_notes)
-       WHERE id = $3
-       RETURNING *`,
-      [parsed.data.status, parsed.data.adminNotes ?? null, id],
-    );
-
-    if (!updateRes.rows[0]) {
+    const ref = db.collection(COLLECTIONS.founderMessages).doc(id);
+    const snap = await ref.get();
+    if (!snap.exists) {
       return NextResponse.json({ error: "Message not found" }, { status: 404 });
     }
+    const existing = snap.data() as Record<string, unknown>;
+    const patch: Record<string, unknown> = { status: parsed.data.status };
+    if (parsed.data.adminNotes !== undefined) {
+      patch.admin_notes = parsed.data.adminNotes;
+    }
+    await ref.update(patch);
 
-    return NextResponse.json({ message: updateRes.rows[0] });
+    return NextResponse.json({
+      message: { id: snap.id, ...existing, ...patch },
+    });
   } catch (err) {
     console.error("[PATCH /api/admin/messages/[id]]", err);
     return NextResponse.json(

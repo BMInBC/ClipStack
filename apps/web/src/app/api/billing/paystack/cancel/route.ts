@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
+import { normalizeDocId, nowIso } from "@clipstack/shared/firestore";
 import { requireAuthenticatedUser } from "@/lib/auth";
-import { pool } from "@/lib/db";
+import { COLLECTIONS, db } from "@/lib/db";
 import {
   disablePaystackSubscription,
   isPaystackConfigured,
@@ -19,47 +20,41 @@ export async function POST(request: Request) {
       );
     }
 
-    const res = await pool.query<{
-      paystack_subscription_code: string | null;
-      paystack_email_token: string | null;
-    }>(
-      `SELECT paystack_subscription_code, paystack_email_token
-       FROM users
-       WHERE id = $1
-       LIMIT 1`,
-      [user.id],
-    );
+    const userRef = db.collection(COLLECTIONS.users).doc(user.id);
+    const snap = await userRef.get();
+    const d = (snap.data() ?? {}) as Record<string, unknown>;
+    const subCode = d.paystack_subscription_code as string | undefined;
+    const emailToken = d.paystack_email_token as string | undefined;
 
-    const row = res.rows[0];
-    if (!row?.paystack_subscription_code || !row?.paystack_email_token) {
+    if (!subCode || !emailToken) {
       return NextResponse.json(
         { error: "No active Paystack subscription found on your account." },
         { status: 400 },
       );
     }
 
-    await disablePaystackSubscription(
-      row.paystack_subscription_code,
-      row.paystack_email_token,
-    );
+    await disablePaystackSubscription(subCode, emailToken);
+    await userRef.update({ subscription_status: "non_renewing" });
 
-    await pool.query(
-      "UPDATE users SET subscription_status = 'non_renewing' WHERE id = $1",
-      [user.id],
-    );
-
-    await pool.query(
-      `INSERT INTO billing_events (
-         provider, event_key, event_type, user_id, subscription_code, raw_payload
-       ) VALUES ('paystack', $1, 'subscription.not_renew', $2, $3, $4::jsonb)
-       ON CONFLICT (event_key) DO NOTHING`,
-      [
-        `cancel:${row.paystack_subscription_code}:${Date.now()}`,
-        user.id,
-        row.paystack_subscription_code,
-        JSON.stringify({ requestedByUser: true }),
-      ],
-    );
+    const eventKey = `cancel:${subCode}:${Date.now()}`;
+    const docId = normalizeDocId(eventKey);
+    await db
+      .collection(COLLECTIONS.billingEvents)
+      .doc(docId)
+      .set({
+        id: docId,
+        provider: "paystack",
+        event_key: eventKey,
+        event_type: "subscription.not_renew",
+        user_id: user.id,
+        plan_tier: null,
+        amount_kobo: null,
+        currency: "NGN",
+        reference: null,
+        subscription_code: subCode,
+        raw_payload: { requestedByUser: true },
+        created_at: nowIso(),
+      });
 
     return NextResponse.json({
       ok: true,

@@ -15,7 +15,7 @@ import {
   updateClipRangeMs,
 } from "@clipstack/shared";
 import { requireAuthenticatedUser } from "@/lib/auth";
-import { pool } from "@/lib/db";
+import { COLLECTIONS, db } from "@/lib/db";
 import { syncWebProjectEditTimeline } from "@/lib/timeline-sync";
 import {
   requireProjectRole,
@@ -41,32 +41,33 @@ export async function PATCH(
       );
     }
 
-    const existingRes = await pool.query<{
-      id: string;
-      project_id: string;
-      title: string;
-      start_sec: string;
-      end_sec: string;
-      segments: ClipSegment[] | null;
-      layout_mode: LayoutMode;
-      crop_config: { xOffsetRatio?: number; autoTrack?: boolean } | null;
-      caption_preset: string;
-      edit_data: Partial<ClipEditData> | null;
-      project_duration_sec: string | null;
-    }>(
-      `SELECT c.id, c.project_id, c.title, c.start_sec, c.end_sec, c.segments,
-              c.layout_mode, c.crop_config, c.caption_preset, c.edit_data,
-              p.duration_sec AS project_duration_sec
-       FROM clips c
-       JOIN projects p ON p.id = c.project_id
-       WHERE c.id = $1`,
-      [id],
-    );
-
-    const current = existingRes.rows[0];
-    if (!current) {
+    const clipSnap = await db.collection(COLLECTIONS.clips).doc(id).get();
+    if (!clipSnap.exists) {
       return NextResponse.json({ error: "Clip not found" }, { status: 404 });
     }
+    const cData = clipSnap.data() as Record<string, unknown>;
+    const projectId = String(cData.project_id ?? "");
+    const projSnap = await db.collection(COLLECTIONS.projects).doc(projectId).get();
+    if (!projSnap.exists) {
+      return NextResponse.json({ error: "Clip not found" }, { status: 404 });
+    }
+    const current = {
+      id: clipSnap.id,
+      project_id: projectId,
+      title: String(cData.title ?? ""),
+      start_sec: String(cData.start_sec ?? "0"),
+      end_sec: String(cData.end_sec ?? "0"),
+      segments: (Array.isArray(cData.segments) ? cData.segments : null) as ClipSegment[] | null,
+      layout_mode: (cData.layout_mode as LayoutMode) || "crop_9_16",
+      crop_config: (cData.crop_config as { xOffsetRatio?: number; autoTrack?: boolean } | null) ?? null,
+      caption_preset: String(cData.caption_preset ?? "karaoke_lime"),
+      edit_data: (cData.edit_data as Partial<ClipEditData> | null) ?? null,
+      project_duration_sec:
+        projSnap.data()?.duration_sec !== null &&
+        projSnap.data()?.duration_sec !== undefined
+          ? String(projSnap.data()!.duration_sec)
+          : null,
+    };
 
     const access = await resolveProjectAccess(auth.user.id, current.project_id);
     if (!access) {
@@ -333,34 +334,21 @@ export async function PATCH(
 
     const nextTitle = updates.title ?? current.title;
 
-    const res = await pool.query(
-      `UPDATE clips
-       SET title = $1,
-           start_sec = $2,
-           end_sec = $3,
-           segments = $4::jsonb,
-           layout_mode = $5,
-           crop_config = $6::jsonb,
-           caption_preset = $7,
-           edit_data = $8::jsonb
-       WHERE id = $9
-       RETURNING id, project_id, title, hook_reason, start_sec, end_sec,
-                 segments, layout_mode, crop_config, caption_preset, edit_data,
-                 status, output_r2_key, srt_r2_key, created_at`,
-      [
-        nextTitle,
-        nextStartSec,
-        nextEndSec,
-        JSON.stringify(nextSegments),
-        nextLayoutMode,
-        JSON.stringify(nextCropConfig),
-        nextCaptionPreset,
-        JSON.stringify(nextEditData),
-        id,
-      ],
-    );
-
-    const clip = res.rows[0];
+    const clipRef = db.collection(COLLECTIONS.clips).doc(id);
+    await clipRef.update({
+      title: nextTitle,
+      start_sec: nextStartSec,
+      end_sec: nextEndSec,
+      segments: nextSegments,
+      layout_mode: nextLayoutMode,
+      crop_config: nextCropConfig,
+      caption_preset: nextCaptionPreset,
+      edit_data: nextEditData,
+    });
+    const updatedSnap = await clipRef.get();
+    const clip: Record<string, unknown> | null = updatedSnap.exists
+      ? { id: updatedSnap.id, ...(updatedSnap.data() as Record<string, unknown>) }
+      : null;
     if (!clip) {
       return NextResponse.json({ error: "Clip not found" }, { status: 404 });
     }
@@ -374,7 +362,11 @@ export async function PATCH(
         ...clip,
         start_sec: startSec,
         end_sec: endSec,
-        segments: normalizeClipSegments(startSec, endSec, clip.segments),
+        segments: normalizeClipSegments(
+          startSec,
+          endSec,
+          clip.segments as ClipSegment[] | null,
+        ),
       },
     });
   } catch (err) {
@@ -395,24 +387,22 @@ export async function DELETE(
     if (auth.response) return auth.response;
 
     const { id } = await context.params;
-    const lookup = await pool.query<{ project_id: string }>(
-      "SELECT project_id FROM clips WHERE id = $1",
-      [id],
-    );
-    const clipRow = lookup.rows[0];
-    if (!clipRow) {
+    const clipRef = db.collection(COLLECTIONS.clips).doc(id);
+    const snap = await clipRef.get();
+    if (!snap.exists) {
       return NextResponse.json({ error: "Clip not found" }, { status: 404 });
     }
+    const projectId = String(snap.data()?.project_id ?? "");
 
-    const access = await resolveProjectAccess(auth.user.id, clipRow.project_id);
+    const access = await resolveProjectAccess(auth.user.id, projectId);
     if (!access) {
       return NextResponse.json({ error: "Clip not found" }, { status: 404 });
     }
     const roleErr = requireProjectRole(access.role, ["owner", "editor"]);
     if (roleErr) return roleErr;
 
-    await pool.query("DELETE FROM clips WHERE id = $1", [id]);
-    await syncWebProjectEditTimeline(clipRow.project_id);
+    await clipRef.delete();
+    await syncWebProjectEditTimeline(projectId);
 
     return NextResponse.json({ deletedId: id });
   } catch (err) {

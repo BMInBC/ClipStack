@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { requireAuthenticatedUser } from "@/lib/auth";
-import { pool } from "@/lib/db";
+import { COLLECTIONS, db } from "@/lib/db";
 import { getUserPlanAndCreditSummary } from "@/lib/workspace";
 
 export async function DELETE(
@@ -20,21 +20,23 @@ export async function DELETE(
     }
 
     const { id } = await context.params;
-    const res = await pool.query<{ id: string }>(
-      `UPDATE team_invites
-       SET status = 'revoked'
-       WHERE id = $1 AND team_id = $2 AND status = 'pending'
-       RETURNING id`,
-      [id, summary.team.id],
-    );
-
-    if (!res.rows[0]) {
+    const ref = db.collection(COLLECTIONS.teamInvites).doc(id);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      return NextResponse.json(
+        { error: "Pending invite not found" },
+        { status: 404 },
+      );
+    }
+    const d = snap.data() as Record<string, unknown>;
+    if (d.team_id !== summary.team.id || d.status !== "pending") {
       return NextResponse.json(
         { error: "Pending invite not found" },
         { status: 404 },
       );
     }
 
+    await ref.update({ status: "revoked" });
     return NextResponse.json({ revokedId: id });
   } catch (err) {
     console.error("[DELETE /api/team/invites/[id]]", err);

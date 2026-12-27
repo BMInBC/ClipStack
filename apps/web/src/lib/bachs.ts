@@ -7,8 +7,12 @@ import {
   resolvePlanTierFromBachsProductId,
   type SubscriptionStatus,
 } from "@clipstack/shared";
-import { pool } from "@/lib/db";
-import { ensureAppSchema } from "@/lib/schema";
+import {
+  COLLECTIONS,
+  normalizeDocId,
+  nowIso,
+} from "@clipstack/shared/firestore";
+import { db } from "@/lib/db";
 
 function getBachsApiKey(): string {
   const key = process.env.BACHS_API_KEY?.trim();
@@ -272,51 +276,54 @@ export async function recordAndApplyBachsUpgrade(params: {
   status?: SubscriptionStatus;
   rawPayload: unknown;
 }): Promise<PaidPlanTier> {
-  await ensureAppSchema();
+  const docId = normalizeDocId(params.eventKey);
+  const eventRef = db.collection(COLLECTIONS.billingEvents).doc(docId);
+  const userRef = db.collection(COLLECTIONS.users).doc(params.userId);
 
-  await pool.query(
-    `INSERT INTO billing_events (
-       provider, event_key, event_type, user_id, plan_tier, amount_kobo, currency, reference, subscription_code, raw_payload
-     ) VALUES ('bachs', $1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
-     ON CONFLICT (event_key) DO NOTHING`,
-    [
-      params.eventKey,
-      params.eventType,
-      params.userId,
-      params.planTier,
-      params.amountMinor,
-      (params.currency || "USD").toUpperCase(),
-      params.reference ?? null,
-      params.subscriptionId ?? null,
-      JSON.stringify(params.rawPayload ?? {}),
-    ],
-  );
+  return db.runTransaction(async (tx) => {
+    const [eventSnap, userSnap] = await Promise.all([
+      tx.get(eventRef),
+      tx.get(userRef),
+    ]);
 
-  const userRes = await pool.query<{ email: string }>(
-    "SELECT email FROM users WHERE id = $1 LIMIT 1",
-    [params.userId],
-  );
-  const email = userRes.rows[0]?.email;
-  const targetTier: PaidPlanTier =
-    isAdminEmail(email) ? "pro" : params.planTier;
+    if (!eventSnap.exists) {
+      tx.set(eventRef, {
+        id: docId,
+        provider: "bachs",
+        event_key: params.eventKey,
+        event_type: params.eventType,
+        user_id: params.userId,
+        plan_tier: params.planTier,
+        amount_kobo: params.amountMinor,
+        currency: (params.currency || "USD").toUpperCase(),
+        reference: params.reference ?? null,
+        subscription_code: params.subscriptionId ?? null,
+        raw_payload: params.rawPayload ?? {},
+        created_at: nowIso(),
+      });
+    }
 
-  await pool.query(
-    `UPDATE users
-     SET plan_tier = $2,
-         subscription_status = $3,
-         bachs_customer_id = COALESCE($4, bachs_customer_id),
-         bachs_subscription_id = COALESCE($5, bachs_subscription_id),
-         current_period_end = COALESCE($6::timestamptz, current_period_end, NOW() + INTERVAL '1 month')
-     WHERE id = $1`,
-    [
-      params.userId,
-      targetTier,
-      params.status ?? "active",
-      params.customerId ?? null,
-      params.subscriptionId ?? null,
-      params.currentPeriodEnd ?? null,
-    ],
-  );
+    const userData = (userSnap.data() ?? {}) as Record<string, unknown>;
+    const email = typeof userData.email === "string" ? userData.email : undefined;
+    const targetTier: PaidPlanTier = isAdminEmail(email) ? "pro" : params.planTier;
 
-  return targetTier;
+    const fallbackEnd = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+    const patch: Record<string, unknown> = {
+      plan_tier: targetTier,
+      subscription_status: params.status ?? "active",
+      current_period_end:
+        params.currentPeriodEnd ??
+        (typeof userData.current_period_end === "string"
+          ? userData.current_period_end
+          : fallbackEnd),
+    };
+    if (params.customerId) patch.bachs_customer_id = params.customerId;
+    if (params.subscriptionId) patch.bachs_subscription_id = params.subscriptionId;
+
+    if (userSnap.exists) {
+      tx.update(userRef, patch);
+    }
+
+    return targetTier;
+  });
 }

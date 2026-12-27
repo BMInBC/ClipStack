@@ -3,8 +3,13 @@ import {
   getPlanConfig,
   isAdminEmail,
 } from "@clipstack/shared";
+import {
+  batchDeleteRefs,
+  COLLECTIONS,
+  getDocsByIds,
+} from "@clipstack/shared/firestore";
 import { deleteObjectsFromS3 } from "@clipstack/shared/storage";
-import { ensureWorkerSchema, pool } from "../db.js";
+import { db } from "../db.js";
 
 export interface CleanupExpiredMediaResult {
   retentionDays: number;
@@ -15,39 +20,9 @@ export interface CleanupExpiredMediaResult {
   failedProjects: number;
 }
 
-interface ExpiredHistoryProjectRow {
-  id: string;
-  title: string;
-  source_r2_key: string | null;
-  proxy_r2_key: string | null;
-  audio_r2_key: string | null;
-  owner_email: string;
-  billing_owner_email: string;
-}
-
-let schemaEnsured = false;
-
-/**
- * Ensures existing databases have retention schema columns and indexes.
- */
+/** No-op on Firestore (kept for worker startup compatibility). */
 export async function ensureRetentionSchema(): Promise<void> {
-  if (schemaEnsured) return;
-  await ensureWorkerSchema();
-  await pool.query(`
-    ALTER TABLE projects
-      ALTER COLUMN source_r2_key DROP NOT NULL;
-  `);
-  await pool.query(`
-    ALTER TABLE projects
-      ADD COLUMN IF NOT EXISTS media_purged_at TIMESTAMPTZ;
-  `);
-  await pool.query(`
-    CREATE INDEX IF NOT EXISTS idx_projects_media_retention
-      ON projects(created_at)
-      WHERE media_purged_at IS NULL
-        AND (source_r2_key IS NOT NULL OR proxy_r2_key IS NOT NULL);
-  `);
-  schemaEnsured = true;
+  return undefined;
 }
 
 export function resolveRetentionDays(override?: number): number {
@@ -67,130 +42,167 @@ export function resolveRetentionDays(override?: number): number {
 }
 
 /**
- * Automatically deletes expired Free-tier projects and all of their S3/R2
- * assets (source, proxy, audio, rendered clips, and SRTs) older than
- * `retentionDays` (default: 30 days) so Free users' history clears automatically.
- * Audit records (credit_ledger, rights_confirmations) remain preserved via ON DELETE SET NULL.
+ * Deletes expired Free-tier projects and all associated R2 objects (source,
+ * proxy, audio, JSON blobs, rendered clips, and SRTs) older than `retentionDays`.
  */
 export async function processCleanupExpiredMediaJob(
   payload: CleanupExpiredMediaJobPayload = {},
 ): Promise<CleanupExpiredMediaResult> {
-  await ensureRetentionSchema();
-
   const retentionDays = resolveRetentionDays(payload.retentionDays);
   const batchSize = Math.min(
     500,
     Math.max(1, Math.floor(payload.batchSize ?? 100)),
   );
   const dryRun = Boolean(payload.dryRun);
+  const cutoffIso = new Date(
+    Date.now() - retentionDays * 24 * 60 * 60 * 1000,
+  ).toISOString();
 
   let scannedProjects = 0;
   let purgedProjects = 0;
   let deletedObjects = 0;
   let failedProjects = 0;
-  const skippedProjectIds: string[] = [];
+  const skippedIds = new Set<string>();
+
+  let lastCreatedAt: string | null = null;
+  let lastDoc: FirebaseFirestore.QueryDocumentSnapshot | null = null;
 
   while (true) {
-    const res = await pool.query<ExpiredHistoryProjectRow>(
-      `SELECT p.id,
-              p.title,
-              p.source_r2_key,
-              p.proxy_r2_key,
-              p.audio_r2_key,
-              u.email AS owner_email,
-              COALESCE(t_owner.email, u.email) AS billing_owner_email
-       FROM projects p
-       JOIN users u ON u.id = p.user_id
-       LEFT JOIN teams t ON t.id = p.team_id
-       LEFT JOIN users t_owner ON t_owner.id = t.owner_user_id
-       WHERE COALESCE(t_owner.plan_tier, u.plan_tier) = 'free'
-         AND p.created_at < NOW() - ($1::int * INTERVAL '1 day')
-         AND p.status NOT IN ('uploading', 'ingesting', 'transcribing', 'analyzing')
-         AND NOT EXISTS (
-           SELECT 1
-           FROM clips c
-           WHERE c.project_id = p.id
-             AND c.status IN ('queued', 'rendering')
-         )
-         AND NOT (p.id = ANY($3::uuid[]))
-       ORDER BY p.created_at ASC
-       LIMIT $2`,
-      [retentionDays, batchSize, skippedProjectIds],
-    );
-
-    if (res.rows.length === 0) {
-      break;
+    let q = db
+      .collection(COLLECTIONS.projects)
+      .where("created_at", "<", cutoffIso)
+      .orderBy("created_at", "asc")
+      .limit(batchSize);
+    if (lastDoc) {
+      q = q.startAfter(lastDoc);
     }
 
-    const eligibleRows = res.rows.filter((row) => {
-      if (isAdminEmail(row.owner_email) || isAdminEmail(row.billing_owner_email)) {
-        skippedProjectIds.push(row.id);
+    const snap = await q.get();
+    if (snap.empty) break;
+    lastDoc = snap.docs[snap.docs.length - 1]!;
+    lastCreatedAt = String(lastDoc.data().created_at ?? "");
+
+    const candidateDocs = snap.docs.filter((doc) => {
+      if (skippedIds.has(doc.id)) return false;
+      const status = String(doc.data().status ?? "");
+      return !["uploading", "ingesting", "transcribing", "analyzing"].includes(status);
+    });
+
+    if (candidateDocs.length === 0) {
+      if (snap.size < batchSize) break;
+      continue;
+    }
+
+    const userIds = candidateDocs.map((d) => String(d.data().user_id ?? ""));
+    const teamIds = candidateDocs
+      .map((d) => (typeof d.data().team_id === "string" ? String(d.data().team_id) : ""))
+      .filter(Boolean);
+
+    const [usersMap, teamsMap] = await Promise.all([
+      getDocsByIds<Record<string, unknown>>(db, COLLECTIONS.users, userIds),
+      getDocsByIds<Record<string, unknown>>(db, COLLECTIONS.teams, teamIds),
+    ]);
+    const teamOwnerIds = Array.from(teamsMap.values())
+      .map((t) => String(t.owner_user_id ?? ""))
+      .filter(Boolean);
+    const teamOwnersMap = await getDocsByIds<Record<string, unknown>>(
+      db,
+      COLLECTIONS.users,
+      teamOwnerIds,
+    );
+
+    const eligible = candidateDocs.filter((doc) => {
+      const p = doc.data() as Record<string, unknown>;
+      const owner = usersMap.get(String(p.user_id ?? ""));
+      const team =
+        typeof p.team_id === "string" ? teamsMap.get(p.team_id) : undefined;
+      const billingOwner =
+        team && typeof team.owner_user_id === "string"
+          ? teamOwnersMap.get(team.owner_user_id) ?? owner
+          : owner;
+
+      const planTier = String(billingOwner?.plan_tier ?? "free");
+      const ownerEmail = String(owner?.email ?? "");
+      const billingEmail = String(billingOwner?.email ?? "");
+      if (planTier !== "free") return false;
+      if (isAdminEmail(ownerEmail) || isAdminEmail(billingEmail)) {
+        skippedIds.add(doc.id);
         return false;
       }
       return true;
     });
 
-    scannedProjects += eligibleRows.length;
+    scannedProjects += eligible.length;
 
-    if (dryRun) {
-      for (const row of eligibleRows) {
-        const clipsRes = await pool.query<{
-          output_r2_key: string | null;
-          srt_r2_key: string | null;
-        }>("SELECT output_r2_key, srt_r2_key FROM clips WHERE project_id = $1", [
-          row.id,
-        ]);
-        const keys = [
-          row.source_r2_key,
-          row.proxy_r2_key,
-          row.audio_r2_key,
-          ...clipsRes.rows.flatMap((c) => [c.output_r2_key, c.srt_r2_key]),
-        ].filter((k): k is string => Boolean(k && k.trim()));
-        console.log(
-          `[cleanup-media:dry-run] Would auto-clear Free project "${row.title}" (${row.id}) and delete ${keys.length} S3 object(s)`,
-        );
+    for (const doc of eligible) {
+      const p = doc.data() as Record<string, unknown>;
+      const clipsSnap = await db
+        .collection(COLLECTIONS.clips)
+        .where("project_id", "==", doc.id)
+        .get();
+      const hasActiveRender = clipsSnap.docs.some((c) => {
+        const st = String(c.data().status ?? "");
+        return st === "queued" || st === "rendering";
+      });
+      if (hasActiveRender) {
+        skippedIds.add(doc.id);
+        continue;
       }
-      break;
-    }
 
-    let purgedInBatch = 0;
+      const transcriptSnap = await db
+        .collection(COLLECTIONS.transcripts)
+        .doc(doc.id)
+        .get();
+      const transcriptKey = transcriptSnap.exists
+        ? (transcriptSnap.data()?.words_r2_key as string | null | undefined)
+        : null;
 
-    for (const row of eligibleRows) {
+      const keysToDelete: Array<string | null | undefined> = [
+        p.source_r2_key as string | null | undefined,
+        p.proxy_r2_key as string | null | undefined,
+        p.audio_r2_key as string | null | undefined,
+        p.face_track_r2_key as string | null | undefined,
+        p.edit_timeline_r2_key as string | null | undefined,
+        transcriptKey,
+        ...clipsSnap.docs.flatMap((c) => [
+          c.data().output_r2_key as string | null | undefined,
+          c.data().srt_r2_key as string | null | undefined,
+        ]),
+      ];
+
+      if (dryRun) {
+        const validCount = keysToDelete.filter((k) => Boolean(k && k.trim())).length;
+        console.log(
+          `[cleanup-media:dry-run] Would auto-clear Free project "${String(p.title ?? doc.id)}" (${doc.id}) and delete ${validCount} S3 object(s)`,
+        );
+        continue;
+      }
+
       try {
-        const clipsRes = await pool.query<{
-          output_r2_key: string | null;
-          srt_r2_key: string | null;
-        }>("SELECT output_r2_key, srt_r2_key FROM clips WHERE project_id = $1", [
-          row.id,
-        ]);
-
-        const keysToDelete: Array<string | null> = [
-          row.source_r2_key,
-          row.proxy_r2_key,
-          row.audio_r2_key,
-          ...clipsRes.rows.flatMap((c) => [c.output_r2_key, c.srt_r2_key]),
-        ];
-
         const removedCount = await deleteObjectsFromS3(keysToDelete);
-
-        await pool.query("DELETE FROM projects WHERE id = $1", [row.id]);
-
+        const assetsSnap = await db
+          .collection(COLLECTIONS.writtenAssets)
+          .where("project_id", "==", doc.id)
+          .get();
+        await batchDeleteRefs(db, [
+          ...clipsSnap.docs.map((d) => d.ref),
+          ...assetsSnap.docs.map((d) => d.ref),
+          ...(transcriptSnap.exists ? [transcriptSnap.ref] : []),
+          doc.ref,
+        ]);
         deletedObjects += removedCount;
         purgedProjects += 1;
-        purgedInBatch += 1;
       } catch (err) {
         failedProjects += 1;
-        skippedProjectIds.push(row.id);
+        skippedIds.add(doc.id);
         console.error(
-          `[cleanup-media] Failed to auto-clear Free project ${row.id}:`,
+          `[cleanup-media] Failed to auto-clear Free project ${doc.id}:`,
           err instanceof Error ? err.message : err,
         );
       }
     }
 
-    if (res.rows.length < batchSize || (eligibleRows.length > 0 && purgedInBatch === 0)) {
-      break;
-    }
+    if (dryRun || snap.size < batchSize || !lastCreatedAt) break;
   }
 
   console.log(

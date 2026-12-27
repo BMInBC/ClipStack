@@ -4,8 +4,9 @@ import {
   getImportConfig,
   shouldFlagRepeatInfringer,
 } from "@clipstack/shared";
+import { nowIso } from "@clipstack/shared/firestore";
 import { requireAdminUser } from "@/lib/auth";
-import { pool } from "@/lib/db";
+import { COLLECTIONS, db } from "@/lib/db";
 
 export async function PATCH(
   request: Request,
@@ -25,63 +26,58 @@ export async function PATCH(
       );
     }
 
-    const existingRes = await pool.query<{
-      id: string;
-      status: string;
-      reported_user_id: string | null;
-    }>(
-      "SELECT id, status, reported_user_id FROM content_reports WHERE id = $1 LIMIT 1",
-      [id],
-    );
-    const existing = existingRes.rows[0];
-    if (!existing) {
+    const ref = db.collection(COLLECTIONS.contentReports).doc(id);
+    const result = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) return null;
+      const existing = snap.data() as Record<string, unknown>;
+      const ts = nowIso();
+      const patch: Record<string, unknown> = {
+        status: parsed.data.status,
+        resolved_by: auth.user.id,
+        resolved_at: ts,
+      };
+      if (parsed.data.adminNotes !== undefined) {
+        patch.admin_notes = parsed.data.adminNotes;
+      }
+      tx.update(ref, patch);
+
+      const reportedUserId =
+        typeof existing.reported_user_id === "string" && existing.reported_user_id
+          ? existing.reported_user_id
+          : null;
+      if (
+        parsed.data.status === "valid_removed" &&
+        existing.status !== "valid_removed" &&
+        reportedUserId
+      ) {
+        const cfg = getImportConfig();
+        const userRef = db.collection(COLLECTIONS.users).doc(reportedUserId);
+        const userSnap = await tx.get(userRef);
+        if (userSnap.exists) {
+          const u = userSnap.data() as Record<string, unknown>;
+          const nextCount = (Number(u.valid_infringement_count ?? 0) || 0) + 1;
+          const userPatch: Record<string, unknown> = {
+            valid_infringement_count: nextCount,
+          };
+          if (
+            shouldFlagRepeatInfringer(nextCount, cfg.repeatInfringerThreshold) &&
+            !u.repeat_infringer_flagged_at
+          ) {
+            userPatch.repeat_infringer_flagged_at = ts;
+          }
+          tx.update(userRef, userPatch);
+        }
+      }
+
+      return { id: snap.id, ...existing, ...patch };
+    });
+
+    if (!result) {
       return NextResponse.json({ error: "Report not found" }, { status: 404 });
     }
 
-    const updateRes = await pool.query(
-      `UPDATE content_reports
-       SET status = $1,
-           admin_notes = COALESCE($2, admin_notes),
-           resolved_by = $3,
-           resolved_at = NOW()
-       WHERE id = $4
-       RETURNING *`,
-      [parsed.data.status, parsed.data.adminNotes ?? null, auth.user.id, id],
-    );
-
-    if (
-      parsed.data.status === "valid_removed" &&
-      existing.status !== "valid_removed" &&
-      existing.reported_user_id
-    ) {
-      const cfg = getImportConfig();
-      const userRes = await pool.query<{
-        valid_infringement_count: number;
-        repeat_infringer_flagged_at: string | null;
-      }>(
-        `UPDATE users
-         SET valid_infringement_count = valid_infringement_count + 1
-         WHERE id = $1
-         RETURNING valid_infringement_count, repeat_infringer_flagged_at`,
-        [existing.reported_user_id],
-      );
-      const u = userRes.rows[0];
-      if (
-        u &&
-        shouldFlagRepeatInfringer(
-          u.valid_infringement_count,
-          cfg.repeatInfringerThreshold,
-        ) &&
-        !u.repeat_infringer_flagged_at
-      ) {
-        await pool.query(
-          "UPDATE users SET repeat_infringer_flagged_at = NOW() WHERE id = $1",
-          [existing.reported_user_id],
-        );
-      }
-    }
-
-    return NextResponse.json({ report: updateRes.rows[0] });
+    return NextResponse.json({ report: result });
   } catch (err) {
     console.error("[PATCH /api/admin/reports/[id]]", err);
     return NextResponse.json(

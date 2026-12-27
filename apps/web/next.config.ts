@@ -2,7 +2,7 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   transpilePackages: ["@clipstack/shared"],
-  serverExternalPackages: ["pg", "ioredis", "bullmq"],
+  serverExternalPackages: ["firebase-admin", "ioredis", "bullmq"],
   async rewrites() {
     const projectId =
       process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID ||

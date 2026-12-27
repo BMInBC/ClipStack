@@ -1,7 +1,9 @@
 import { NextResponse } from "next/server";
 import { transcriptUpdateSchema } from "@clipstack/shared";
+import { nowIso } from "@clipstack/shared/firestore";
+import { putJsonToS3, transcriptBlobKey } from "@clipstack/shared/storage";
 import { requireAuthenticatedUser } from "@/lib/auth";
-import { pool } from "@/lib/db";
+import { COLLECTIONS, db } from "@/lib/db";
 import { syncWebProjectEditTimeline } from "@/lib/timeline-sync";
 import {
   requireProjectRole,
@@ -63,32 +65,32 @@ export async function PATCH(
     const roleErr = requireProjectRole(access.role, ["owner", "editor"]);
     if (roleErr) return roleErr;
 
-    const res = await pool.query<{
-      id: string;
-      words: unknown;
-      full_text: string;
-    }>(
-      `UPDATE transcripts
-       SET words = $1::jsonb,
-           full_text = $2
-       WHERE project_id = $3
-       RETURNING id, words, full_text`,
-      [JSON.stringify(cleanedWords), fullText, id],
-    );
-
-    const row = res.rows[0];
-    if (!row) {
+    const tRef = db.collection(COLLECTIONS.transcripts).doc(id);
+    const tSnap = await tRef.get();
+    if (!tSnap.exists) {
       return NextResponse.json(
         { error: "Transcript not found for project" },
         { status: 404 },
       );
     }
 
+    const existingKey = tSnap.data()?.words_r2_key as string | undefined;
+    const wordsKey = existingKey || transcriptBlobKey(id);
+    await putJsonToS3(wordsKey, { full_text: fullText, words: cleanedWords });
+
+    const lastEndSec = cleanedWords[cleanedWords.length - 1]!.e;
+    await tRef.update({
+      words_r2_key: wordsKey,
+      word_count: cleanedWords.length,
+      last_end_sec: lastEndSec,
+      updated_at: nowIso(),
+    });
+
     await syncWebProjectEditTimeline(id);
 
     return NextResponse.json({
-      words: row.words,
-      full_text: row.full_text,
+      words: cleanedWords,
+      full_text: fullText,
     });
   } catch (err) {
     console.error("[PATCH /api/projects/[id]/transcript]", err);

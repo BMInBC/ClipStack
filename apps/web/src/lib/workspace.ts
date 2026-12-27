@@ -4,14 +4,17 @@ import {
   getEffectiveMonthlyCredits,
   getEffectiveSeatCap,
   getPlanConfig,
-  normalizePlanTier,
   type PlanDefinition,
   type PlanTier,
   resolveEffectivePlanTier,
   type TeamRole,
 } from "@clipstack/shared";
-import { pool } from "@/lib/db";
-import { ensureAppSchema } from "@/lib/schema";
+import {
+  COLLECTIONS,
+  creditCounterKey,
+} from "@clipstack/shared/firestore";
+import { getJsonFromS3 } from "@clipstack/shared/storage";
+import { db } from "@/lib/db";
 
 export interface TeamSummary {
   id: string;
@@ -39,107 +42,107 @@ export interface PlanAndCreditSummary {
   memberUsedThisMonth: number;
 }
 
+function netLedgerDelta(d: Record<string, unknown>): number {
+  const amount = Number(d.amount ?? 0);
+  if (!Number.isFinite(amount)) return 0;
+  if (amount < 0 || d.reason === "analysis_refund") return -amount;
+  return 0;
+}
+
+async function readUsageCounterOrLedger(
+  key: string,
+  fallback: () => FirebaseFirestore.Query,
+): Promise<number> {
+  const snap = await db.collection(COLLECTIONS.creditUsageCounters).doc(key).get();
+  if (snap.exists) {
+    const val = Number(snap.data()?.used ?? 0);
+    return Number.isFinite(val) ? Math.max(0, val) : 0;
+  }
+  const ledgerSnap = await fallback().get();
+  let sum = 0;
+  for (const doc of ledgerSnap.docs) {
+    sum += netLedgerDelta(doc.data() as Record<string, unknown>);
+  }
+  return Math.max(0, sum);
+}
+
 export async function getUserPlanAndCreditSummary(
   userId: string,
   requestedTeamId?: string | null,
 ): Promise<PlanAndCreditSummary> {
-  await ensureAppSchema();
   const periodKey = getCurrentPeriodKey();
 
-  const userRes = await pool.query<{
-    id: string;
-    email: string;
-    plan_tier: string;
-    extra_seats: number;
-  }>("SELECT id, email, plan_tier, extra_seats FROM users WHERE id = $1", [userId]);
-
-  const userRow = userRes.rows[0];
-  if (!userRow) {
+  const userSnap = await db.collection(COLLECTIONS.users).doc(userId).get();
+  if (!userSnap.exists) {
     throw new Error("User not found");
   }
+  const userRow = userSnap.data() as Record<string, unknown>;
 
   const personalPlanTier = resolveEffectivePlanTier(
-    userRow.plan_tier,
-    userRow.email,
+    String(userRow.plan_tier ?? "free"),
+    String(userRow.email ?? ""),
   );
   let planTier = personalPlanTier;
-  let extraSeats = Math.max(0, Number(userRow.extra_seats ?? 0));
-  let billingOwnerId = userRow.id;
+  let extraSeats = Math.max(0, Number(userRow.extra_seats ?? 0) || 0);
+  let billingOwnerId = userSnap.id;
   let team: TeamSummary | null = null;
   let memberRole: TeamRole = "owner";
   let memberMonthlyCap: number | null = null;
 
   if (requestedTeamId !== null) {
-    const teamRes = requestedTeamId
-      ? await pool.query<{
-          team_id: string;
-          team_name: string;
-          owner_user_id: string;
-          role: TeamRole;
-          monthly_credit_cap: number | null;
-          owner_email: string;
-          owner_plan_tier: string;
-          owner_extra_seats: number;
-        }>(
-          `SELECT t.id AS team_id,
-                  t.name AS team_name,
-                  t.owner_user_id,
-                  tm.role,
-                  tm.monthly_credit_cap,
-                  owner_u.email AS owner_email,
-                  owner_u.plan_tier AS owner_plan_tier,
-                  owner_u.extra_seats AS owner_extra_seats
-           FROM team_members tm
-           JOIN teams t ON t.id = tm.team_id
-           JOIN users owner_u ON owner_u.id = t.owner_user_id
-           WHERE tm.user_id = $1 AND t.id = $2
-           LIMIT 1`,
-          [userId, requestedTeamId],
-        )
-      : await pool.query<{
-          team_id: string;
-          team_name: string;
-          owner_user_id: string;
-          role: TeamRole;
-          monthly_credit_cap: number | null;
-          owner_email: string;
-          owner_plan_tier: string;
-          owner_extra_seats: number;
-        }>(
-          `SELECT t.id AS team_id,
-                  t.name AS team_name,
-                  t.owner_user_id,
-                  tm.role,
-                  tm.monthly_credit_cap,
-                  owner_u.email AS owner_email,
-                  owner_u.plan_tier AS owner_plan_tier,
-                  owner_u.extra_seats AS owner_extra_seats
-           FROM team_members tm
-           JOIN teams t ON t.id = tm.team_id
-           JOIN users owner_u ON owner_u.id = t.owner_user_id
-           WHERE tm.user_id = $1
-           ORDER BY (tm.role = 'owner') DESC, tm.created_at ASC
-           LIMIT 1`,
-          [userId],
-        );
+    const memberSnap = requestedTeamId
+      ? await db
+          .collection(COLLECTIONS.teamMembers)
+          .where("user_id", "==", userId)
+          .where("team_id", "==", requestedTeamId)
+          .limit(1)
+          .get()
+      : await db
+          .collection(COLLECTIONS.teamMembers)
+          .where("user_id", "==", userId)
+          .get();
 
-    const tRow = teamRes.rows[0];
-    if (tRow) {
-      team = {
-        id: tRow.team_id,
-        name: tRow.team_name,
-        owner_user_id: tRow.owner_user_id,
-        role: tRow.role,
-        monthly_credit_cap: tRow.monthly_credit_cap,
-      };
-      planTier = resolveEffectivePlanTier(
-        tRow.owner_plan_tier,
-        tRow.owner_email,
-      );
-      extraSeats = Math.max(0, Number(tRow.owner_extra_seats ?? 0));
-      billingOwnerId = tRow.owner_user_id;
-      memberRole = tRow.role;
-      memberMonthlyCap = tRow.monthly_credit_cap;
+    const memberDocs = memberSnap.docs
+      .map((d): Record<string, unknown> => ({ id: d.id, ...(d.data() as Record<string, unknown>) }))
+      .sort((a, b) => {
+        const aOwner = a.role === "owner" ? 1 : 0;
+        const bOwner = b.role === "owner" ? 1 : 0;
+        if (aOwner !== bOwner) return bOwner - aOwner;
+        return String(a.created_at ?? "").localeCompare(String(b.created_at ?? ""));
+      });
+
+    const mDoc = memberDocs[0];
+    if (mDoc) {
+      const tId = String(mDoc.team_id ?? "");
+      const teamSnap = await db.collection(COLLECTIONS.teams).doc(tId).get();
+      if (teamSnap.exists) {
+        const tData = teamSnap.data() as Record<string, unknown>;
+        const ownerUserId = String(tData.owner_user_id ?? "");
+        const ownerSnap = ownerUserId
+          ? await db.collection(COLLECTIONS.users).doc(ownerUserId).get()
+          : null;
+        const ownerData = (ownerSnap?.data() ?? {}) as Record<string, unknown>;
+        const role = (mDoc.role as TeamRole) || "viewer";
+        const cap =
+          mDoc.monthly_credit_cap !== null && mDoc.monthly_credit_cap !== undefined
+            ? Number(mDoc.monthly_credit_cap)
+            : null;
+        team = {
+          id: teamSnap.id,
+          name: String(tData.name ?? ""),
+          owner_user_id: ownerUserId,
+          role,
+          monthly_credit_cap: cap !== null && Number.isFinite(cap) ? cap : null,
+        };
+        planTier = resolveEffectivePlanTier(
+          String(ownerData.plan_tier ?? "free"),
+          String(ownerData.email ?? ""),
+        );
+        extraSeats = Math.max(0, Number(ownerData.extra_seats ?? 0) || 0);
+        billingOwnerId = ownerUserId || userSnap.id;
+        memberRole = role;
+        memberMonthlyCap = team.monthly_credit_cap;
+      }
     } else if (requestedTeamId) {
       throw new Error("Team not found or access denied");
     }
@@ -149,30 +152,42 @@ export async function getUserPlanAndCreditSummary(
   let memberUsedThisMonth = 0;
 
   if (team) {
-    const [poolUsageRes, memberUsageRes] = await Promise.all([
-      pool.query<{ used: string }>(
-        `SELECT GREATEST(0, COALESCE(SUM(CASE WHEN amount < 0 OR reason = 'analysis_refund' THEN -amount ELSE 0 END), 0))::text AS used
-         FROM credit_ledger
-         WHERE team_id = $1 AND period_key = $2`,
-        [team.id, periodKey],
+    const [poolUsed, memberUsed] = await Promise.all([
+      readUsageCounterOrLedger(
+        creditCounterKey({ kind: "team", teamId: team.id, periodKey }),
+        () =>
+          db
+            .collection(COLLECTIONS.creditLedger)
+            .where("team_id", "==", team.id)
+            .where("period_key", "==", periodKey),
       ),
-      pool.query<{ used: string }>(
-        `SELECT GREATEST(0, COALESCE(SUM(CASE WHEN amount < 0 OR reason = 'analysis_refund' THEN -amount ELSE 0 END), 0))::text AS used
-         FROM credit_ledger
-         WHERE team_id = $1 AND user_id = $2 AND period_key = $3`,
-        [team.id, userId, periodKey],
+      readUsageCounterOrLedger(
+        creditCounterKey({
+          kind: "team_member",
+          teamId: team.id,
+          userId,
+          periodKey,
+        }),
+        () =>
+          db
+            .collection(COLLECTIONS.creditLedger)
+            .where("team_id", "==", team.id)
+            .where("user_id", "==", userId)
+            .where("period_key", "==", periodKey),
       ),
     ]);
-    usedCreditsThisMonth = Number.parseInt(poolUsageRes.rows[0]?.used ?? "0", 10) || 0;
-    memberUsedThisMonth = Number.parseInt(memberUsageRes.rows[0]?.used ?? "0", 10) || 0;
+    usedCreditsThisMonth = poolUsed;
+    memberUsedThisMonth = memberUsed;
   } else {
-    const usageRes = await pool.query<{ used: string }>(
-      `SELECT GREATEST(0, COALESCE(SUM(CASE WHEN amount < 0 OR reason = 'analysis_refund' THEN -amount ELSE 0 END), 0))::text AS used
-       FROM credit_ledger
-       WHERE user_id = $1 AND team_id IS NULL AND period_key = $2`,
-      [userId, periodKey],
+    usedCreditsThisMonth = await readUsageCounterOrLedger(
+      creditCounterKey({ kind: "user", userId, periodKey }),
+      () =>
+        db
+          .collection(COLLECTIONS.creditLedger)
+          .where("user_id", "==", userId)
+          .where("team_id", "==", null)
+          .where("period_key", "==", periodKey),
     );
-    usedCreditsThisMonth = Number.parseInt(usageRes.rows[0]?.used ?? "0", 10) || 0;
     memberUsedThisMonth = usedCreditsThisMonth;
   }
 
@@ -218,9 +233,11 @@ export interface ProjectAccessContext {
     height: number | null;
     error_message: string | null;
     face_track: unknown;
+    face_track_r2_key: string | null;
     analysis_credits_charged: number;
     analysis_charged_at: string | null;
     edit_timeline: unknown;
+    edit_timeline_r2_key: string | null;
     media_purged_at: string | null;
     progress_percent: number | null;
     progress_label: string | null;
@@ -246,137 +263,122 @@ export async function resolveProjectAccess(
   projectId: string,
   options?: ResolveProjectAccessOptions,
 ): Promise<ProjectAccessContext | null> {
-  await ensureAppSchema();
-
   const includeFaceTrack = options?.includeFaceTrack === true;
   const includeEditTimeline = options?.includeEditTimeline === true;
 
-  const res = await pool.query<{
-    id: string;
-    user_id: string;
-    team_id: string | null;
-    title: string;
-    lens: string;
-    custom_prompt: string | null;
-    status: string;
-    source_r2_key: string | null;
-    proxy_r2_key: string | null;
-    audio_r2_key: string | null;
-    duration_sec: string | null;
-    fps: string | null;
-    width: number | null;
-    height: number | null;
-    error_message: string | null;
-    face_track: unknown;
-    analysis_credits_charged: number;
-    analysis_charged_at: string | null;
-    edit_timeline: unknown;
-    media_purged_at: string | null;
-    progress_percent: number | null;
-    progress_label: string | null;
-    pipeline_run_id: string | null;
-    stage_started_at: string | null;
-    updated_at: string | null;
-    created_at: string;
-    member_role: TeamRole | null;
-    billing_plan_tier: string;
-    billing_extra_seats: number;
-    billing_owner_id: string;
-    billing_owner_email: string;
-    actor_email: string;
-  }>(
-    `SELECT p.id,
-            p.user_id,
-            p.team_id,
-            p.title,
-            p.lens,
-            p.custom_prompt,
-            p.status,
-            p.source_r2_key,
-            p.proxy_r2_key,
-            p.audio_r2_key,
-            p.duration_sec,
-            p.fps,
-            p.width,
-            p.height,
-            p.error_message,
-            ${includeFaceTrack ? "p.face_track" : "NULL::jsonb AS face_track"},
-            p.analysis_credits_charged,
-            p.analysis_charged_at,
-            ${includeEditTimeline ? "p.edit_timeline" : "NULL::jsonb AS edit_timeline"},
-            p.media_purged_at,
-            p.progress_percent,
-            p.progress_label,
-            p.pipeline_run_id,
-            p.stage_started_at,
-            p.updated_at,
-            p.created_at,
-            tm.role AS member_role,
-            COALESCE(t_owner.plan_tier, p_owner.plan_tier) AS billing_plan_tier,
-            COALESCE(t_owner.extra_seats, p_owner.extra_seats) AS billing_extra_seats,
-            COALESCE(t_owner.id, p_owner.id) AS billing_owner_id,
-            COALESCE(t_owner.email, p_owner.email) AS billing_owner_email,
-            actor_u.email AS actor_email
-     FROM projects p
-     JOIN users p_owner ON p_owner.id = p.user_id
-     JOIN users actor_u ON actor_u.id = $2
-     LEFT JOIN teams t ON t.id = p.team_id
-     LEFT JOIN users t_owner ON t_owner.id = t.owner_user_id
-     LEFT JOIN team_members tm ON tm.team_id = p.team_id AND tm.user_id = $2
-     WHERE p.id = $1
-       AND (p.user_id = $2 OR tm.user_id IS NOT NULL)
-     LIMIT 1`,
-    [projectId, userId],
-  );
+  const [projSnap, actorSnap] = await Promise.all([
+    db.collection(COLLECTIONS.projects).doc(projectId).get(),
+    db.collection(COLLECTIONS.users).doc(userId).get(),
+  ]);
+  if (!projSnap.exists || !actorSnap.exists) return null;
 
-  const row = res.rows[0];
-  if (!row) return null;
+  const p = projSnap.data() as Record<string, unknown>;
+  const actor = actorSnap.data() as Record<string, unknown>;
+  const ownerId = String(p.user_id ?? "");
+  const teamId = typeof p.team_id === "string" && p.team_id ? p.team_id : null;
+
+  let memberRole: TeamRole | null = null;
+  let teamData: Record<string, unknown> | null = null;
+
+  if (teamId) {
+    const [teamSnap, memberSnap] = await Promise.all([
+      db.collection(COLLECTIONS.teams).doc(teamId).get(),
+      db
+        .collection(COLLECTIONS.teamMembers)
+        .where("team_id", "==", teamId)
+        .where("user_id", "==", userId)
+        .limit(1)
+        .get(),
+    ]);
+    teamData = teamSnap.exists ? (teamSnap.data() as Record<string, unknown>) : null;
+    if (!memberSnap.empty) {
+      memberRole = (memberSnap.docs[0]!.data().role as TeamRole) || "viewer";
+    }
+  }
+
+  if (ownerId !== userId && !memberRole) {
+    return null;
+  }
+
+  const billingOwnerId =
+    teamData && typeof teamData.owner_user_id === "string" && teamData.owner_user_id
+      ? teamData.owner_user_id
+      : ownerId;
+  const billingOwnerSnap =
+    billingOwnerId === userId
+      ? actorSnap
+      : await db.collection(COLLECTIONS.users).doc(billingOwnerId).get();
+  const billingOwner = (billingOwnerSnap.data() ?? {}) as Record<string, unknown>;
+
+  const faceTrackKey =
+    typeof p.face_track_r2_key === "string" && p.face_track_r2_key
+      ? p.face_track_r2_key
+      : null;
+  const editTimelineKey =
+    typeof p.edit_timeline_r2_key === "string" && p.edit_timeline_r2_key
+      ? p.edit_timeline_r2_key
+      : null;
+
+  const [faceTrackData, editTimelineData] = await Promise.all([
+    includeFaceTrack && faceTrackKey ? getJsonFromS3(faceTrackKey) : Promise.resolve(null),
+    includeEditTimeline && editTimelineKey ? getJsonFromS3(editTimelineKey) : Promise.resolve(null),
+  ]);
 
   const role: TeamRole =
-    row.user_id === userId && !row.team_id
+    ownerId === userId && !teamId
       ? "owner"
-      : row.member_role ?? (row.user_id === userId ? "owner" : "viewer");
+      : memberRole ?? (ownerId === userId ? "owner" : "viewer");
 
   const effectivePlanTier =
-    resolveEffectivePlanTier(null, row.actor_email) === "pro"
+    resolveEffectivePlanTier(null, String(actor.email ?? "")) === "pro"
       ? "pro"
-      : resolveEffectivePlanTier(row.billing_plan_tier, row.billing_owner_email);
+      : resolveEffectivePlanTier(
+          String(billingOwner.plan_tier ?? "free"),
+          String(billingOwner.email ?? ""),
+        );
 
   return {
     project: {
-      id: row.id,
-      user_id: row.user_id,
-      team_id: row.team_id,
-      title: row.title,
-      lens: row.lens,
-      custom_prompt: row.custom_prompt,
-      status: row.status,
-      source_r2_key: row.source_r2_key,
-      proxy_r2_key: row.proxy_r2_key,
-      audio_r2_key: row.audio_r2_key,
-      duration_sec: row.duration_sec,
-      fps: row.fps,
-      width: row.width,
-      height: row.height,
-      error_message: row.error_message,
-      face_track: row.face_track,
-      analysis_credits_charged: Number(row.analysis_credits_charged ?? 0),
-      analysis_charged_at: row.analysis_charged_at,
-      edit_timeline: row.edit_timeline,
-      media_purged_at: row.media_purged_at,
+      id: projSnap.id,
+      user_id: ownerId,
+      team_id: teamId,
+      title: String(p.title ?? ""),
+      lens: String(p.lens ?? "auto"),
+      custom_prompt: typeof p.custom_prompt === "string" ? p.custom_prompt : null,
+      status: String(p.status ?? "uploading"),
+      source_r2_key: typeof p.source_r2_key === "string" ? p.source_r2_key : null,
+      proxy_r2_key: typeof p.proxy_r2_key === "string" ? p.proxy_r2_key : null,
+      audio_r2_key: typeof p.audio_r2_key === "string" ? p.audio_r2_key : null,
+      duration_sec:
+        p.duration_sec !== null && p.duration_sec !== undefined
+          ? String(p.duration_sec)
+          : null,
+      fps: p.fps !== null && p.fps !== undefined ? String(p.fps) : "30",
+      width: p.width !== null && p.width !== undefined ? Number(p.width) : null,
+      height: p.height !== null && p.height !== undefined ? Number(p.height) : null,
+      error_message: typeof p.error_message === "string" ? p.error_message : null,
+      face_track: includeFaceTrack ? (faceTrackData ?? []) : null,
+      face_track_r2_key: faceTrackKey,
+      analysis_credits_charged: Number(p.analysis_credits_charged ?? 0) || 0,
+      analysis_charged_at:
+        typeof p.analysis_charged_at === "string" ? p.analysis_charged_at : null,
+      edit_timeline: includeEditTimeline ? editTimelineData : null,
+      edit_timeline_r2_key: editTimelineKey,
+      media_purged_at: typeof p.media_purged_at === "string" ? p.media_purged_at : null,
       progress_percent:
-        typeof row.progress_percent === "number" ? row.progress_percent : null,
-      progress_label: row.progress_label ?? null,
-      pipeline_run_id: row.pipeline_run_id ?? null,
-      stage_started_at: row.stage_started_at ?? null,
-      updated_at: row.updated_at ?? null,
-      created_at: row.created_at,
+        typeof p.progress_percent === "number" ? p.progress_percent : null,
+      progress_label: typeof p.progress_label === "string" ? p.progress_label : null,
+      pipeline_run_id: typeof p.pipeline_run_id === "string" ? p.pipeline_run_id : null,
+      stage_started_at:
+        typeof p.stage_started_at === "string" ? p.stage_started_at : null,
+      updated_at: typeof p.updated_at === "string" ? p.updated_at : null,
+      created_at: String(p.created_at ?? ""),
     },
     role,
     effectivePlanTier,
-    extraSeats: Math.max(0, Number(row.billing_extra_seats ?? 0)),
-    billingOwnerId: row.billing_owner_id,
-    teamId: row.team_id,
+    extraSeats: Math.max(0, Number(billingOwner.extra_seats ?? 0) || 0),
+    billingOwnerId,
+    teamId,
   };
 }
 
@@ -398,17 +400,17 @@ export function requireProjectRole(
 export async function getUserDailyExportCounts(
   userId: string,
 ): Promise<{ totalToday: number; count4kToday: number }> {
-  await ensureAppSchema();
-  const res = await pool.query<{ total_today: string; count_4k_today: string }>(
-    `SELECT COUNT(*)::text AS total_today,
-            COUNT(*) FILTER (WHERE resolution = '4k')::text AS count_4k_today
-     FROM export_events
-     WHERE user_id = $1
-       AND created_at >= NOW() - INTERVAL '24 hours'`,
-    [userId],
-  );
-  return {
-    totalToday: Number.parseInt(res.rows[0]?.total_today ?? "0", 10) || 0,
-    count4kToday: Number.parseInt(res.rows[0]?.count_4k_today ?? "0", 10) || 0,
-  };
+  const cutoffIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  const snap = await db
+    .collection(COLLECTIONS.exportEvents)
+    .where("user_id", "==", userId)
+    .where("created_at", ">=", cutoffIso)
+    .get();
+  let totalToday = 0;
+  let count4kToday = 0;
+  for (const doc of snap.docs) {
+    totalToday += 1;
+    if (doc.data()?.resolution === "4k") count4kToday += 1;
+  }
+  return { totalToday, count4kToday };
 }

@@ -14,11 +14,15 @@ import {
   type StageTimingSample,
 } from "@clipstack/shared";
 import {
+  batchDeleteRefs,
+} from "@clipstack/shared/firestore";
+import {
   deleteObjectsFromS3,
+  getJsonFromS3,
   getPresignedGetUrl,
 } from "@clipstack/shared/storage";
 import { requireAuthenticatedUser } from "@/lib/auth";
-import { pool } from "@/lib/db";
+import { COLLECTIONS, db } from "@/lib/db";
 import { getProjectPipelineQueueState } from "@/lib/redis";
 import {
   requireProjectRole,
@@ -43,30 +47,24 @@ export async function GET(
     }
     const projectRow = access.project;
 
-    const [transcriptRes, clipsRes, kitRes] = await Promise.all([
-      pool.query(
-        "SELECT id, language, words, timing_granularity FROM transcripts WHERE project_id = $1",
-        [id],
-      ),
-      pool.query(
-        `SELECT id, project_id, title, hook_reason, start_sec, end_sec,
-                segments, layout_mode, crop_config, caption_preset, category, edit_data,
-                status, output_r2_key, srt_r2_key, created_at
-         FROM clips
-         WHERE project_id = $1
-         ORDER BY start_sec ASC`,
-        [id],
-      ),
+    const [transcriptSnap, clipsSnap, kitSnap] = await Promise.all([
+      db.collection(COLLECTIONS.transcripts).doc(id).get(),
+      db.collection(COLLECTIONS.clips).where("project_id", "==", id).get(),
       projectRow.team_id
-        ? pool.query<{ brand_kit: Record<string, unknown> | null }>(
-            "SELECT brand_kit FROM teams WHERE id = $1",
-            [projectRow.team_id],
-          )
-        : pool.query<{ brand_kit: Record<string, unknown> | null }>(
-            "SELECT brand_kit FROM users WHERE id = $1",
-            [projectRow.user_id],
-          ),
+        ? db.collection(COLLECTIONS.teams).doc(projectRow.team_id).get()
+        : db.collection(COLLECTIONS.users).doc(projectRow.user_id).get(),
     ]);
+
+    const sortedClipDocs = clipsSnap.docs
+      .map((d): Record<string, unknown> => ({ id: d.id, ...(d.data() as Record<string, unknown>) }))
+      .sort((a, b) => Number(a.start_sec ?? 0) - Number(b.start_sec ?? 0));
+
+    const wordsKey = transcriptSnap.exists
+      ? (transcriptSnap.data()?.words_r2_key as string | undefined)
+      : undefined;
+    const transcriptBlob = wordsKey
+      ? await getJsonFromS3<{ words?: unknown[] }>(wordsKey)
+      : null;
 
     const proxyUrl = projectRow.proxy_r2_key
       ? await getPresignedGetUrl(projectRow.proxy_r2_key, 14400)
@@ -82,36 +80,49 @@ export async function GET(
     );
 
     const clips = await Promise.all(
-      clipsRes.rows.map(async (clip) => {
+      sortedClipDocs.map(async (clip) => {
         const safeSlug = String(clip.title || "clip")
           .toLowerCase()
           .replace(/[^a-z0-9]+/g, "-")
           .slice(0, 48);
 
+        const outputKey =
+          typeof clip.output_r2_key === "string" ? clip.output_r2_key : null;
+        const srtKey =
+          typeof clip.srt_r2_key === "string" ? clip.srt_r2_key : null;
+
         const [outputUrl, previewUrl, srtUrl] = await Promise.all([
-          clip.status === "completed" && clip.output_r2_key
-            ? getPresignedGetUrl(clip.output_r2_key, 14400, `${safeSlug}.mp4`)
+          clip.status === "completed" && outputKey
+            ? getPresignedGetUrl(outputKey, 14400, `${safeSlug}.mp4`)
             : Promise.resolve(null),
-          clip.status === "completed" && clip.output_r2_key
-            ? getPresignedGetUrl(clip.output_r2_key, 14400)
+          clip.status === "completed" && outputKey
+            ? getPresignedGetUrl(outputKey, 14400)
             : Promise.resolve(null),
-          clip.status === "completed" && clip.srt_r2_key
-            ? getPresignedGetUrl(clip.srt_r2_key, 14400, `${safeSlug}.srt`)
+          clip.status === "completed" && srtKey
+            ? getPresignedGetUrl(srtKey, 14400, `${safeSlug}.srt`)
             : Promise.resolve(null),
         ]);
 
-        const startSec = Number(clip.start_sec);
-        const endSec = Number(clip.end_sec);
-        const segs = normalizeClipSegments(startSec, endSec, clip.segments);
+        const startSec = Number(clip.start_sec ?? 0);
+        const endSec = Number(clip.end_sec ?? 0);
+        const segs = normalizeClipSegments(
+          startSec,
+          endSec,
+          clip.segments as Parameters<typeof normalizeClipSegments>[2],
+        );
+        const cropCfg = (clip.crop_config ?? {}) as {
+          xOffsetRatio?: number;
+          autoTrack?: boolean;
+        };
         const editData = normalizeClipEditData({
-          raw: clip.edit_data,
+          raw: clip.edit_data as Parameters<typeof normalizeClipEditData>[0]["raw"],
           startSec,
           endSec,
           segments: segs,
-          layoutMode: clip.layout_mode,
-          xOffsetRatio: clip.crop_config?.xOffsetRatio,
-          autoTrack: clip.crop_config?.autoTrack,
-          captionPreset: clip.caption_preset,
+          layoutMode: (clip.layout_mode as "crop_9_16" | "fit_blur" | "split_screen") || "crop_9_16",
+          xOffsetRatio: cropCfg.xOffsetRatio,
+          autoTrack: cropCfg.autoTrack,
+          captionPreset: String(clip.caption_preset ?? "karaoke_lime"),
         });
 
         const platformFit =
@@ -146,8 +157,20 @@ export async function GET(
       }),
     );
 
-    const transcriptRow = transcriptRes.rows[0] ?? null;
-    const rawBrandKit = kitRes.rows[0]?.brand_kit ?? null;
+    const transcriptRow = transcriptSnap.exists
+      ? {
+          id: transcriptSnap.id,
+          language: String(transcriptSnap.data()?.language ?? "en"),
+          words: Array.isArray(transcriptBlob?.words) ? transcriptBlob.words : [],
+          timing_granularity: String(
+            transcriptSnap.data()?.timing_granularity ?? "word",
+          ),
+        }
+      : null;
+    const rawBrandKit = (kitSnap.data()?.brand_kit ?? null) as Record<
+      string,
+      unknown
+    > | null;
     const brandKit = hasPlanFeature(access.effectivePlanTier, "brand_kits")
       ? { ...DEFAULT_BRAND_KIT, ...(rawBrandKit ?? {}) }
       : { ...DEFAULT_BRAND_KIT };
@@ -176,28 +199,29 @@ export async function GET(
     ) {
       try {
         const bounds = getSimilarVideoDurationBounds(numericDurationSec);
-        const timingRes = await pool.query<{
-          stage: PipelineTimingStage;
-          video_duration_sec: string;
-          queue_wait_ms: number;
-          duration_ms: number;
-        }>(
-          `SELECT stage, video_duration_sec, queue_wait_ms, duration_ms
-           FROM pipeline_stage_timings
-           WHERE outcome = 'completed'
-             AND video_duration_sec IS NOT NULL
-             AND video_duration_sec >= $1
-             AND video_duration_sec <= $2
-           ORDER BY created_at DESC
-           LIMIT 600`,
-          [bounds.minSec, bounds.maxSec],
-        );
-        const samples: StageTimingSample[] = timingRes.rows.map((r) => ({
-          stage: r.stage,
-          videoDurationSec: Number(r.video_duration_sec),
-          queueWaitMs: Number(r.queue_wait_ms) || 0,
-          durationMs: Number(r.duration_ms) || 0,
-        }));
+        const timingSnap = await db
+          .collection(COLLECTIONS.pipelineStageTimings)
+          .where("outcome", "==", "completed")
+          .orderBy("created_at", "desc")
+          .limit(600)
+          .get();
+        const samples: StageTimingSample[] = [];
+        for (const doc of timingSnap.docs) {
+          const r = doc.data() as Record<string, unknown>;
+          const vSec =
+            r.video_duration_sec !== null && r.video_duration_sec !== undefined
+              ? Number(r.video_duration_sec)
+              : NaN;
+          if (!Number.isFinite(vSec) || vSec < bounds.minSec || vSec > bounds.maxSec) {
+            continue;
+          }
+          samples.push({
+            stage: r.stage as PipelineTimingStage,
+            videoDurationSec: vSec,
+            queueWaitMs: Number(r.queue_wait_ms) || 0,
+            durationMs: Number(r.duration_ms) || 0,
+          });
+        }
         const stageStartedMs = projectRow.stage_started_at
           ? Date.parse(projectRow.stage_started_at)
           : NaN;
@@ -282,24 +306,33 @@ export async function DELETE(
     if (roleErr) return roleErr;
     const project = access.project;
 
-    const clipsRes = await pool.query<{
-      output_r2_key: string | null;
-      srt_r2_key: string | null;
-    }>(
-      `SELECT output_r2_key, srt_r2_key
-       FROM clips
-       WHERE project_id = $1`,
-      [id],
-    );
+    const [clipsSnap, assetsSnap, transcriptSnap] = await Promise.all([
+      db.collection(COLLECTIONS.clips).where("project_id", "==", id).get(),
+      db.collection(COLLECTIONS.writtenAssets).where("project_id", "==", id).get(),
+      db.collection(COLLECTIONS.transcripts).doc(id).get(),
+    ]);
 
-    const keysToDelete: Array<string | null> = [
+    const keysToDelete: Array<string | null | undefined> = [
       project.source_r2_key,
       project.proxy_r2_key,
       project.audio_r2_key,
-      ...clipsRes.rows.flatMap((c) => [c.output_r2_key, c.srt_r2_key]),
+      project.face_track_r2_key,
+      project.edit_timeline_r2_key,
+      transcriptSnap.exists
+        ? (transcriptSnap.data()?.words_r2_key as string | null | undefined)
+        : null,
+      ...clipsSnap.docs.flatMap((c) => [
+        c.data().output_r2_key as string | null | undefined,
+        c.data().srt_r2_key as string | null | undefined,
+      ]),
     ];
 
-    await pool.query("DELETE FROM projects WHERE id = $1", [id]);
+    await batchDeleteRefs(db, [
+      ...clipsSnap.docs.map((d) => d.ref),
+      ...assetsSnap.docs.map((d) => d.ref),
+      ...(transcriptSnap.exists ? [transcriptSnap.ref] : []),
+      db.collection(COLLECTIONS.projects).doc(id),
+    ]);
 
     try {
       await deleteObjectsFromS3(keysToDelete);

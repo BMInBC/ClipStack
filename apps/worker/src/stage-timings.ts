@@ -1,22 +1,25 @@
 import type { PipelineTimingStage } from "@clipstack/shared";
-import { pool } from "./db.js";
+import { COLLECTIONS, newId, nowIso } from "@clipstack/shared/firestore";
+import { db } from "./db.js";
 
 /**
- * Stamps when the active pipeline stage actually began running on a worker
- * (distinct from queue wait time and heartbeat `updated_at`).
+ * Stamps when the active pipeline stage actually began running on a worker.
  */
 export async function recordStageStart(
   projectId: string,
   runId?: string,
 ): Promise<void> {
   try {
-    await pool.query(
-      `UPDATE projects
-       SET stage_started_at = NOW()
-       WHERE id = $1
-         AND ($2::text IS NULL OR pipeline_run_id IS NULL OR pipeline_run_id = $2)`,
-      [projectId, runId ?? null],
-    );
+    const ref = db.collection(COLLECTIONS.projects).doc(projectId);
+    await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) return;
+      const current = snap.data()?.pipeline_run_id;
+      if (runId && current !== null && current !== undefined && current !== runId) {
+        return;
+      }
+      tx.update(ref, { stage_started_at: nowIso() });
+    });
   } catch (err) {
     console.warn(
       `[worker:timing] Failed to record stage start for ${projectId}:`,
@@ -30,13 +33,16 @@ export async function clearStageStart(
   runId?: string,
 ): Promise<void> {
   try {
-    await pool.query(
-      `UPDATE projects
-       SET stage_started_at = NULL
-       WHERE id = $1
-         AND ($2::text IS NULL OR pipeline_run_id IS NULL OR pipeline_run_id = $2)`,
-      [projectId, runId ?? null],
-    );
+    const ref = db.collection(COLLECTIONS.projects).doc(projectId);
+    await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) return;
+      const current = snap.data()?.pipeline_run_id;
+      if (runId && current !== null && current !== undefined && current !== runId) {
+        return;
+      }
+      tx.update(ref, { stage_started_at: null });
+    });
   } catch {
     // non-fatal
   }
@@ -62,27 +68,18 @@ export async function recordStageTiming(params: {
       : null;
 
   try {
-    await pool.query(
-      `INSERT INTO pipeline_stage_timings (
-         project_id,
-         pipeline_run_id,
-         stage,
-         video_duration_sec,
-         queue_wait_ms,
-         duration_ms,
-         outcome
-       )
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [
-        params.projectId,
-        params.runId ?? null,
-        params.stage,
-        videoDurationSec,
-        safeQueueWaitMs,
-        safeDurationMs,
-        params.outcome,
-      ],
-    );
+    const id = newId();
+    await db.collection(COLLECTIONS.pipelineStageTimings).doc(id).set({
+      id,
+      project_id: params.projectId,
+      pipeline_run_id: params.runId ?? null,
+      stage: params.stage,
+      video_duration_sec: videoDurationSec,
+      queue_wait_ms: safeQueueWaitMs,
+      duration_ms: safeDurationMs,
+      outcome: params.outcome,
+      created_at: nowIso(),
+    });
   } catch (err) {
     console.warn(
       `[worker:timing] Failed to record ${params.stage} timing for ${params.projectId}:`,

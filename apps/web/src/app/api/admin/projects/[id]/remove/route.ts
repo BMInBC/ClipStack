@@ -4,9 +4,10 @@ import {
   getImportConfig,
   shouldFlagRepeatInfringer,
 } from "@clipstack/shared";
+import { batchDeleteRefs, nowIso } from "@clipstack/shared/firestore";
 import { deleteObjectsFromS3 } from "@clipstack/shared/storage";
 import { requireAdminUser } from "@/lib/auth";
-import { pool } from "@/lib/db";
+import { COLLECTIONS, db } from "@/lib/db";
 
 export async function POST(
   request: Request,
@@ -28,56 +29,58 @@ export async function POST(
 
     const { reportId, reason, markValidInfringement } = parsed.data;
 
-    const projRes = await pool.query<{
-      id: string;
-      user_id: string;
-      title: string;
-      source_r2_key: string | null;
-      proxy_r2_key: string | null;
-      audio_r2_key: string | null;
-    }>(
-      `SELECT id, user_id, title, source_r2_key, proxy_r2_key, audio_r2_key
-       FROM projects
-       WHERE id = $1
-       LIMIT 1`,
-      [projectId],
-    );
-
-    const project = projRes.rows[0];
-    if (!project) {
+    const projRef = db.collection(COLLECTIONS.projects).doc(projectId);
+    const projSnap = await projRef.get();
+    if (!projSnap.exists) {
       return NextResponse.json({ error: "Project not found" }, { status: 404 });
     }
+    const project = projSnap.data() as Record<string, unknown>;
+    const ownerId = String(project.user_id ?? "");
 
-    const clipsRes = await pool.query<{
-      output_r2_key: string | null;
-      srt_r2_key: string | null;
-    }>(
-      "SELECT output_r2_key, srt_r2_key FROM clips WHERE project_id = $1",
-      [projectId],
-    );
+    const [clipsSnap, assetsSnap, transcriptSnap] = await Promise.all([
+      db.collection(COLLECTIONS.clips).where("project_id", "==", projectId).get(),
+      db.collection(COLLECTIONS.writtenAssets).where("project_id", "==", projectId).get(),
+      db.collection(COLLECTIONS.transcripts).doc(projectId).get(),
+    ]);
 
-    const keysToDelete: Array<string | null> = [
-      project.source_r2_key,
-      project.proxy_r2_key,
-      project.audio_r2_key,
-      ...clipsRes.rows.flatMap((c) => [c.output_r2_key, c.srt_r2_key]),
+    const keysToDelete: Array<string | null | undefined> = [
+      project.source_r2_key as string | null | undefined,
+      project.proxy_r2_key as string | null | undefined,
+      project.audio_r2_key as string | null | undefined,
+      project.face_track_r2_key as string | null | undefined,
+      project.edit_timeline_r2_key as string | null | undefined,
+      transcriptSnap.exists
+        ? (transcriptSnap.data()?.words_r2_key as string | null | undefined)
+        : null,
+      ...clipsSnap.docs.flatMap((c) => [
+        c.data().output_r2_key as string | null | undefined,
+        c.data().srt_r2_key as string | null | undefined,
+      ]),
     ];
 
     const deletedObjects = await deleteObjectsFromS3(keysToDelete);
+    const ts = nowIso();
 
     if (reportId) {
-      await pool.query(
-        `UPDATE content_reports
-         SET status = 'valid_removed',
-             admin_notes = COALESCE($1, admin_notes),
-             resolved_by = $2,
-             resolved_at = NOW()
-         WHERE id = $3`,
-        [reason ?? null, auth.user.id, reportId],
-      );
+      const reportPatch: Record<string, unknown> = {
+        status: "valid_removed",
+        resolved_by: auth.user.id,
+        resolved_at: ts,
+      };
+      if (reason !== undefined) reportPatch.admin_notes = reason;
+      await db
+        .collection(COLLECTIONS.contentReports)
+        .doc(reportId)
+        .update(reportPatch)
+        .catch(() => {});
     }
 
-    await pool.query("DELETE FROM projects WHERE id = $1", [projectId]);
+    await batchDeleteRefs(db, [
+      ...clipsSnap.docs.map((d) => d.ref),
+      ...assetsSnap.docs.map((d) => d.ref),
+      ...(transcriptSnap.exists ? [transcriptSnap.ref] : []),
+      projRef,
+    ]);
 
     let updatedUser: {
       id: string;
@@ -85,44 +88,35 @@ export async function POST(
       repeat_infringer_flagged_at: string | null;
     } | null = null;
 
-    if (markValidInfringement) {
+    if (markValidInfringement && ownerId) {
       const cfg = getImportConfig();
-      const userRes = await pool.query<{
-        id: string;
-        valid_infringement_count: number;
-        repeat_infringer_flagged_at: string | null;
-      }>(
-        `UPDATE users
-         SET valid_infringement_count = valid_infringement_count + 1
-         WHERE id = $1
-         RETURNING id, valid_infringement_count, repeat_infringer_flagged_at`,
-        [project.user_id],
-      );
-      const row = userRes.rows[0];
-      if (row) {
+      const userRef = db.collection(COLLECTIONS.users).doc(ownerId);
+      updatedUser = await db.runTransaction(async (tx) => {
+        const userSnap = await tx.get(userRef);
+        if (!userSnap.exists) return null;
+        const u = userSnap.data() as Record<string, unknown>;
+        const nextCount = (Number(u.valid_infringement_count ?? 0) || 0) + 1;
+        let flaggedAt =
+          typeof u.repeat_infringer_flagged_at === "string"
+            ? u.repeat_infringer_flagged_at
+            : null;
+        const patch: Record<string, unknown> = {
+          valid_infringement_count: nextCount,
+        };
         if (
-          shouldFlagRepeatInfringer(
-            row.valid_infringement_count,
-            cfg.repeatInfringerThreshold,
-          ) &&
-          !row.repeat_infringer_flagged_at
+          shouldFlagRepeatInfringer(nextCount, cfg.repeatInfringerThreshold) &&
+          !flaggedAt
         ) {
-          const flaggedRes = await pool.query<{
-            id: string;
-            valid_infringement_count: number;
-            repeat_infringer_flagged_at: string | null;
-          }>(
-            `UPDATE users
-             SET repeat_infringer_flagged_at = NOW()
-             WHERE id = $1
-             RETURNING id, valid_infringement_count, repeat_infringer_flagged_at`,
-            [project.user_id],
-          );
-          updatedUser = flaggedRes.rows[0] ?? row;
-        } else {
-          updatedUser = row;
+          flaggedAt = ts;
+          patch.repeat_infringer_flagged_at = ts;
         }
-      }
+        tx.update(userRef, patch);
+        return {
+          id: userSnap.id,
+          valid_infringement_count: nextCount,
+          repeat_infringer_flagged_at: flaggedAt,
+        };
+      });
     }
 
     return NextResponse.json({

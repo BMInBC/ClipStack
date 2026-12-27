@@ -3,12 +3,13 @@ import {
   RIGHTS_CONFIRMATION_TEXT,
   uploadInitSchema,
 } from "@clipstack/shared";
+import { newId, nowIso } from "@clipstack/shared/firestore";
 import {
   getPresignedUploadPartUrl,
   initMultipartUpload,
 } from "@clipstack/shared/storage";
 import { requireAuthenticatedUser } from "@/lib/auth";
-import { pool } from "@/lib/db";
+import { COLLECTIONS, db } from "@/lib/db";
 import { sanitizeFilename } from "@/lib/format";
 import {
   getUserPlanAndCreditSummary,
@@ -16,9 +17,9 @@ import {
 } from "@/lib/workspace";
 
 function choosePartSizeBytes(sizeBytes: number): number {
-  if (sizeBytes <= 100 * 1024 * 1024) return 8 * 1024 * 1024; // 8 MiB
-  if (sizeBytes <= 500 * 1024 * 1024) return 16 * 1024 * 1024; // 16 MiB
-  return 32 * 1024 * 1024; // 32 MiB
+  if (sizeBytes <= 100 * 1024 * 1024) return 8 * 1024 * 1024;
+  if (sizeBytes <= 500 * 1024 * 1024) return 16 * 1024 * 1024;
+  return 32 * 1024 * 1024;
 }
 
 export async function POST(request: Request) {
@@ -96,27 +97,54 @@ export async function POST(request: Request) {
     const derivedTitle =
       title?.trim() || safeName.replace(/\.[^/.]+$/, "").replace(/[_-]+/g, " ");
 
-    const projectRes = await pool.query<{ id: string }>(
-      `INSERT INTO projects (user_id, team_id, title, source_type, source_url, lens, custom_prompt, status, source_r2_key)
-       VALUES ($1, $2, $3, 'upload', NULL, $4, $5, 'uploading', '')
-       RETURNING id`,
-      [user.id, summary.team?.id ?? null, derivedTitle, lens, customPrompt ?? null],
-    );
-
-    const projectId = projectRes.rows[0]!.id;
+    const projectId = newId();
     const key = `raw/${projectId}/${safeName}`;
+    const ts = nowIso();
+    const confirmId = newId();
 
-    await pool.query("UPDATE projects SET source_r2_key = $1 WHERE id = $2", [
-      key,
-      projectId,
-    ]);
-
-    await pool.query(
-      `INSERT INTO rights_confirmations (
-         user_id, project_id, source_type, source_url, checkbox_text_version, checkbox_text
-       ) VALUES ($1, $2, 'upload', NULL, $3, $4)`,
-      [user.id, projectId, rightsTextVersion, RIGHTS_CONFIRMATION_TEXT],
-    );
+    const batch = db.batch();
+    batch.set(db.collection(COLLECTIONS.projects).doc(projectId), {
+      id: projectId,
+      user_id: user.id,
+      team_id: summary.team?.id ?? null,
+      title: derivedTitle,
+      source_type: "upload",
+      source_url: null,
+      lens,
+      custom_prompt: customPrompt ?? null,
+      status: "uploading",
+      source_r2_key: key,
+      proxy_r2_key: null,
+      audio_r2_key: null,
+      face_track_r2_key: null,
+      edit_timeline_r2_key: null,
+      duration_sec: null,
+      fps: 30,
+      width: null,
+      height: null,
+      error_message: null,
+      analysis_credits_charged: 0,
+      analysis_charged_at: null,
+      media_purged_at: null,
+      progress_percent: null,
+      progress_label: null,
+      pipeline_run_id: null,
+      stage_started_at: null,
+      clip_count: 0,
+      updated_at: ts,
+      created_at: ts,
+    });
+    batch.set(db.collection(COLLECTIONS.rightsConfirmations).doc(confirmId), {
+      id: confirmId,
+      user_id: user.id,
+      project_id: projectId,
+      source_type: "upload",
+      source_url: null,
+      checkbox_text_version: rightsTextVersion,
+      checkbox_text: RIGHTS_CONFIRMATION_TEXT,
+      created_at: ts,
+    });
+    await batch.commit();
 
     const partSize = choosePartSizeBytes(sizeBytes);
     const expiresInSeconds = 6 * 3600;
@@ -129,7 +157,6 @@ export async function POST(request: Request) {
       parts = await Promise.all(
         Array.from({ length: totalParts }, async (_, idx) => {
           const partNumber = idx + 1;
-          // 6-hour expiry so large multi-hour videos never fail mid-upload on slow connections
           const url = await getPresignedUploadPartUrl(
             key,
             uploadId,
@@ -140,8 +167,10 @@ export async function POST(request: Request) {
         }),
       );
     } catch (storageErr) {
-      await pool
-        .query("DELETE FROM projects WHERE id = $1", [projectId])
+      await db
+        .collection(COLLECTIONS.projects)
+        .doc(projectId)
+        .delete()
         .catch(() => {});
       throw storageErr;
     }

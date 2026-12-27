@@ -16,8 +16,10 @@ import {
   renderRequestSchema,
   type WordToken,
 } from "@clipstack/shared";
+import { newId, nowIso } from "@clipstack/shared/firestore";
+import { getJsonFromS3 } from "@clipstack/shared/storage";
 import { requireAuthenticatedUser } from "@/lib/auth";
-import { pool } from "@/lib/db";
+import { COLLECTIONS, db } from "@/lib/db";
 import { addMediaRenderJob } from "@/lib/redis";
 import {
   getUserDailyExportCounts,
@@ -43,68 +45,54 @@ export async function POST(
       );
     }
 
-    const res = await pool.query<{
-      clip_id: string;
-      project_id: string;
-      title: string;
-      start_sec: string;
-      end_sec: string;
-      segments: ClipSegment[] | null;
-      layout_mode: LayoutMode;
-      crop_config: { xOffsetRatio?: number; autoTrack?: boolean } | null;
-      caption_preset: string;
-      edit_data: Partial<ClipEditData> | null;
-      source_r2_key: string | null;
-      proxy_r2_key: string | null;
-      fps: string | null;
-      duration_sec: string | null;
-      width: number | null;
-      height: number | null;
-      team_id: string | null;
-      user_brand_kit: Partial<BrandKit> | null;
-      team_brand_kit: Partial<BrandKit> | null;
-      words: WordToken[] | null;
-    }>(
-      `SELECT c.id AS clip_id,
-              c.project_id,
-              c.title,
-              c.start_sec,
-              c.end_sec,
-              c.segments,
-              c.layout_mode,
-              c.crop_config,
-              c.caption_preset,
-              c.edit_data,
-              p.source_r2_key,
-              p.proxy_r2_key,
-              p.fps,
-              p.duration_sec,
-              p.width,
-              p.height,
-              p.team_id,
-              u.brand_kit AS user_brand_kit,
-              t_team.brand_kit AS team_brand_kit,
-              t.words
-       FROM clips c
-       JOIN projects p ON p.id = c.project_id
-       JOIN users u ON u.id = p.user_id
-       LEFT JOIN teams t_team ON t_team.id = p.team_id
-       LEFT JOIN transcripts t ON t.project_id = p.id
-       WHERE c.id = $1`,
-      [id],
-    );
-
-    const row = res.rows[0];
-    if (!row) {
+    const clipSnap = await db.collection(COLLECTIONS.clips).doc(id).get();
+    if (!clipSnap.exists) {
       return NextResponse.json({ error: "Clip not found" }, { status: 404 });
     }
+    const cData = clipSnap.data() as Record<string, unknown>;
+    const projectId = String(cData.project_id ?? "");
 
-    const access = await resolveProjectAccess(auth.user.id, row.project_id);
+    const access = await resolveProjectAccess(auth.user.id, projectId);
     if (!access) {
       return NextResponse.json({ error: "Clip not found" }, { status: 404 });
     }
     const roleErr = requireProjectRole(access.role, ["owner", "editor"]);
     if (roleErr) return roleErr;
+
+    const [ownerSnap, teamSnap, transcriptSnap] = await Promise.all([
+      db.collection(COLLECTIONS.users).doc(access.project.user_id).get(),
+      access.project.team_id
+        ? db.collection(COLLECTIONS.teams).doc(access.project.team_id).get()
+        : Promise.resolve(null),
+      db.collection(COLLECTIONS.transcripts).doc(projectId).get(),
+    ]);
+    const wordsKey = transcriptSnap.exists
+      ? (transcriptSnap.data()?.words_r2_key as string | undefined)
+      : undefined;
+    const transcriptBlob = await getJsonFromS3<{ words?: WordToken[] }>(wordsKey);
+
+    const row = {
+      clip_id: clipSnap.id,
+      project_id: projectId,
+      title: String(cData.title ?? ""),
+      start_sec: String(cData.start_sec ?? "0"),
+      end_sec: String(cData.end_sec ?? "0"),
+      segments: (Array.isArray(cData.segments) ? cData.segments : null) as ClipSegment[] | null,
+      layout_mode: (cData.layout_mode as LayoutMode) || "crop_9_16",
+      crop_config: (cData.crop_config as { xOffsetRatio?: number; autoTrack?: boolean } | null) ?? null,
+      caption_preset: String(cData.caption_preset ?? "karaoke_lime"),
+      edit_data: (cData.edit_data as Partial<ClipEditData> | null) ?? null,
+      source_r2_key: access.project.source_r2_key,
+      proxy_r2_key: access.project.proxy_r2_key,
+      fps: access.project.fps,
+      duration_sec: access.project.duration_sec,
+      width: access.project.width,
+      height: access.project.height,
+      team_id: access.project.team_id,
+      user_brand_kit: (ownerSnap.data()?.brand_kit as Partial<BrandKit> | null) ?? null,
+      team_brand_kit: (teamSnap?.data()?.brand_kit as Partial<BrandKit> | null) ?? null,
+      words: Array.isArray(transcriptBlob?.words) ? transcriptBlob.words : null,
+    };
 
     if (!row.source_r2_key) {
       return NextResponse.json(
@@ -237,23 +225,22 @@ export async function POST(
       ],
     });
 
+    const exportEventId = newId();
     await Promise.all([
-      pool.query(
-        "UPDATE clips SET status = 'queued', edit_data = $2::jsonb WHERE id = $1",
-        [id, JSON.stringify(updatedEditData)],
-      ),
-      pool.query(
-        `INSERT INTO export_events (user_id, team_id, project_id, clip_id, resolution, aspect_ratio)
-         VALUES ($1, $2, $3, $4, $5, $6)`,
-        [
-          auth.user.id,
-          row.team_id,
-          row.project_id,
-          row.clip_id,
-          requestedResolution,
-          requestedAspect,
-        ],
-      ),
+      db.collection(COLLECTIONS.clips).doc(id).update({
+        status: "queued",
+        edit_data: updatedEditData,
+      }),
+      db.collection(COLLECTIONS.exportEvents).doc(exportEventId).set({
+        id: exportEventId,
+        user_id: auth.user.id,
+        team_id: row.team_id,
+        project_id: row.project_id,
+        clip_id: row.clip_id,
+        resolution: requestedResolution,
+        aspect_ratio: requestedAspect,
+        created_at: nowIso(),
+      }),
     ]);
 
     try {
@@ -265,10 +252,10 @@ export async function POST(
         timelineClip: timeline.clips[0],
       });
     } catch (queueErr) {
-      await pool
-        .query("UPDATE clips SET status = 'failed' WHERE id = $1", [
-          row.clip_id,
-        ])
+      await db
+        .collection(COLLECTIONS.clips)
+        .doc(row.clip_id)
+        .update({ status: "failed" })
         .catch(() => {});
       throw queueErr;
     }

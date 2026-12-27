@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { requireAuthenticatedUser } from "@/lib/auth";
-import { pool } from "@/lib/db";
+import { COLLECTIONS, db } from "@/lib/db";
 import { getUserPlanAndCreditSummary } from "@/lib/workspace";
 
 export async function GET(request: Request) {
@@ -10,36 +10,60 @@ export async function GET(request: Request) {
 
     const summary = await getUserPlanAndCreditSummary(auth.user.id);
 
-    const res = await pool.query(
-      `SELECT DISTINCT p.id,
-              p.user_id,
-              p.team_id,
-              p.title,
-              p.lens,
-              p.custom_prompt,
-              p.status,
-              p.duration_sec,
-              p.width,
-              p.height,
-              p.error_message,
-              p.analysis_credits_charged,
-              p.created_at,
-              COUNT(c.id)::int AS clip_count
-       FROM projects p
-       LEFT JOIN clips c ON c.project_id = p.id
-       LEFT JOIN team_members tm ON tm.team_id = p.team_id AND tm.user_id = $1
-       WHERE p.user_id = $1 OR tm.user_id IS NOT NULL
-       GROUP BY p.id
-       ORDER BY p.created_at DESC
-       LIMIT 50`,
-      [auth.user.id],
-    );
+    const memberSnap = await db
+      .collection(COLLECTIONS.teamMembers)
+      .where("user_id", "==", auth.user.id)
+      .get();
+    const teamIds = memberSnap.docs
+      .map((d) => String(d.data().team_id ?? ""))
+      .filter(Boolean);
 
-    const projects = res.rows.map((row) => ({
-      ...row,
-      duration_sec: row.duration_sec !== null ? Number(row.duration_sec) : null,
-      analysis_credits_charged: Number(row.analysis_credits_charged ?? 0),
-    }));
+    const queries: Array<Promise<FirebaseFirestore.QuerySnapshot>> = [
+      db
+        .collection(COLLECTIONS.projects)
+        .where("user_id", "==", auth.user.id)
+        .get(),
+    ];
+    for (const tId of teamIds) {
+      queries.push(
+        db.collection(COLLECTIONS.projects).where("team_id", "==", tId).get(),
+      );
+    }
+
+    const snaps = await Promise.all(queries);
+    const deduped = new Map<string, Record<string, unknown>>();
+    for (const snap of snaps) {
+      for (const doc of snap.docs) {
+        if (!deduped.has(doc.id)) {
+          deduped.set(doc.id, { id: doc.id, ...(doc.data() as Record<string, unknown>) });
+        }
+      }
+    }
+
+    const projects = Array.from(deduped.values())
+      .sort((a, b) =>
+        String(b.created_at ?? "").localeCompare(String(a.created_at ?? "")),
+      )
+      .slice(0, 50)
+      .map((row) => ({
+        id: String(row.id),
+        user_id: String(row.user_id ?? ""),
+        team_id: typeof row.team_id === "string" ? row.team_id : null,
+        title: String(row.title ?? ""),
+        lens: String(row.lens ?? "auto"),
+        custom_prompt: typeof row.custom_prompt === "string" ? row.custom_prompt : null,
+        status: String(row.status ?? "uploading"),
+        duration_sec:
+          row.duration_sec !== null && row.duration_sec !== undefined
+            ? Number(row.duration_sec)
+            : null,
+        width: row.width !== null && row.width !== undefined ? Number(row.width) : null,
+        height: row.height !== null && row.height !== undefined ? Number(row.height) : null,
+        error_message: typeof row.error_message === "string" ? row.error_message : null,
+        analysis_credits_charged: Number(row.analysis_credits_charged ?? 0) || 0,
+        created_at: String(row.created_at ?? ""),
+        clip_count: Number(row.clip_count ?? 0) || 0,
+      }));
 
     return NextResponse.json({
       projects,

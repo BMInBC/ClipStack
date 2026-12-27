@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { projectEventsChannel } from "@clipstack/shared";
 import { requireAuthenticatedUser } from "@/lib/auth";
-import { pool } from "@/lib/db";
+import { COLLECTIONS, db } from "@/lib/db";
 import { createRedisClient } from "@/lib/redis";
 import { createProjectEventsStream } from "@/lib/sse-events";
 import { resolveProjectAccess } from "@/lib/workspace";
@@ -28,17 +28,19 @@ export async function GET(
     signal: request.signal,
     createSubscriber: () => createRedisClient("web:redis:sse"),
     loadInitialSnapshot: async (projectId) => {
-      const current = await pool.query<{
-        status: string;
-        error_message: string | null;
-        progress_percent: number | null;
-        progress_label: string | null;
-        pipeline_run_id: string | null;
-      }>(
-        "SELECT status, error_message, progress_percent, progress_label, pipeline_run_id FROM projects WHERE id = $1",
-        [projectId],
-      );
-      return current.rows[0] ?? null;
+      const snap = await db.collection(COLLECTIONS.projects).doc(projectId).get();
+      if (!snap.exists) return null;
+      const d = snap.data() as Record<string, unknown>;
+      return {
+        status: String(d.status ?? "uploading"),
+        error_message: typeof d.error_message === "string" ? d.error_message : null,
+        progress_percent:
+          typeof d.progress_percent === "number" ? d.progress_percent : null,
+        progress_label:
+          typeof d.progress_label === "string" ? d.progress_label : null,
+        pipeline_run_id:
+          typeof d.pipeline_run_id === "string" ? d.pipeline_run_id : null,
+      };
     },
   });
 

@@ -579,6 +579,71 @@ export async function uploadBufferToS3(
   );
 }
 
+export function isS3NotFoundError(err: unknown): boolean {
+  const code =
+    (err as { name?: string; Code?: string })?.name ??
+    (err as { Code?: string })?.Code;
+  const status = (err as { $metadata?: { httpStatusCode?: number } })?.$metadata
+    ?.httpStatusCode;
+  return code === "NoSuchKey" || code === "NotFound" || status === 404;
+}
+
+export async function putJsonToS3(
+  key: string,
+  value: unknown,
+): Promise<void> {
+  const payload = JSON.stringify(value);
+  await uploadBufferToS3(key, payload, "application/json; charset=utf-8");
+}
+
+export async function getJsonFromS3<T = unknown>(
+  key: string | null | undefined,
+): Promise<T | null> {
+  const trimmed = typeof key === "string" ? key.trim() : "";
+  if (!trimmed) return null;
+  const client = getS3Client();
+  try {
+    const res = await withS3Retry(() =>
+      sendWithTimeout<{ Body?: { transformToString?: (enc?: string) => Promise<string> } | Readable }>(
+        client,
+        new GetObjectCommand({
+          Bucket: getS3Bucket(),
+          Key: trimmed,
+        }),
+        60_000,
+      ),
+    );
+    if (!res.Body) return null;
+    if (
+      "transformToString" in res.Body &&
+      typeof res.Body.transformToString === "function"
+    ) {
+      const text = await res.Body.transformToString("utf-8");
+      return JSON.parse(text) as T;
+    }
+    const chunks: Buffer[] = [];
+    for await (const chunk of res.Body as Readable) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    return JSON.parse(Buffer.concat(chunks).toString("utf-8")) as T;
+  } catch (err) {
+    if (isS3NotFoundError(err)) return null;
+    throw err;
+  }
+}
+
+export function transcriptBlobKey(projectId: string): string {
+  return `json/transcripts/${projectId}/transcript.json`;
+}
+
+export function faceTrackBlobKey(projectId: string): string {
+  return `json/projects/${projectId}/face_track.json`;
+}
+
+export function editTimelineBlobKey(projectId: string): string {
+  return `json/projects/${projectId}/edit_timeline.json`;
+}
+
 export async function deleteObjectFromS3(key: string): Promise<boolean> {
   const trimmed = key.trim();
   if (!trimmed) return false;
@@ -592,10 +657,7 @@ export async function deleteObjectFromS3(key: string): Promise<boolean> {
     );
     return true;
   } catch (err: unknown) {
-    const code = (err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } })?.name
-      ?? (err as { Code?: string })?.Code;
-    const status = (err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode;
-    if (code === "NoSuchKey" || code === "NotFound" || status === 404) {
+    if (isS3NotFoundError(err)) {
       return false;
     }
     throw err;

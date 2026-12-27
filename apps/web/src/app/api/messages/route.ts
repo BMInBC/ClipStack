@@ -3,13 +3,12 @@ import {
   FOUNDER_CONTACT_EMAIL,
   founderMessageCreateSchema,
 } from "@clipstack/shared";
+import { newId, nowIso } from "@clipstack/shared/firestore";
 import { getAuthenticatedUser } from "@/lib/auth";
-import { pool } from "@/lib/db";
-import { ensureAppSchema } from "@/lib/schema";
+import { COLLECTIONS, db } from "@/lib/db";
 
 export async function POST(request: Request) {
   try {
-    await ensureAppSchema();
     const body = (await request.json()) as unknown;
     const parsed = founderMessageCreateSchema.safeParse(body);
 
@@ -28,7 +27,6 @@ export async function POST(request: Request) {
     const { senderName, senderEmail, subject, message, sourcePage, website } =
       parsed.data;
 
-    // Silent spam honeypot drop
     if (website && website.trim().length > 0) {
       return NextResponse.json(
         { messageId: "ok", founderEmail: FOUNDER_CONTACT_EMAIL },
@@ -37,26 +35,23 @@ export async function POST(request: Request) {
     }
 
     const user = await getAuthenticatedUser(request);
-
-    const insertRes = await pool.query<{ id: string }>(
-      `INSERT INTO founder_messages (
-         user_id, sender_name, sender_email, subject, message, source_page
-       )
-       VALUES ($1, $2, $3, $4, $5, $6)
-       RETURNING id`,
-      [
-        user?.id ?? null,
-        senderName,
-        senderEmail.toLowerCase(),
-        subject && subject.length > 0 ? subject : null,
-        message,
-        sourcePage && sourcePage.length > 0 ? sourcePage : null,
-      ],
-    );
+    const messageId = newId();
+    await db.collection(COLLECTIONS.founderMessages).doc(messageId).set({
+      id: messageId,
+      user_id: user?.id ?? null,
+      sender_name: senderName,
+      sender_email: senderEmail.toLowerCase(),
+      subject: subject && subject.length > 0 ? subject : null,
+      message,
+      source_page: sourcePage && sourcePage.length > 0 ? sourcePage : null,
+      status: "unread",
+      admin_notes: null,
+      created_at: nowIso(),
+    });
 
     return NextResponse.json(
       {
-        messageId: insertRes.rows[0]!.id,
+        messageId,
         founderEmail: FOUNDER_CONTACT_EMAIL,
       },
       { status: 201 },

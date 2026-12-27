@@ -5,8 +5,9 @@ import {
   hasPlanFeature,
   teamInviteSchema,
 } from "@clipstack/shared";
+import { getDocsByIds, newId, nowIso } from "@clipstack/shared/firestore";
 import { requireAuthenticatedUser } from "@/lib/auth";
-import { pool } from "@/lib/db";
+import { COLLECTIONS, db } from "@/lib/db";
 import { getUserPlanAndCreditSummary } from "@/lib/workspace";
 
 export async function POST(request: Request) {
@@ -46,81 +47,80 @@ export async function POST(request: Request) {
     }
 
     const normalizedEmail = parsed.data.email.trim().toLowerCase();
+    const teamId = summary.team.id;
 
-    const [memberCountRes, inviteCountRes, dupMemberRes, dupInviteRes] =
-      await Promise.all([
-        pool.query<{ cnt: string }>(
-          "SELECT COUNT(*)::text AS cnt FROM team_members WHERE team_id = $1",
-          [summary.team.id],
-        ),
-        pool.query<{ cnt: string }>(
-          "SELECT COUNT(*)::text AS cnt FROM team_invites WHERE team_id = $1 AND status = 'pending'",
-          [summary.team.id],
-        ),
-        pool.query<{ id: string }>(
-          `SELECT tm.id
-           FROM team_members tm
-           JOIN users u ON u.id = tm.user_id
-           WHERE tm.team_id = $1 AND LOWER(u.email) = LOWER($2)
-           LIMIT 1`,
-          [summary.team.id, normalizedEmail],
-        ),
-        pool.query<{ id: string }>(
-          `SELECT id
-           FROM team_invites
-           WHERE team_id = $1 AND LOWER(email) = LOWER($2) AND status = 'pending'
-           LIMIT 1`,
-          [summary.team.id, normalizedEmail],
-        ),
-      ]);
+    const [membersSnap, invitesSnap] = await Promise.all([
+      db.collection(COLLECTIONS.teamMembers).where("team_id", "==", teamId).get(),
+      db
+        .collection(COLLECTIONS.teamInvites)
+        .where("team_id", "==", teamId)
+        .where("status", "==", "pending")
+        .get(),
+    ]);
 
-    if (dupMemberRes.rows[0]) {
+    const memberUserIds = membersSnap.docs.map((d) => String(d.data().user_id ?? ""));
+    const usersMap = await getDocsByIds<{ email?: string }>(
+      db,
+      COLLECTIONS.users,
+      memberUserIds,
+    );
+
+    const alreadyMember = memberUserIds.some(
+      (uid) => String(usersMap.get(uid)?.email ?? "").toLowerCase() === normalizedEmail,
+    );
+    if (alreadyMember) {
       return NextResponse.json(
         { error: "This email is already a member of the team." },
         { status: 409 },
       );
     }
 
-    if (dupInviteRes.rows[0]) {
+    const dupInvite = invitesSnap.docs.some(
+      (d) => String(d.data().email ?? "").toLowerCase() === normalizedEmail,
+    );
+    if (dupInvite) {
       return NextResponse.json(
         { error: "A pending invite already exists for this email." },
         { status: 409 },
       );
     }
 
-    const currentSeatsUsed =
-      (Number.parseInt(memberCountRes.rows[0]?.cnt ?? "0", 10) || 0) +
-      (Number.parseInt(inviteCountRes.rows[0]?.cnt ?? "0", 10) || 0);
-
     const seatCheck = evaluateSeatCap({
       planTier: summary.planTier,
       extraSeats: summary.extraSeats,
-      currentSeatsUsed,
+      currentSeatsUsed: membersSnap.size + invitesSnap.size,
     });
 
     if (!seatCheck.allowed) {
-      return NextResponse.json(
-        { error: seatCheck.reason },
-        { status: 403 },
-      );
+      return NextResponse.json({ error: seatCheck.reason }, { status: 403 });
     }
 
-    const token = randomBytes(16).toString("hex");
-    const inviteRes = await pool.query<{
-      id: string;
-      email: string;
-      role: string;
-      token: string;
-      status: string;
-      created_at: string;
-    }>(
-      `INSERT INTO team_invites (team_id, email, role, invited_by, token, status)
-       VALUES ($1, $2, $3, $4, $5, 'pending')
-       RETURNING id, email, role, token, status, created_at`,
-      [summary.team.id, normalizedEmail, parsed.data.role, auth.user.id, token],
-    );
+    const inviteId = newId();
+    const invite = {
+      id: inviteId,
+      team_id: teamId,
+      email: normalizedEmail,
+      role: parsed.data.role,
+      invited_by: auth.user.id,
+      token: randomBytes(16).toString("hex"),
+      status: "pending",
+      created_at: nowIso(),
+    };
+    await db.collection(COLLECTIONS.teamInvites).doc(inviteId).set(invite);
 
-    return NextResponse.json({ invite: inviteRes.rows[0] }, { status: 201 });
+    return NextResponse.json(
+      {
+        invite: {
+          id: invite.id,
+          email: invite.email,
+          role: invite.role,
+          token: invite.token,
+          status: invite.status,
+          created_at: invite.created_at,
+        },
+      },
+      { status: 201 },
+    );
   } catch (err) {
     console.error("[POST /api/team/invites]", err);
     return NextResponse.json(

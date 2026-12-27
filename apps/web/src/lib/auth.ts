@@ -2,8 +2,12 @@ import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { isAdminEmail, type PlanTier } from "@clipstack/shared";
-import { pool } from "@/lib/db";
-import { ensureAppSchema } from "@/lib/schema";
+import {
+  COLLECTIONS,
+  newId,
+  nowIso,
+} from "@clipstack/shared/firestore";
+import { db } from "@/lib/db";
 
 export const SESSION_COOKIE_NAME = "clipstack_session";
 
@@ -76,54 +80,97 @@ export async function verifyFirebaseIdToken(
   };
 }
 
-let authSchemaEnsured = false;
-
-async function ensureAuthSchema(): Promise<void> {
-  if (authSchemaEnsured) return;
-  await ensureAppSchema();
-  authSchemaEnsured = true;
+function docToAuthenticatedUser(id: string, d: Record<string, unknown>): AuthenticatedUser {
+  return {
+    id,
+    email: String(d.email ?? ""),
+    firebase_uid: String(d.firebase_uid ?? ""),
+    plan_tier: (d.plan_tier as PlanTier) || "free",
+    extra_seats: Number(d.extra_seats ?? 0) || 0,
+    monthly_sec_used: Number(d.monthly_sec_used ?? 0) || 0,
+    valid_infringement_count: Number(d.valid_infringement_count ?? 0) || 0,
+    repeat_infringer_flagged_at:
+      typeof d.repeat_infringer_flagged_at === "string"
+        ? d.repeat_infringer_flagged_at
+        : null,
+    suspended_at: typeof d.suspended_at === "string" ? d.suspended_at : null,
+    suspension_reason:
+      typeof d.suspension_reason === "string" ? d.suspension_reason : null,
+  };
 }
 
 export async function upsertUserFromFirebaseToken(
   token: VerifiedFirebaseToken,
 ): Promise<AuthenticatedUser> {
-  await ensureAuthSchema();
-
   const admin = isAdminEmail(token.email);
   const defaultPlan: PlanTier = admin ? "pro" : "free";
+  const normalizedEmail = token.email.trim().toLowerCase();
 
-  const existingByUid = await pool.query<AuthenticatedUser>(
-    `SELECT id, email, firebase_uid, plan_tier, extra_seats, monthly_sec_used,
-            valid_infringement_count, repeat_infringer_flagged_at,
-            suspended_at, suspension_reason
-     FROM users
-     WHERE firebase_uid = $1`,
-    [token.uid],
-  );
-  if (existingByUid.rows[0]) {
-    const existing = existingByUid.rows[0];
-    if (admin && existing.plan_tier !== "pro") {
-      await pool.query("UPDATE users SET plan_tier = 'pro' WHERE id = $1", [
-        existing.id,
-      ]);
-      return { ...existing, plan_tier: "pro" };
+  const byUid = await db
+    .collection(COLLECTIONS.users)
+    .where("firebase_uid", "==", token.uid)
+    .limit(1)
+    .get();
+
+  if (!byUid.empty) {
+    const doc = byUid.docs[0]!;
+    const data = doc.data() as Record<string, unknown>;
+    if (admin && data.plan_tier !== "pro") {
+      await doc.ref.update({ plan_tier: "pro" });
+      data.plan_tier = "pro";
     }
-    return existing;
+    return docToAuthenticatedUser(doc.id, data);
   }
 
-  const upserted = await pool.query<AuthenticatedUser>(
-    `INSERT INTO users (email, firebase_uid, plan_tier, extra_seats, monthly_sec_used)
-     VALUES ($1, $2, $3, 0, 0)
-     ON CONFLICT (email) DO UPDATE
-       SET firebase_uid = EXCLUDED.firebase_uid,
-           plan_tier = CASE WHEN $4 THEN 'pro' ELSE users.plan_tier END
-     RETURNING id, email, firebase_uid, plan_tier, extra_seats, monthly_sec_used,
-               valid_infringement_count, repeat_infringer_flagged_at,
-               suspended_at, suspension_reason`,
-    [token.email, token.uid, defaultPlan, admin],
-  );
+  const byEmail = await db
+    .collection(COLLECTIONS.users)
+    .where("email", "==", normalizedEmail)
+    .limit(1)
+    .get();
 
-  return upserted.rows[0]!;
+  if (!byEmail.empty) {
+    const doc = byEmail.docs[0]!;
+    const data = doc.data() as Record<string, unknown>;
+    const patch: Record<string, unknown> = { firebase_uid: token.uid };
+    if (admin) patch.plan_tier = "pro";
+    await doc.ref.update(patch);
+    return docToAuthenticatedUser(doc.id, { ...data, ...patch });
+  }
+
+  const id = newId();
+  const userDoc = {
+    id,
+    email: normalizedEmail,
+    firebase_uid: token.uid,
+    plan_tier: defaultPlan,
+    extra_seats: 0,
+    monthly_sec_used: 0,
+    paystack_customer_code: null,
+    paystack_subscription_code: null,
+    paystack_email_token: null,
+    bachs_customer_id: null,
+    bachs_subscription_id: null,
+    subscription_status: "inactive",
+    current_period_end: null,
+    valid_infringement_count: 0,
+    repeat_infringer_flagged_at: null,
+    suspended_at: null,
+    suspension_reason: null,
+    brand_kit: {
+      fontName: "Inter",
+      fontSize: 64,
+      primaryHex: "#C8F542",
+      secondaryHex: "#FFFFFF",
+      outlineHex: "#000000",
+      marginV: 340,
+      wordsPerLine: 4,
+      voiceSamples: [],
+    },
+    created_at: nowIso(),
+  };
+
+  await db.collection(COLLECTIONS.users).doc(id).set(userDoc);
+  return docToAuthenticatedUser(id, userDoc);
 }
 
 async function extractIdToken(request?: Request): Promise<string | null> {
