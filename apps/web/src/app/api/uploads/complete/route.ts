@@ -1,9 +1,13 @@
+import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { uploadCompleteSchema } from "@clipstack/shared";
 import { completeMultipartUpload } from "@clipstack/shared/storage";
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { pool } from "@/lib/db";
-import { addMediaFastJob } from "@/lib/redis";
+import {
+  addMediaFastJob,
+  getProjectPipelineQueueState,
+} from "@/lib/redis";
 import {
   requireProjectRole,
   resolveProjectAccess,
@@ -36,7 +40,18 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Missing source key" }, { status: 400 });
     }
 
+    const existingQueue = await getProjectPipelineQueueState(projectId);
+    if (existingQueue.state !== "none") {
+      return NextResponse.json({
+        projectId,
+        status: access.project.status,
+        queueState: existingQueue.state,
+      });
+    }
+
     await completeMultipartUpload(access.project.source_r2_key, uploadId, parts);
+
+    const runId = randomUUID();
 
     await pool.query(
       `UPDATE projects
@@ -44,13 +59,18 @@ export async function POST(request: Request) {
            error_message = NULL,
            progress_percent = 5,
            progress_label = 'Starting video ingest...',
+           pipeline_run_id = $2,
            updated_at = NOW()
        WHERE id = $1`,
-      [projectId],
+      [projectId, runId],
     );
 
     try {
-      await addMediaFastJob("ingest", { projectId });
+      await addMediaFastJob(
+        "ingest",
+        { projectId, runId },
+        { jobId: `ingest-${projectId}-${runId}` },
+      );
     } catch (queueErr) {
       await pool
         .query(

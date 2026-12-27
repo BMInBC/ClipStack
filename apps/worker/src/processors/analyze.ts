@@ -32,6 +32,7 @@ import { ensureWorkerSchema, pool } from "../db.js";
 import { type GroqCallFn, runClippingPipelineV2 } from "./pipeline-v2.js";
 import {
   createProgressReporter,
+  isActivePipelineRun,
   markProjectFailed,
   markProjectReady,
 } from "../progress.js";
@@ -1367,19 +1368,28 @@ export async function replaceDraftClipsTransactionally(
 
 export async function processAnalyzeJob(
   payload: AnalyzeJobPayload,
-  options?: { isFinalAttempt?: boolean; callGroq?: GroqCallFn },
+  options?: { isFinalAttempt?: boolean; isRetry?: boolean; callGroq?: GroqCallFn },
 ): Promise<void> {
-  const { projectId } = payload;
+  const { projectId, runId } = payload;
   const isFinalAttempt = options?.isFinalAttempt ?? true;
   const progress = createProgressReporter({
     projectId,
     status: "analyzing",
-    initialPercent: 10,
-    initialLabel: "Preparing highlight detection...",
+    runId,
+    initialPercent: options?.isRetry ? 0 : 10,
+    initialLabel: options?.isRetry
+      ? "Retrying..."
+      : "Preparing highlight detection...",
   });
 
   try {
     await ensureWorkerSchema();
+    if (!(await isActivePipelineRun(projectId, runId))) {
+      console.log(
+        `[worker:analyze] Skipping stale run ${runId} for project ${projectId}`,
+      );
+      return;
+    }
     const projectRes = await pool.query<{
       id: string;
       user_id: string;
@@ -1415,6 +1425,9 @@ export async function processAnalyzeJob(
       project.duration_sec,
       `project ${projectId}`,
     );
+    if (options?.isRetry) {
+      await progress.emit(0, "Retrying...", { reset: true });
+    }
     await progress.emit(15, "Verifying credits & transcript...");
     progress.startHeartbeat();
     // Check balance and charge once per project BEFORE starting AI analysis
@@ -1693,6 +1706,13 @@ export async function processAnalyzeJob(
 
       // Only delete old draft clips when we have at least one valid replacement,
       // inside a single transaction. Never delete written_assets.
+      if (!(await isActivePipelineRun(projectId, runId))) {
+        progress.stop();
+        console.log(
+          `[worker:analyze] Run ${runId} superseded before saving clips for project ${projectId}`,
+        );
+        return;
+      }
       await replaceDraftClipsTransactionally(projectId, clipsToInsert);
 
       if (v2.selectedClips.length === 0) {
@@ -1718,15 +1738,19 @@ export async function processAnalyzeJob(
     }
 
     await progress.emit(92, "Finalizing clips & edit timeline...");
+    if (!(await isActivePipelineRun(projectId, runId))) {
+      progress.stop();
+      return;
+    }
     await syncProjectEditTimeline(projectId);
 
     progress.stop();
-    await markProjectReady(projectId, readyLabel);
+    await markProjectReady(projectId, readyLabel, { runId });
   } catch (err) {
     progress.stop();
-    if (isFinalAttempt) {
+    if (isFinalAttempt && (await isActivePipelineRun(projectId, runId))) {
       const message = err instanceof Error ? err.message : String(err);
-      await markProjectFailed(projectId, message);
+      await markProjectFailed(projectId, message, { runId });
       await refundProjectAnalysisCredits(projectId).catch((refundErr) => {
         console.error(
           `[worker:analyze] Failed to refund credits for project ${projectId}:`,

@@ -79,7 +79,8 @@ ALTER TABLE projects
   ADD COLUMN IF NOT EXISTS edit_timeline JSONB,
   ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS progress_percent INTEGER,
-  ADD COLUMN IF NOT EXISTS progress_label TEXT;
+  ADD COLUMN IF NOT EXISTS progress_label TEXT,
+  ADD COLUMN IF NOT EXISTS pipeline_run_id TEXT;
 
 UPDATE projects SET updated_at = created_at WHERE updated_at IS NULL;
 ALTER TABLE projects ALTER COLUMN updated_at SET DEFAULT NOW();

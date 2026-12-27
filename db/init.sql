@@ -99,6 +99,7 @@ CREATE TABLE IF NOT EXISTS projects (
   media_purged_at TIMESTAMPTZ,
   progress_percent INTEGER,
   progress_label TEXT,
+  pipeline_run_id TEXT,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

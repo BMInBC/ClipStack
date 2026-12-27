@@ -14,6 +14,7 @@ import {
 } from "@clipstack/shared/storage";
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { pool } from "@/lib/db";
+import { getProjectPipelineQueueState } from "@/lib/redis";
 import {
   requireProjectRole,
   resolveProjectAccess,
@@ -144,9 +145,20 @@ export async function GET(
       ? { ...DEFAULT_BRAND_KIT, ...(rawBrandKit ?? {}) }
       : { ...DEFAULT_BRAND_KIT };
 
+    const isProcessing =
+      projectRow.status === "ingesting" ||
+      projectRow.status === "transcribing" ||
+      projectRow.status === "analyzing";
+    const queueState = isProcessing
+      ? await getProjectPipelineQueueState(id)
+          .then((q) => q.state)
+          .catch(() => "none" as const)
+      : ("none" as const);
+
     return NextResponse.json({
       project: {
         ...projectRow,
+        queue_state: queueState,
         duration_sec:
           projectRow.duration_sec !== null
             ? Number(projectRow.duration_sec)

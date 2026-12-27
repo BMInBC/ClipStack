@@ -1,7 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { pool } from "@/lib/db";
-import { addMediaFastJob, removeProjectQueueJobs } from "@/lib/redis";
+import {
+  addMediaFastJob,
+  getProjectPipelineQueueState,
+} from "@/lib/redis";
 import {
   requireProjectRole,
   resolveProjectAccess,
@@ -10,9 +14,9 @@ import {
 type RestartFrom = "ingest" | "transcribe" | "analyze";
 
 const INITIAL_PROGRESS: Record<RestartFrom, { percent: number; label: string }> = {
-  ingest: { percent: 5, label: "Starting video ingest..." },
-  transcribe: { percent: 10, label: "Preparing transcription..." },
-  analyze: { percent: 10, label: "Preparing highlight detection..." },
+  ingest: { percent: 0, label: "Retrying..." },
+  transcribe: { percent: 0, label: "Retrying..." },
+  analyze: { percent: 0, label: "Retrying..." },
 };
 
 /**
@@ -139,7 +143,23 @@ export async function POST(
           : "ingesting";
     const initial = INITIAL_PROGRESS[step];
 
-    await removeProjectQueueJobs(id, ["ingest", "transcribe", "analyze"]);
+    // Enforce at most one active/waiting/delayed pipeline job per project.
+    // Completed and failed jobs are ignored so real restarts are never blocked.
+    const existingQueue = await getProjectPipelineQueueState(id);
+    if (existingQueue.state !== "none") {
+      return NextResponse.json(
+        {
+          error:
+            existingQueue.state === "active"
+              ? "This video is already being processed. Wait for the current run to finish."
+              : "This video is already queued for processing. It will start as soon as a worker is free.",
+          queueState: existingQueue.state,
+        },
+        { status: 409 },
+      );
+    }
+
+    const runId = randomUUID();
 
     if (step === "ingest") {
       await pool.query(
@@ -150,9 +170,10 @@ export async function POST(
              audio_r2_key = NULL,
              progress_percent = $3,
              progress_label = $4,
+             pipeline_run_id = $5,
              updated_at = NOW()
          WHERE id = $2`,
-        [status, id, initial.percent, initial.label],
+        [status, id, initial.percent, initial.label, runId],
       );
     } else {
       await pool.query(
@@ -161,14 +182,19 @@ export async function POST(
              error_message = NULL,
              progress_percent = $3,
              progress_label = $4,
+             pipeline_run_id = $5,
              updated_at = NOW()
          WHERE id = $2`,
-        [status, id, initial.percent, initial.label],
+        [status, id, initial.percent, initial.label, runId],
       );
     }
 
     try {
-      await addMediaFastJob(step, { projectId: id });
+      await addMediaFastJob(
+        step,
+        { projectId: id, runId },
+        { jobId: `${step}-${id}-${runId}` },
+      );
     } catch (queueErr) {
       await pool
         .query(

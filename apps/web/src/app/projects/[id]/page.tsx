@@ -106,6 +106,8 @@ interface ProjectDetail {
   proxy_url: string | null;
   progress_percent?: number | null;
   progress_label?: string | null;
+  pipeline_run_id?: string | null;
+  queue_state?: "active" | "waiting" | "delayed" | "none";
   updated_at?: string | null;
 }
 
@@ -365,6 +367,7 @@ export default function ProjectStudioPage() {
   );
   const [stuckClock, setStuckClock] = useState(() => Date.now());
   const lastProgressSignalKeyRef = useRef("");
+  const activeRunIdRef = useRef<string | null>(null);
   const [retrying, setRetrying] = useState(false);
   const [retryError, setRetryError] = useState<string | null>(null);
   const [reprocessBusy, setReprocessBusy] = useState<
@@ -492,7 +495,16 @@ export default function ProjectStudioPage() {
       };
 
       const incomingProject = data.project;
-      const signalKey = `${incomingProject.status}:${incomingProject.progress_percent ?? ""}:${incomingProject.progress_label ?? ""}`;
+      const incomingRunId = incomingProject.pipeline_run_id ?? null;
+      const runChanged = Boolean(
+        incomingRunId &&
+          activeRunIdRef.current &&
+          incomingRunId !== activeRunIdRef.current,
+      );
+      if (incomingRunId) {
+        activeRunIdRef.current = incomingRunId;
+      }
+      const signalKey = `${incomingRunId ?? ""}:${incomingProject.status}:${incomingProject.progress_percent ?? ""}:${incomingProject.progress_label ?? ""}:${incomingProject.queue_state ?? ""}`;
       if (signalKey !== lastProgressSignalKeyRef.current) {
         const isFirstSignal = lastProgressSignalKeyRef.current === "";
         lastProgressSignalKeyRef.current = signalKey;
@@ -516,11 +528,16 @@ export default function ProjectStudioPage() {
           Math.max(0, Math.round(incomingProject.progress_percent)),
         );
         const incomingStatus = incomingProject.status;
+        const isRetryingLabel = Boolean(
+          incomingProject.progress_label?.toLowerCase().startsWith("retrying"),
+        );
         setStageProgress((prev) => {
-          const existing = prev[incomingStatus];
+          const existing = runChanged ? undefined : prev[incomingStatus];
           const incomingLabel =
             incomingProject.progress_label ?? existing?.label;
           if (
+            !runChanged &&
+            !isRetryingLabel &&
             existing &&
             existing.real === incomingPct &&
             (!incomingProject.progress_label ||
@@ -528,20 +545,22 @@ export default function ProjectStudioPage() {
           ) {
             return prev;
           }
-          const startedFreshRun =
-            existing !== undefined &&
-            typeof existing.real === "number" &&
-            incomingPct < existing.real &&
-            Boolean(incomingProject.progress_label) &&
-            existing.label !== incomingProject.progress_label;
+          const shouldReset =
+            runChanged ||
+            isRetryingLabel ||
+            (existing !== undefined &&
+              typeof existing.real === "number" &&
+              incomingPct < existing.real &&
+              Boolean(incomingProject.progress_label) &&
+              existing.label !== incomingProject.progress_label);
           return {
-            ...prev,
+            ...(runChanged ? {} : prev),
             [incomingStatus]: {
-              percent: startedFreshRun
+              percent: shouldReset
                 ? incomingPct
                 : Math.max(existing?.percent ?? 0, incomingPct),
               label: incomingLabel,
-              real: startedFreshRun
+              real: shouldReset
                 ? incomingPct
                 : Math.max(existing?.real ?? 0, incomingPct),
             },
@@ -626,20 +645,42 @@ export default function ProjectStudioPage() {
           percent?: number;
           stageLabel?: string;
           errorMessage?: string | null;
+          runId?: string;
+          reset?: boolean;
         };
 
         if (msg.type === "project.status" && msg.status) {
+          // Ignore late updates from an older pipeline run.
+          if (
+            msg.runId &&
+            activeRunIdRef.current &&
+            msg.runId !== activeRunIdRef.current
+          ) {
+            return;
+          }
+          if (msg.runId && !activeRunIdRef.current) {
+            activeRunIdRef.current = msg.runId;
+          }
           const nextStatus = msg.status as ProjectStatus;
+          const isReset = Boolean(
+            msg.reset ||
+              msg.stageLabel?.toLowerCase().startsWith("retrying"),
+          );
           if (typeof msg.percent === "number" || msg.stageLabel) {
             setStageProgress((prev) => {
-              const existing = prev[nextStatus];
+              const existing = isReset ? undefined : prev[nextStatus];
               const incomingPct =
                 typeof msg.percent === "number"
                   ? Math.min(100, Math.max(0, Math.round(msg.percent)))
-                  : existing?.percent ?? 10;
-              const nextPct = Math.max(existing?.percent ?? 0, incomingPct);
+                  : isReset
+                    ? 0
+                    : existing?.percent ?? 10;
+              const nextPct = isReset
+                ? incomingPct
+                : Math.max(existing?.percent ?? 0, incomingPct);
               const nextLabel = msg.stageLabel ?? existing?.label;
               const changed =
+                isReset ||
                 !existing ||
                 existing.percent !== nextPct ||
                 existing.label !== nextLabel;
@@ -653,7 +694,9 @@ export default function ProjectStudioPage() {
                   label: nextLabel,
                   real:
                     typeof msg.percent === "number"
-                      ? Math.max(existing?.real ?? 0, incomingPct)
+                      ? isReset
+                        ? incomingPct
+                        : Math.max(existing?.real ?? 0, incomingPct)
                       : existing?.real,
                 },
               };
@@ -2345,8 +2388,12 @@ export default function ProjectStudioPage() {
   const activeStageIndex = project
     ? PIPELINE_STAGES.findIndex((s) => s.key === project.status)
     : -1;
+  const isQueuedInPipeline =
+    project?.queue_state === "waiting" || project?.queue_state === "delayed";
   const processingStuck = Boolean(
-    isProcessingProject && stuckClock - lastProgressSignalAt > 90_000,
+    isProcessingProject &&
+      !isQueuedInPipeline &&
+      stuckClock - lastProgressSignalAt > 90_000,
   );
 
   const effectivePlanTier: PlanTier = studioAccess?.effectivePlanTier ?? "free";

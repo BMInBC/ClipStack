@@ -222,6 +222,10 @@ export interface ProjectAccessContext {
     analysis_charged_at: string | null;
     edit_timeline: unknown;
     media_purged_at: string | null;
+    progress_percent: number | null;
+    progress_label: string | null;
+    pipeline_run_id: string | null;
+    updated_at: string | null;
     created_at: string;
   };
   role: TeamRole;
@@ -258,6 +262,10 @@ export async function resolveProjectAccess(
     analysis_charged_at: string | null;
     edit_timeline: unknown;
     media_purged_at: string | null;
+    progress_percent: number | null;
+    progress_label: string | null;
+    pipeline_run_id: string | null;
+    updated_at: string | null;
     created_at: string;
     member_role: TeamRole | null;
     billing_plan_tier: string;
@@ -320,6 +328,11 @@ export async function resolveProjectAccess(
       analysis_charged_at: row.analysis_charged_at,
       edit_timeline: row.edit_timeline,
       media_purged_at: row.media_purged_at,
+      progress_percent:
+        typeof row.progress_percent === "number" ? row.progress_percent : null,
+      progress_label: row.progress_label ?? null,
+      pipeline_run_id: row.pipeline_run_id ?? null,
+      updated_at: row.updated_at ?? null,
       created_at: row.created_at,
     },
     role,

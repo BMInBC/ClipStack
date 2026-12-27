@@ -35,7 +35,7 @@ import {
   publishProjectEvent,
 } from "./redis.js";
 import { refundProjectAnalysisCredits } from "./credits.js";
-import { markProjectFailed } from "./progress.js";
+import { isActivePipelineRun, markProjectFailed } from "./progress.js";
 import { startProjectWatchdog } from "./watchdog.js";
 
 const FAST_CONCURRENCY = Math.max(
@@ -46,21 +46,29 @@ const FAST_CONCURRENCY = Math.max(
 const fastWorker = new Worker(
   QUEUE_MEDIA_FAST,
   async (job) => {
+    const maxAttempts = job.opts?.attempts ?? 1;
+    const isFinalAttempt = job.attemptsMade + 1 >= maxAttempts;
+    const isRetry = job.attemptsMade > 0;
     switch (job.name) {
       case "ingest":
-        await processIngestJob(job.data as IngestJobPayload);
+        await processIngestJob(job.data as IngestJobPayload, {
+          isFinalAttempt,
+          isRetry,
+        });
         break;
       case "track_faces":
         await processTrackFacesJob(job.data as TrackFacesJobPayload);
         break;
       case "transcribe":
-        await processTranscribeJob(job.data as TranscribeJobPayload);
+        await processTranscribeJob(job.data as TranscribeJobPayload, {
+          isFinalAttempt,
+          isRetry,
+        });
         break;
       case "analyze": {
-        const maxAttempts = job.opts?.attempts ?? 1;
-        const isFinalAttempt = job.attemptsMade + 1 >= maxAttempts;
         await processAnalyzeJob(job.data as AnalyzeJobPayload, {
           isFinalAttempt,
+          isRetry,
         });
         break;
       }
@@ -134,14 +142,21 @@ async function reconcileFailedJob(
           : null;
   if (!expectedStatus || !jobData || typeof jobData !== "object") return;
   const projectId = (jobData as { projectId?: unknown }).projectId;
+  const runId =
+    typeof (jobData as { runId?: unknown }).runId === "string"
+      ? (jobData as { runId: string }).runId
+      : undefined;
   if (typeof projectId !== "string") return;
   try {
+    if (!(await isActivePipelineRun(projectId, runId))) {
+      return;
+    }
     const res = await pool.query<{ status: string }>(
       "SELECT status FROM projects WHERE id = $1",
       [projectId],
     );
     if (res.rows[0]?.status === expectedStatus) {
-      await markProjectFailed(projectId, err.message);
+      await markProjectFailed(projectId, err.message, { runId });
     }
     if (jobName === "analyze") {
       await refundProjectAnalysisCredits(projectId);

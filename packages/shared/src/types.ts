@@ -383,6 +383,8 @@ export type ProjectSseEvent =
       percent?: number;
       stageLabel?: string;
       errorMessage?: string | null;
+      runId?: string;
+      reset?: boolean;
       timestamp: string;
     }
   | {
@@ -409,6 +411,7 @@ export type ProjectSseEvent =
 
 export interface IngestJobPayload {
   projectId: string;
+  runId?: string;
 }
 
 export interface TrackFacesJobPayload {
@@ -430,10 +433,12 @@ export interface LinkImportJobPayload {
 
 export interface TranscribeJobPayload {
   projectId: string;
+  runId?: string;
 }
 
 export interface AnalyzeJobPayload {
   projectId: string;
+  runId?: string;
 }
 
 export interface RemixJobPayload {

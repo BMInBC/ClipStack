@@ -87,6 +87,55 @@ export async function addMediaRenderJob(
   return withQueueTimeout(queue.add(name, data), `Queueing ${name}`);
 }
 
+export const PIPELINE_JOB_NAMES = ["ingest", "transcribe", "analyze"] as const;
+export type PipelineJobName = (typeof PIPELINE_JOB_NAMES)[number];
+
+export interface ProjectPipelineQueueState {
+  state: "active" | "waiting" | "delayed" | "none";
+  jobId?: string;
+  jobName?: string;
+}
+
+/**
+ * Inspects live (non-completed, non-failed) pipeline jobs for a project.
+ * Never counts completed or failed jobs, so a real restart after completion
+ * or failure is never blocked.
+ */
+export async function getProjectPipelineQueueState(
+  projectId: string,
+): Promise<ProjectPipelineQueueState> {
+  const queue = getMediaFastQueue();
+  const allowed = new Set<string>(PIPELINE_JOB_NAMES);
+  const [activeJobs, waitingJobs, delayedJobs] = await withQueueTimeout(
+    Promise.all([
+      queue.getJobs(["active"], 0, 200),
+      queue.getJobs(["waiting", "prioritized"], 0, 500),
+      queue.getJobs(["delayed"], 0, 500),
+    ]),
+    "Inspecting queue state",
+  );
+
+  const matchProject = (job: { name?: string; data?: unknown }) => {
+    if (!job.name || !allowed.has(job.name)) return false;
+    const data = job.data as { projectId?: unknown } | undefined;
+    return data?.projectId === projectId;
+  };
+
+  const active = activeJobs.find(matchProject);
+  if (active) {
+    return { state: "active", jobId: active.id, jobName: active.name };
+  }
+  const waiting = waitingJobs.find(matchProject);
+  if (waiting) {
+    return { state: "waiting", jobId: waiting.id, jobName: waiting.name };
+  }
+  const delayed = delayedJobs.find(matchProject);
+  if (delayed) {
+    return { state: "delayed", jobId: delayed.id, jobName: delayed.name };
+  }
+  return { state: "none" };
+}
+
 /**
  * Removes stale queued/active jobs for a project before re-enqueuing a stage
  * so old retries cannot race with a fresh restart.

@@ -11,6 +11,7 @@ import { ensureWorkerSchema, pool } from "../db.js";
 import { type ProbeMetadata, runFfmpeg, runFfprobe } from "../ffmpeg.js";
 import {
   createProgressReporter,
+  isActivePipelineRun,
   markProjectFailed,
   reportStageProgress,
 } from "../progress.js";
@@ -47,18 +48,29 @@ function isBrowserReadyMp4(probe: ProbeMetadata, sourceSizeBytes: number): boole
   );
 }
 
-export async function processIngestJob(payload: IngestJobPayload): Promise<void> {
-  const { projectId } = payload;
+export async function processIngestJob(
+  payload: IngestJobPayload,
+  options?: { isRetry?: boolean; isFinalAttempt?: boolean },
+): Promise<void> {
+  const { projectId, runId } = payload;
+  const isFinalAttempt = options?.isFinalAttempt ?? true;
   const workDir = path.join(os.tmpdir(), "jobs", `ingest-${projectId}-${Date.now()}`);
   const progress = createProgressReporter({
     projectId,
     status: "ingesting",
-    initialPercent: 5,
-    initialLabel: "Downloading source video...",
+    runId,
+    initialPercent: options?.isRetry ? 0 : 5,
+    initialLabel: options?.isRetry ? "Retrying..." : "Downloading source video...",
   });
 
   try {
     await ensureWorkerSchema();
+    if (!(await isActivePipelineRun(projectId, runId))) {
+      console.log(
+        `[worker:ingest] Skipping stale run ${runId} for project ${projectId}`,
+      );
+      return;
+    }
     const projectRes = await pool.query<{
       id: string;
       source_r2_key: string;
@@ -69,6 +81,9 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
       throw new Error(`Project not found: ${projectId}`);
     }
 
+    if (options?.isRetry) {
+      await progress.emit(0, "Retrying...", { reset: true });
+    }
     await progress.emit(5, "Downloading source video...");
     progress.startHeartbeat();
 
@@ -260,7 +275,7 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
       clips: [],
     });
 
-    await pool.query(
+    const updateRes = await pool.query<{ id: string }>(
       `UPDATE projects
        SET proxy_r2_key = $1,
            audio_r2_key = $2,
@@ -275,7 +290,9 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
            progress_label = 'Starting speech transcription...',
            error_message = NULL,
            updated_at = NOW()
-       WHERE id = $8`,
+       WHERE id = $8
+         AND ($9::text IS NULL OR pipeline_run_id IS NULL OR pipeline_run_id = $9)
+       RETURNING id`,
       [
         finalProxyKey,
         audioKey,
@@ -285,18 +302,31 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
         probe.height,
         JSON.stringify(initialTimeline),
         projectId,
+        runId ?? null,
       ],
     );
 
     progress.stop();
+    if (runId && (updateRes.rowCount ?? updateRes.rows.length) === 0) {
+      console.log(
+        `[worker:ingest] Run ${runId} superseded before handoff for project ${projectId}; skipping transcribe enqueue`,
+      );
+      return;
+    }
+
     await reportStageProgress(
       projectId,
       "transcribing",
       5,
       "Starting speech transcription...",
+      { runId },
     );
 
-    await addMediaFastJobSafe("transcribe", { projectId });
+    await addMediaFastJobSafe(
+      "transcribe",
+      { projectId, ...(runId ? { runId } : {}) },
+      runId ? { jobId: `transcribe-${projectId}-${runId}` } : undefined,
+    );
 
     // Compute lightweight preview speaker tracking in the background so it never
     // blocks transcription or clip finding (exports compute their own tracking).
@@ -307,8 +337,10 @@ export async function processIngestJob(payload: IngestJobPayload): Promise<void>
     }
   } catch (err) {
     progress.stop();
-    const message = err instanceof Error ? err.message : String(err);
-    await markProjectFailed(projectId, message);
+    if (isFinalAttempt) {
+      const message = err instanceof Error ? err.message : String(err);
+      await markProjectFailed(projectId, message, { runId });
+    }
     throw err;
   } finally {
     progress.stop();

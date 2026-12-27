@@ -17,6 +17,7 @@ import { ensureWorkerSchema, pool } from "../db.js";
 import { runFfmpeg, runFfprobe } from "../ffmpeg.js";
 import {
   createProgressReporter,
+  isActivePipelineRun,
   markProjectFailed,
   reportStageProgress,
 } from "../progress.js";
@@ -172,18 +173,27 @@ function extractTokensFromResponse(
 
 export async function processTranscribeJob(
   payload: TranscribeJobPayload,
+  options?: { isRetry?: boolean; isFinalAttempt?: boolean },
 ): Promise<void> {
-  const { projectId } = payload;
+  const { projectId, runId } = payload;
+  const isFinalAttempt = options?.isFinalAttempt ?? true;
   const workDir = path.join(os.tmpdir(), "jobs", `transcribe-${projectId}-${Date.now()}`);
   const progress = createProgressReporter({
     projectId,
     status: "transcribing",
-    initialPercent: 10,
-    initialLabel: "Preparing transcription...",
+    runId,
+    initialPercent: options?.isRetry ? 0 : 10,
+    initialLabel: options?.isRetry ? "Retrying..." : "Preparing transcription...",
   });
 
   try {
     await ensureWorkerSchema();
+    if (!(await isActivePipelineRun(projectId, runId))) {
+      console.log(
+        `[worker:transcribe] Skipping stale run ${runId} for project ${projectId}`,
+      );
+      return;
+    }
     const projectRes = await pool.query<{
       id: string;
       user_id: string;
@@ -203,6 +213,9 @@ export async function processTranscribeJob(
       `project ${projectId}`,
     );
     await checkProjectCreditBalanceBeforeAnalysis(projectId, durationSec);
+    if (options?.isRetry) {
+      await progress.emit(0, "Retrying...", { reset: true });
+    }
     await progress.emit(15, "Downloading audio track...");
     progress.startHeartbeat();
     let language = "en";
@@ -357,6 +370,14 @@ export async function processTranscribeJob(
       }
     }
 
+    if (!(await isActivePipelineRun(projectId, runId))) {
+      progress.stop();
+      console.log(
+        `[worker:transcribe] Run ${runId} superseded before saving transcript for project ${projectId}`,
+      );
+      return;
+    }
+
     await progress.emit(90, "Saving transcript timestamps...");
     await pool.query(
       `INSERT INTO transcripts (project_id, language, full_text, words, timing_granularity)
@@ -367,18 +388,28 @@ export async function processTranscribeJob(
     );
 
     progress.stop();
-    await reportStageProgress(
+    const advanced = await reportStageProgress(
       projectId,
       "analyzing",
       5,
       "Preparing highlight detection...",
+      { runId },
     );
+    if (!advanced) {
+      return;
+    }
 
-    await addMediaFastJobSafe("analyze", { projectId });
+    await addMediaFastJobSafe(
+      "analyze",
+      { projectId, ...(runId ? { runId } : {}) },
+      runId ? { jobId: `analyze-${projectId}-${runId}` } : undefined,
+    );
   } catch (err) {
     progress.stop();
-    const message = err instanceof Error ? err.message : String(err);
-    await markProjectFailed(projectId, message);
+    if (isFinalAttempt) {
+      const message = err instanceof Error ? err.message : String(err);
+      await markProjectFailed(projectId, message, { runId });
+    }
     throw err;
   } finally {
     progress.stop();

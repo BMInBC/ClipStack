@@ -77,7 +77,7 @@ export async function publishProjectEvent(event: ProjectSseEvent): Promise<void>
 export async function addMediaFastJobSafe(
   name: string,
   data: Record<string, unknown>,
-  opts?: { attempts?: number },
+  opts?: { jobId?: string; attempts?: number },
 ): Promise<void> {
   let lastErr: unknown;
   for (let attempt = 1; attempt <= 3; attempt += 1) {
