@@ -16,6 +16,7 @@ import {
   reportStageProgress,
 } from "../progress.js";
 import { addMediaFastJobSafe } from "../redis.js";
+import { clearStageStart, recordStageStart, recordStageTiming } from "../stage-timings.js";
 
 const MAX_DURATION_SEC = Number.parseInt(
   process.env.MAX_VIDEO_DURATION_SEC || "10800",
@@ -50,10 +51,12 @@ function isBrowserReadyMp4(probe: ProbeMetadata, sourceSizeBytes: number): boole
 
 export async function processIngestJob(
   payload: IngestJobPayload,
-  options?: { isRetry?: boolean; isFinalAttempt?: boolean },
+  options?: { isRetry?: boolean; isFinalAttempt?: boolean; queueWaitMs?: number },
 ): Promise<void> {
   const { projectId, runId } = payload;
   const isFinalAttempt = options?.isFinalAttempt ?? true;
+  const stageStartedAtMs = Date.now();
+  let knownDurationSec: number | null = null;
   const workDir = path.join(os.tmpdir(), "jobs", `ingest-${projectId}-${Date.now()}`);
   const progress = createProgressReporter({
     projectId,
@@ -84,6 +87,7 @@ export async function processIngestJob(
     if (options?.isRetry) {
       await progress.emit(0, "Retrying...", { reset: true });
     }
+    await recordStageStart(projectId, runId);
     await progress.emit(5, "Downloading source video...");
     progress.startHeartbeat();
 
@@ -107,6 +111,7 @@ export async function processIngestJob(
 
     await progress.emit(17, "Probing video metadata...");
     const probe = await runFfprobe(sourcePath, PROBE_TIMEOUT_MS);
+    knownDurationSec = probe.durationSec;
     if (probe.durationSec > MAX_DURATION_SEC) {
       throw new Error(
         `Video duration (${Math.round(probe.durationSec)}s) exceeds maximum allowed (${MAX_DURATION_SEC}s).`,
@@ -314,6 +319,17 @@ export async function processIngestJob(
       return;
     }
 
+    await recordStageTiming({
+      projectId,
+      runId,
+      stage: "ingesting",
+      videoDurationSec: probe.durationSec,
+      queueWaitMs: options?.queueWaitMs,
+      durationMs: Date.now() - stageStartedAtMs,
+      outcome: "completed",
+    });
+    await clearStageStart(projectId, runId);
+
     await reportStageProgress(
       projectId,
       "transcribing",
@@ -337,7 +353,17 @@ export async function processIngestJob(
     }
   } catch (err) {
     progress.stop();
+    await recordStageTiming({
+      projectId,
+      runId,
+      stage: "ingesting",
+      videoDurationSec: knownDurationSec,
+      queueWaitMs: options?.queueWaitMs,
+      durationMs: Date.now() - stageStartedAtMs,
+      outcome: "failed",
+    });
     if (isFinalAttempt) {
+      await clearStageStart(projectId, runId);
       const message = err instanceof Error ? err.message : String(err);
       await markProjectFailed(projectId, message, { runId });
     }

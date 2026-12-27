@@ -6,10 +6,12 @@ import { useRouter } from "next/navigation";
 import { Icon } from "@iconify/react";
 import {
   classifyAndNormalizeImportUrl,
+  formatUploadMb,
   type ProjectLens,
   type ProjectStatus,
   RIGHTS_CONFIRMATION_TEXT,
   RIGHTS_CONFIRMATION_VERSION,
+  type UploadEtaState,
 } from "@clipstack/shared";
 import { useAuth } from "@/components/AuthProvider";
 import { StudioNav } from "@/components/StudioNav";
@@ -165,6 +167,11 @@ export default function DashboardPage() {
 
   const [uploading, setUploading] = useState(false);
   const [uploadPercent, setUploadPercent] = useState(0);
+  const [uploadBytesSent, setUploadBytesSent] = useState(0);
+  const [uploadTotalBytes, setUploadTotalBytes] = useState(0);
+  const [uploadEtaLabel, setUploadEtaLabel] = useState("");
+  const [uploadEtaState, setUploadEtaState] =
+    useState<UploadEtaState>("calculating");
   const [uploadStatusText, setUploadStatusText] = useState("");
   const [uploadSession, setUploadSession] =
     useState<ResumableUploadSession | null>(null);
@@ -406,11 +413,25 @@ export default function DashboardPage() {
           completedParts: { ...uploadSession.completedParts },
           failedPartNumbers: [],
         };
+        const keptBytes = activeSession.parts.reduce((sum, p) => {
+          if (!activeSession.completedParts[p.partNumber]) return sum;
+          const start = (p.partNumber - 1) * activeSession.partSize;
+          const end = Math.min(selectedFile.size, start + activeSession.partSize);
+          return sum + Math.max(0, end - start);
+        }, 0);
+        setUploadBytesSent(keptBytes);
+        setUploadTotalBytes(selectedFile.size);
+        setUploadEtaState("calculating");
+        setUploadEtaLabel("Calculating...");
         setUploadStatusText(
           `Resuming (${Object.keys(activeSession.completedParts).length}/${activeSession.parts.length} parts kept)...`,
         );
       } else {
         setUploadPercent(0);
+        setUploadBytesSent(0);
+        setUploadTotalBytes(selectedFile.size);
+        setUploadEtaState("calculating");
+        setUploadEtaLabel("Calculating...");
         setUploadStatusText("Preparing upload...");
         const mimeType = inferMimeType(selectedFile);
         const initRes = await fetch("/api/uploads/init", {
@@ -497,8 +518,19 @@ export default function DashboardPage() {
         degradeAfterFailures: 2,
         maxRetriesPerPart: 5,
         baseRetryDelayMs: 1500,
-        onProgress: ({ percent, statusText }) => {
+        onProgress: ({
+          percent,
+          bytesSent,
+          totalBytes,
+          etaState,
+          etaLabel,
+          statusText,
+        }) => {
           setUploadPercent(percent);
+          setUploadBytesSent(bytesSent);
+          setUploadTotalBytes(totalBytes);
+          setUploadEtaState(etaState);
+          setUploadEtaLabel(etaLabel);
           setUploadStatusText(statusText);
         },
         onSessionUpdate: (snapshot) => {
@@ -547,6 +579,10 @@ export default function DashboardPage() {
       }
 
       setUploadPercent(100);
+      setUploadBytesSent(selectedFile.size);
+      setUploadTotalBytes(selectedFile.size);
+      setUploadEtaState("finishing");
+      setUploadEtaLabel("Finishing upload...");
       setUploadSession(null);
       setSelectedFile(null);
       setTitle("");
@@ -982,7 +1018,7 @@ export default function DashboardPage() {
               {/* Progress / Error */}
               {(uploading || hasResumableSession) && (
                 <div className="mt-5 rounded-xl border border-black/10 bg-[#111111] p-4 text-white">
-                  <div className="flex items-center justify-between text-xs font-medium">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium">
                     <span className="text-white/85">{uploadStatusText}</span>
                     <span className="font-mono-tech font-bold text-[#f2503f]">
                       {uploadPercent}%
@@ -994,6 +1030,24 @@ export default function DashboardPage() {
                       style={{ width: `${uploadPercent}%` }}
                     />
                   </div>
+                  {uploadTotalBytes > 0 && (
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-white/70">
+                      <span className="font-mono-tech">
+                        {formatUploadMb(uploadBytesSent)} /{" "}
+                        {formatUploadMb(uploadTotalBytes)} sent
+                      </span>
+                      <span
+                        className={
+                          uploadEtaState === "stalled" ||
+                          uploadEtaState === "retrying"
+                            ? "font-medium text-amber-300"
+                            : "text-white/80"
+                        }
+                      >
+                        {uploadEtaLabel || "Calculating..."}
+                      </span>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1028,6 +1082,10 @@ export default function DashboardPage() {
                           setSelectedFile(null);
                           setUploadSession(null);
                           setUploadPercent(0);
+                          setUploadBytesSent(0);
+                          setUploadTotalBytes(0);
+                          setUploadEtaLabel("");
+                          setUploadEtaState("calculating");
                           setUploadStatusText("");
                           setErrorMsg(null);
                           setTitle("");
@@ -1164,7 +1222,7 @@ export default function DashboardPage() {
             </section>
           </div>
 
-          {/* Recent Projects Grid */}
+          {/* Recent Projects List */}
           <section className="mt-10">
             <div className="flex items-center justify-between">
               <div>
@@ -1186,11 +1244,11 @@ export default function DashboardPage() {
             </div>
 
             {loadingProjects ? (
-              <div className="mt-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              <div className="mt-5 space-y-2.5">
                 {Array.from({ length: 3 }).map((_, idx) => (
                   <div
                     key={idx}
-                    className="glass-card-subtle h-44 animate-pulse rounded-[28px] p-6"
+                    className="glass-card-subtle h-16 animate-pulse rounded-2xl px-5"
                   />
                 ))}
               </div>
@@ -1209,30 +1267,143 @@ export default function DashboardPage() {
                 </p>
               </div>
             ) : (
-              <div className="mt-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                {projects.map((proj) => {
-                  const badge = STATUS_BADGE[proj.status] || STATUS_BADGE.uploading;
-                  const isDeleting = deletingProjectId === proj.id;
-                  return (
-                    <div
-                      key={proj.id}
-                      className={`glass-card group relative flex flex-col justify-between rounded-[24px] p-5 transition hover:border-[#f2503f]/45 ${
-                        isDeleting ? "opacity-60" : ""
-                      }`}
-                    >
-                      <div>
-                        <div className="flex items-center justify-between gap-2">
-                          <span
-                            className={`font-mono-tech inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10px] font-bold uppercase ${badge.className}`}
-                          >
-                            {badge.pulse && (
-                              <span className="h-1.5 w-1.5 rounded-full bg-current animate-pulse" />
+              <div className="glass-card mt-5 overflow-hidden rounded-[24px]">
+                {/* Column Headers (Desktop) */}
+                <div className="hairline-b hidden grid-cols-[minmax(0,2.4fr)_120px_92px_96px_84px_112px_108px] items-center gap-4 bg-[#ececea]/45 px-5 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] text-[#6f6f6d] md:grid">
+                  <span>Project</span>
+                  <span>Status</span>
+                  <span>Duration</span>
+                  <span>Clips</span>
+                  <span>Credits</span>
+                  <span>Date</span>
+                  <span className="text-right">Action</span>
+                </div>
+
+                {/* Horizontal Rows */}
+                <div className="divide-y divide-black/10">
+                  {projects.map((proj) => {
+                    const badge =
+                      STATUS_BADGE[proj.status] || STATUS_BADGE.uploading;
+                    const isDeleting = deletingProjectId === proj.id;
+                    const lensLabel =
+                      LENS_OPTIONS.find((l) => l.id === proj.lens)?.label ??
+                      "Auto";
+                    const resolutionLabel =
+                      proj.height && proj.height >= 2160
+                        ? "4K"
+                        : proj.height && proj.height >= 1080
+                          ? "1080p"
+                          : proj.height && proj.height >= 720
+                            ? "720p"
+                            : proj.height
+                              ? `${proj.height}p`
+                              : null;
+                    const creditsUsed = proj.analysis_credits_charged ?? 0;
+
+                    return (
+                      <div
+                        key={proj.id}
+                        className={`group relative grid grid-cols-1 items-center gap-3 px-5 py-4 transition hover:bg-white/75 md:grid-cols-[minmax(0,2.4fr)_120px_92px_96px_84px_112px_108px] md:gap-4 ${
+                          isDeleting ? "opacity-60" : ""
+                        }`}
+                      >
+                        {/* Project Name + Lens / Resolution / Error */}
+                        <div className="min-w-0">
+                          <h3 className="truncate text-sm font-medium tracking-tight text-[#111111] group-hover:text-[#f2503f] md:text-[15px]">
+                            <Link
+                              href={`/projects/${proj.id}`}
+                              className="after:absolute after:inset-0 focus:outline-none"
+                            >
+                              {proj.title}
+                            </Link>
+                          </h3>
+                          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[#6f6f6d]">
+                            <span className="inline-flex items-center gap-1">
+                              <Icon
+                                icon="solar:magic-stick-3-linear"
+                                className="h-3 w-3 text-[#f2503f]"
+                              />
+                              {lensLabel}
+                            </span>
+                            {resolutionLabel && (
+                              <>
+                                <span className="text-black/20">·</span>
+                                <span className="font-mono-tech text-[10px]">
+                                  {resolutionLabel}
+                                </span>
+                              </>
                             )}
-                            {badge.label}
+                          </div>
+                          {proj.error_message && (
+                            <p className="mt-1 line-clamp-1 text-xs text-red-600">
+                              {proj.error_message}
+                            </p>
+                          )}
+                        </div>
+
+                        {/* Status */}
+                        <div className="flex items-center justify-between gap-3 md:contents">
+                          <div>
+                            <span
+                              className={`font-mono-tech inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10px] font-bold uppercase ${badge.className}`}
+                            >
+                              {badge.pulse && (
+                                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" />
+                              )}
+                              {badge.label}
+                            </span>
+                          </div>
+
+                          {/* Duration */}
+                          <span className="inline-flex items-center gap-1.5 text-xs text-[#6f6f6d] md:text-[#111111]">
+                            <Icon
+                              icon="solar:clock-circle-linear"
+                              className="h-3.5 w-3.5 shrink-0 text-[#f2503f]"
+                            />
+                            <span className="font-mono-tech">
+                              {proj.duration_sec
+                                ? formatTimecode(proj.duration_sec)
+                                : "--:--"}
+                            </span>
                           </span>
-                          <div className="flex items-center gap-2">
-                            <span className="text-xs text-[#9a9a98]">
-                              {new Date(proj.created_at).toLocaleDateString()}
+
+                          {/* Clips Generated */}
+                          <span className="inline-flex items-center gap-1.5 text-xs text-[#6f6f6d] md:text-[#111111]">
+                            <Icon
+                              icon="solar:scissors-linear"
+                              className="h-3.5 w-3.5 shrink-0 text-[#111111]"
+                            />
+                            <span>
+                              {proj.clip_count}{" "}
+                              {proj.clip_count === 1 ? "clip" : "clips"}
+                            </span>
+                          </span>
+
+                          {/* Credits Used */}
+                          <span className="font-mono-tech hidden text-xs text-[#6f6f6d] md:inline">
+                            {creditsUsed > 0 ? `${creditsUsed} cr` : "—"}
+                          </span>
+
+                          {/* Date */}
+                          <span className="text-xs text-[#9a9a98] md:text-[#6f6f6d]">
+                            {new Date(proj.created_at).toLocaleDateString(
+                              undefined,
+                              {
+                                month: "short",
+                                day: "numeric",
+                                year: "numeric",
+                              },
+                            )}
+                          </span>
+
+                          {/* Actions */}
+                          <div className="flex items-center justify-end gap-2">
+                            <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#111111] group-hover:text-[#f2503f]">
+                              Open
+                              <Icon
+                                icon="solar:arrow-right-linear"
+                                className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5"
+                              />
                             </span>
                             <button
                               type="button"
@@ -1240,7 +1411,7 @@ export default function DashboardPage() {
                               aria-label={`Delete ${proj.title}`}
                               title="Delete project"
                               onClick={() => void handleDeleteProject(proj)}
-                              className="relative z-10 inline-flex h-6 w-6 items-center justify-center rounded-full text-[#9a9a98] transition hover:bg-red-50 hover:text-red-600 focus:outline-none disabled:pointer-events-none disabled:opacity-40"
+                              className="relative z-10 inline-flex h-7 w-7 items-center justify-center rounded-full text-[#9a9a98] transition hover:bg-red-50 hover:text-red-600 focus:outline-none disabled:pointer-events-none disabled:opacity-40"
                             >
                               <Icon
                                 icon={
@@ -1253,53 +1424,10 @@ export default function DashboardPage() {
                             </button>
                           </div>
                         </div>
-
-                        <h3 className="mt-3 line-clamp-2 text-lg font-medium tracking-tight text-[#111111] group-hover:text-[#f2503f]">
-                          <Link
-                            href={`/projects/${proj.id}`}
-                            className="after:absolute after:inset-0 focus:outline-none"
-                          >
-                            {proj.title}
-                          </Link>
-                        </h3>
-
-                        {proj.error_message && (
-                          <p className="mt-2 line-clamp-2 text-xs text-red-600">
-                            {proj.error_message}
-                          </p>
-                        )}
                       </div>
-
-                      <div className="hairline-t mt-5 flex items-center justify-between pt-3 text-xs text-[#6f6f6d]">
-                        <div className="flex items-center gap-3">
-                          <span className="inline-flex items-center gap-1">
-                            <Icon
-                              icon="solar:clock-circle-linear"
-                              className="h-3.5 w-3.5 text-[#f2503f]"
-                            />
-                            {proj.duration_sec
-                              ? formatTimecode(proj.duration_sec)
-                              : "--:--"}
-                          </span>
-                          <span className="inline-flex items-center gap-1">
-                            <Icon
-                              icon="solar:scissors-linear"
-                              className="h-3.5 w-3.5 text-[#111111]"
-                            />
-                            {proj.clip_count} clips
-                          </span>
-                        </div>
-                        <span className="inline-flex items-center gap-1 font-semibold text-[#111111] group-hover:text-[#f2503f]">
-                          Open
-                          <Icon
-                            icon="solar:arrow-right-linear"
-                            className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5"
-                          />
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })}
+                </div>
               </div>
             )}
           </section>

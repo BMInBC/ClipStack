@@ -100,6 +100,7 @@ CREATE TABLE IF NOT EXISTS projects (
   progress_percent INTEGER,
   progress_label TEXT,
   pipeline_run_id TEXT,
+  stage_started_at TIMESTAMPTZ,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -123,6 +124,23 @@ CREATE INDEX IF NOT EXISTS idx_projects_team_created ON projects(team_id, create
 CREATE INDEX IF NOT EXISTS idx_projects_media_retention
   ON projects(created_at)
   WHERE media_purged_at IS NULL AND (source_r2_key IS NOT NULL OR proxy_r2_key IS NOT NULL);
+
+CREATE TABLE IF NOT EXISTS pipeline_stage_timings (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  project_id UUID REFERENCES projects(id) ON DELETE SET NULL,
+  pipeline_run_id TEXT,
+  stage TEXT NOT NULL CHECK (stage IN ('ingesting', 'transcribing', 'analyzing')),
+  video_duration_sec NUMERIC(10, 2),
+  queue_wait_ms INTEGER NOT NULL DEFAULT 0,
+  duration_ms INTEGER NOT NULL,
+  outcome TEXT NOT NULL DEFAULT 'completed' CHECK (outcome IN ('completed', 'failed')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_pipeline_stage_timings_stage_created
+  ON pipeline_stage_timings(stage, outcome, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pipeline_stage_timings_stage_duration
+  ON pipeline_stage_timings(stage, outcome, video_duration_sec);
 
 CREATE TABLE IF NOT EXISTS transcripts (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

@@ -2,11 +2,16 @@ import { NextResponse } from "next/server";
 import {
   computePlatformFit,
   DEFAULT_BRAND_KIT,
+  estimateProcessingTimeRange,
   getPlanConfig,
   getSegmentsTotalDuration,
+  getSimilarVideoDurationBounds,
   hasPlanFeature,
   normalizeClipEditData,
   normalizeClipSegments,
+  type PipelineTimingStage,
+  type ProcessingTimeEstimate,
+  type StageTimingSample,
 } from "@clipstack/shared";
 import {
   deleteObjectsFromS3,
@@ -149,20 +154,79 @@ export async function GET(
       projectRow.status === "ingesting" ||
       projectRow.status === "transcribing" ||
       projectRow.status === "analyzing";
-    const queueState = isProcessing
-      ? await getProjectPipelineQueueState(id)
-          .then((q) => q.state)
-          .catch(() => "none" as const)
-      : ("none" as const);
+    const queueInfo = isProcessing
+      ? await getProjectPipelineQueueState(id).catch(() => ({
+          state: "none" as const,
+          jobsAhead: 0,
+          activeCount: 0,
+        }))
+      : { state: "none" as const, jobsAhead: 0, activeCount: 0 };
+    const queueState = queueInfo.state;
+
+    const numericDurationSec =
+      projectRow.duration_sec !== null ? Number(projectRow.duration_sec) : null;
+    let processingEta: ProcessingTimeEstimate | null = null;
+    if (
+      isProcessing &&
+      numericDurationSec !== null &&
+      Number.isFinite(numericDurationSec) &&
+      numericDurationSec > 0
+    ) {
+      try {
+        const bounds = getSimilarVideoDurationBounds(numericDurationSec);
+        const timingRes = await pool.query<{
+          stage: PipelineTimingStage;
+          video_duration_sec: string;
+          queue_wait_ms: number;
+          duration_ms: number;
+        }>(
+          `SELECT stage, video_duration_sec, queue_wait_ms, duration_ms
+           FROM pipeline_stage_timings
+           WHERE outcome = 'completed'
+             AND video_duration_sec IS NOT NULL
+             AND video_duration_sec >= $1
+             AND video_duration_sec <= $2
+           ORDER BY created_at DESC
+           LIMIT 600`,
+          [bounds.minSec, bounds.maxSec],
+        );
+        const samples: StageTimingSample[] = timingRes.rows.map((r) => ({
+          stage: r.stage,
+          videoDurationSec: Number(r.video_duration_sec),
+          queueWaitMs: Number(r.queue_wait_ms) || 0,
+          durationMs: Number(r.duration_ms) || 0,
+        }));
+        const stageStartedMs = projectRow.stage_started_at
+          ? Date.parse(projectRow.stage_started_at)
+          : NaN;
+        const elapsedInCurrentStageMs = Number.isFinite(stageStartedMs)
+          ? Math.max(0, Date.now() - stageStartedMs)
+          : 0;
+        const concurrency =
+          Number.parseInt(process.env.MEDIA_FAST_CONCURRENCY || "2", 10) || 2;
+        processingEta = estimateProcessingTimeRange({
+          currentStage: projectRow.status as PipelineTimingStage,
+          videoDurationSec: numericDurationSec,
+          samples,
+          queueState,
+          jobsAhead: queueInfo.jobsAhead ?? 0,
+          concurrency,
+          elapsedInCurrentStageMs,
+        });
+      } catch (etaErr) {
+        console.warn(
+          "[GET /api/projects/[id]] Failed to compute processing ETA:",
+          etaErr instanceof Error ? etaErr.message : etaErr,
+        );
+      }
+    }
 
     return NextResponse.json({
       project: {
         ...projectRow,
         queue_state: queueState,
-        duration_sec:
-          projectRow.duration_sec !== null
-            ? Number(projectRow.duration_sec)
-            : null,
+        eta: processingEta,
+        duration_sec: numericDurationSec,
         fps: projectRow.fps !== null ? Number(projectRow.fps) : 30,
         face_track: Array.isArray(projectRow.face_track)
           ? projectRow.face_track

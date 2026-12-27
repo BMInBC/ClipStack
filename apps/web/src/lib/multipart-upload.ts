@@ -1,3 +1,8 @@
+import {
+  type UploadEtaState,
+  UploadEtaTracker,
+} from "@clipstack/shared";
+
 export interface MultipartPartSpec {
   partNumber: number;
   url: string;
@@ -201,6 +206,11 @@ export interface MultipartUploadProgress {
   percent: number;
   uploadedParts: number;
   totalParts: number;
+  bytesSent: number;
+  totalBytes: number;
+  etaState: UploadEtaState;
+  etaLabel: string;
+  speedBytesPerSec: number | null;
   statusText: string;
 }
 
@@ -297,33 +307,70 @@ export async function runMultipartUpload(
   });
 
   const inFlightLoaded = new Map<number, number>();
+  // High-water mark of unique uploaded bytes per incomplete part so retried
+  // chunks are never counted twice in progress, MB sent, or 15s speed.
+  const maxLoadedByPart = new Map<number, number>();
+  const retryingParts = new Set<number>();
   let highestPercent = session.highestPercent ?? 0;
 
   const getUploadedPartsCount = () => Object.keys(session.completedParts).length;
 
-  const emitProgress = (statusText: string) => {
+  const computeUniqueBytesSent = () => {
     let loaded = 0;
     for (let i = 0; i < session.parts.length; i++) {
       const partNumber = session.parts[i]!.partNumber;
+      const partSize = partSizes[i]!;
       if (session.completedParts[partNumber]) {
-        loaded += partSizes[i]!;
+        loaded += partSize;
       } else {
-        loaded += inFlightLoaded.get(partNumber) ?? 0;
+        loaded += Math.min(partSize, maxLoadedByPart.get(partNumber) ?? 0);
       }
     }
+    return Math.min(file.size, loaded);
+  };
+
+  const startedAtMs = now();
+  const initialCompletedBytes = computeUniqueBytesSent();
+  const etaTracker = new UploadEtaTracker({
+    totalBytes: file.size,
+    initialBytes: initialCompletedBytes,
+    startedAtMs,
+  });
+
+  let lastStatusText = "Uploading your video...";
+
+  const emitProgress = (statusText?: string) => {
+    if (statusText !== undefined) {
+      lastStatusText = statusText;
+    }
+    const ts = now();
+    const uniqueBytes = computeUniqueBytesSent();
+    etaTracker.record(uniqueBytes, ts);
+
     const pct = Math.min(
       99,
-      Math.round((loaded / Math.max(1, file.size)) * 100),
+      Math.round((uniqueBytes / Math.max(1, file.size)) * 100),
     );
     if (pct > highestPercent) {
       highestPercent = pct;
       session.highestPercent = pct;
     }
+
+    const eta = etaTracker.snapshot(ts, {
+      retrying: retryingParts.size > 0,
+      percentOverride: highestPercent,
+    });
+
     onProgress?.({
       percent: highestPercent,
       uploadedParts: getUploadedPartsCount(),
       totalParts,
-      statusText,
+      bytesSent: uniqueBytes,
+      totalBytes: file.size,
+      etaState: eta.state,
+      etaLabel: eta.label,
+      speedBytesPerSec: eta.speedBytesPerSec,
+      statusText: lastStatusText,
     });
   };
 
@@ -417,7 +464,15 @@ export async function runMultipartUpload(
           part.url,
           chunk,
           (loaded) => {
-            inFlightLoaded.set(part.partNumber, loaded);
+            const safeLoaded = Math.max(0, Math.min(partSizes[partIdx]!, loaded));
+            inFlightLoaded.set(part.partNumber, safeLoaded);
+            const prevMax = maxLoadedByPart.get(part.partNumber) ?? 0;
+            if (safeLoaded > prevMax) {
+              maxLoadedByPart.set(part.partNumber, safeLoaded);
+            }
+            if (safeLoaded > 0 && retryingParts.has(part.partNumber)) {
+              retryingParts.delete(part.partNumber);
+            }
             emitProgress(
               currentConcurrency < maxConcurrency
                 ? `Uploading part ${part.partNumber}/${totalParts} (single stream for stability)...`
@@ -428,6 +483,8 @@ export async function runMultipartUpload(
         );
 
         inFlightLoaded.delete(part.partNumber);
+        maxLoadedByPart.delete(part.partNumber);
+        retryingParts.delete(part.partNumber);
         session.completedParts[part.partNumber] = etag;
         onSessionUpdate?.({
           ...session,
@@ -447,6 +504,7 @@ export async function runMultipartUpload(
         lastErrorMessage = info.message;
 
         if (!info.retryable || retriesUsed >= maxRetriesPerPart) {
+          retryingParts.delete(part.partNumber);
           // Record failure and keep all other parts running
           failedPartNumbers.push(part.partNumber);
           return;
@@ -466,8 +524,9 @@ export async function runMultipartUpload(
 
         const delayMs = baseRetryDelayMs * 2 ** retriesUsed;
         retriesUsed += 1;
+        retryingParts.add(part.partNumber);
         emitProgress(
-          `Connection hiccup on part ${part.partNumber} — retrying (${retriesUsed}/${maxRetriesPerPart})...`,
+          `Retrying part ${part.partNumber} (${retriesUsed}/${maxRetriesPerPart})...`,
         );
         releaseOnce();
         await sleep(delayMs);
@@ -477,9 +536,19 @@ export async function runMultipartUpload(
     }
   };
 
-  // Run all pending parts through the dynamic concurrency semaphore so lowering
-  // `currentConcurrency` from 2 -> 1 immediately limits both new starts and retries.
-  await Promise.all(pendingIndices.map((idx) => uploadSinglePart(idx)));
+  // Periodically refresh ETA so stall detection ("Connection slow or paused")
+  // still fires even when progress events stop arriving altogether.
+  const tickTimer = setInterval(() => {
+    emitProgress();
+  }, 1000);
+
+  try {
+    // Run all pending parts through the dynamic concurrency semaphore so lowering
+    // `currentConcurrency` from 2 -> 1 immediately limits both new starts and retries.
+    await Promise.all(pendingIndices.map((idx) => uploadSinglePart(idx)));
+  } finally {
+    clearInterval(tickTimer);
+  }
 
   failedPartNumbers.sort((a, b) => a - b);
   session.failedPartNumbers = failedPartNumbers;

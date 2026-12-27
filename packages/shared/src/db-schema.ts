@@ -80,7 +80,8 @@ ALTER TABLE projects
   ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS progress_percent INTEGER,
   ADD COLUMN IF NOT EXISTS progress_label TEXT,
-  ADD COLUMN IF NOT EXISTS pipeline_run_id TEXT;
+  ADD COLUMN IF NOT EXISTS pipeline_run_id TEXT,
+  ADD COLUMN IF NOT EXISTS stage_started_at TIMESTAMPTZ;
 
 UPDATE projects SET updated_at = created_at WHERE updated_at IS NULL;
 ALTER TABLE projects ALTER COLUMN updated_at SET DEFAULT NOW();
@@ -221,4 +222,21 @@ CREATE TABLE IF NOT EXISTS founder_messages (
 
 CREATE INDEX IF NOT EXISTS idx_founder_messages_status_created
   ON founder_messages(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS pipeline_stage_timings (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  project_id UUID REFERENCES projects(id) ON DELETE SET NULL,
+  pipeline_run_id TEXT,
+  stage TEXT NOT NULL CHECK (stage IN ('ingesting', 'transcribing', 'analyzing')),
+  video_duration_sec NUMERIC(10, 2),
+  queue_wait_ms INTEGER NOT NULL DEFAULT 0,
+  duration_ms INTEGER NOT NULL,
+  outcome TEXT NOT NULL DEFAULT 'completed' CHECK (outcome IN ('completed', 'failed')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_pipeline_stage_timings_stage_created
+  ON pipeline_stage_timings(stage, outcome, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pipeline_stage_timings_stage_duration
+  ON pipeline_stage_timings(stage, outcome, video_duration_sec);
 `;

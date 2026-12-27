@@ -19,8 +19,8 @@ const NAV_ITEMS = [
 export function StudioNav() {
   const pathname = usePathname();
   const { firebaseUser, profile, planSummary, signOut } = useAuth();
-  const effectiveTier = planSummary?.planTier ?? profile?.plan_tier ?? "free";
-  const tierLabel = getPlanConfig(effectiveTier).label;
+  const effectiveTier = planSummary?.planTier ?? profile?.plan_tier ?? null;
+  const tierLabel = effectiveTier ? getPlanConfig(effectiveTier).label : null;
   const displayEmail = profile?.email || firebaseUser?.email || "";
   const userIsAdmin = isAdminEmail(displayEmail);
   const navItems = userIsAdmin
@@ -79,9 +79,11 @@ export function StudioNav() {
               <div className="hidden items-center gap-2 rounded-full border border-black/10 bg-white px-3 py-1 text-xs font-medium text-[#111111] md:inline-flex">
                 <span className="h-1.5 w-1.5 rounded-full bg-[#2fe58a]" />
                 <span className="max-w-[160px] truncate">{displayEmail}</span>
-                <span className="font-mono-tech rounded-full bg-[#f2503f] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white">
-                  {tierLabel}
-                </span>
+                {tierLabel && (
+                  <span className="font-mono-tech rounded-full bg-[#f2503f] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white">
+                    {tierLabel}
+                  </span>
+                )}
               </div>
               <button
                 type="button"

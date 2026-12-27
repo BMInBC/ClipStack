@@ -49,11 +49,16 @@ const fastWorker = new Worker(
     const maxAttempts = job.opts?.attempts ?? 1;
     const isFinalAttempt = job.attemptsMade + 1 >= maxAttempts;
     const isRetry = job.attemptsMade > 0;
+    const queueWaitMs =
+      typeof job.processedOn === "number" && typeof job.timestamp === "number"
+        ? Math.max(0, job.processedOn - job.timestamp)
+        : 0;
     switch (job.name) {
       case "ingest":
         await processIngestJob(job.data as IngestJobPayload, {
           isFinalAttempt,
           isRetry,
+          queueWaitMs,
         });
         break;
       case "track_faces":
@@ -63,12 +68,14 @@ const fastWorker = new Worker(
         await processTranscribeJob(job.data as TranscribeJobPayload, {
           isFinalAttempt,
           isRetry,
+          queueWaitMs,
         });
         break;
       case "analyze": {
         await processAnalyzeJob(job.data as AnalyzeJobPayload, {
           isFinalAttempt,
           isRetry,
+          queueWaitMs,
         });
         break;
       }

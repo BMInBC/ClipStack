@@ -48,7 +48,11 @@ function formatFirebaseError(err: unknown): string {
 function LoginForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const nextPath = searchParams.get("next") || "/dashboard";
+  const rawNextPath = searchParams.get("next") || "/dashboard";
+  const safeNextPath =
+    rawNextPath.startsWith("/") && !rawNextPath.startsWith("//")
+      ? rawNextPath
+      : "/dashboard";
 
   const {
     firebaseUser,
@@ -72,9 +76,9 @@ function LoginForm() {
 
   useEffect(() => {
     if (!loading && firebaseUser) {
-      router.replace(nextPath.startsWith("/") ? nextPath : "/dashboard");
+      router.replace(safeNextPath);
     }
-  }, [loading, firebaseUser, router, nextPath]);
+  }, [loading, firebaseUser, router, safeNextPath]);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -88,7 +92,7 @@ function LoginForm() {
       } else {
         await signUpWithEmail(email.trim(), password);
       }
-      router.replace(nextPath.startsWith("/") ? nextPath : "/dashboard");
+      router.replace(safeNextPath);
     } catch (err) {
       setErrorMsg(formatFirebaseError(err));
     } finally {
@@ -105,7 +109,7 @@ function LoginForm() {
     try {
       const signedIn = await signInWithGoogle();
       if (signedIn) {
-        router.replace(nextPath.startsWith("/") ? nextPath : "/dashboard");
+        router.replace(safeNextPath);
       } else {
         startedRedirect = true;
         setRedirectingGoogle(true);

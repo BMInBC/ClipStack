@@ -94,6 +94,8 @@ export interface ProjectPipelineQueueState {
   state: "active" | "waiting" | "delayed" | "none";
   jobId?: string;
   jobName?: string;
+  jobsAhead?: number;
+  activeCount?: number;
 }
 
 /**
@@ -121,19 +123,41 @@ export async function getProjectPipelineQueueState(
     return data?.projectId === projectId;
   };
 
+  const activePipelineCount = activeJobs.filter((j) =>
+    Boolean(j.name && allowed.has(j.name)),
+  ).length;
   const active = activeJobs.find(matchProject);
   if (active) {
-    return { state: "active", jobId: active.id, jobName: active.name };
+    return {
+      state: "active",
+      jobId: active.id,
+      jobName: active.name,
+      jobsAhead: 0,
+      activeCount: activePipelineCount,
+    };
   }
-  const waiting = waitingJobs.find(matchProject);
-  if (waiting) {
-    return { state: "waiting", jobId: waiting.id, jobName: waiting.name };
+  const waitingIdx = waitingJobs.findIndex(matchProject);
+  if (waitingIdx >= 0) {
+    const waiting = waitingJobs[waitingIdx]!;
+    return {
+      state: "waiting",
+      jobId: waiting.id,
+      jobName: waiting.name,
+      jobsAhead: waitingIdx + activePipelineCount,
+      activeCount: activePipelineCount,
+    };
   }
   const delayed = delayedJobs.find(matchProject);
   if (delayed) {
-    return { state: "delayed", jobId: delayed.id, jobName: delayed.name };
+    return {
+      state: "delayed",
+      jobId: delayed.id,
+      jobName: delayed.name,
+      jobsAhead: waitingJobs.length + activePipelineCount,
+      activeCount: activePipelineCount,
+    };
   }
-  return { state: "none" };
+  return { state: "none", jobsAhead: 0, activeCount: activePipelineCount };
 }
 
 /**

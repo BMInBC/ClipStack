@@ -6,6 +6,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -53,7 +54,7 @@ interface AuthContextValue {
   firebaseUser: User | null;
   profile: ClipStackUserProfile | null;
   planSummary: ClientPlanSummary | null;
-  refreshSession: () => Promise<void>;
+  refreshSession: () => Promise<boolean>;
   loading: boolean;
   authError: string | null;
   clearAuthError: () => void;
@@ -61,7 +62,7 @@ interface AuthContextValue {
   signInWithGoogleRedirect: () => Promise<void>;
   signInWithEmail: (email: string, password: string) => Promise<void>;
   signUpWithEmail: (email: string, password: string) => Promise<void>;
-  signOut: () => Promise<void>;
+  signOut: (opts?: { redirectNext?: string }) => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -102,6 +103,40 @@ function isProtectedPath(pathname: string): boolean {
   );
 }
 
+class SessionSyncError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "SessionSyncError";
+    this.status = status;
+  }
+}
+
+const INVALID_FIREBASE_AUTH_CODES = new Set([
+  "auth/user-token-expired",
+  "auth/invalid-user-token",
+  "auth/user-disabled",
+  "auth/user-not-found",
+  "auth/session-cookie-expired",
+  "auth/session-cookie-revoked",
+]);
+
+function isInvalidSessionError(err: unknown): boolean {
+  if (err instanceof SessionSyncError) {
+    return err.status === 401 || err.status === 403;
+  }
+  const code = extractAuthErrorCode(err);
+  return Boolean(code && INVALID_FIREBASE_AUTH_CODES.has(code));
+}
+
+function getCurrentReturnPath(fallbackPathname: string): string {
+  if (typeof window !== "undefined") {
+    return `${window.location.pathname}${window.location.search}`;
+  }
+  return fallbackPathname;
+}
+
 async function syncServerSession(
   user: User,
   forceRefresh = false,
@@ -117,7 +152,10 @@ async function syncServerSession(
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error || "Failed to establish backend session");
+    throw new SessionSyncError(
+      res.status,
+      data.error || "Failed to establish backend session",
+    );
   }
   const data = (await res.json()) as {
     user: ClipStackUserProfile | null;
@@ -131,6 +169,8 @@ async function syncServerSession(
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const pathname = usePathname();
+  const pathnameRef = useRef(pathname);
+  pathnameRef.current = pathname;
   const router = useRouter();
 
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
@@ -143,29 +183,71 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setAuthError(null);
   }, []);
 
-  const refreshSession = useCallback(async () => {
+  const clearInvalidSessionAndRedirect = useCallback(
+    async (redirectToLogin: boolean, explicitNext?: string) => {
+      const auth = getFirebaseAuth();
+      await firebaseSignOut(auth).catch(() => {});
+      await fetch("/api/auth/session", { method: "DELETE" }).catch(() => {});
+      setFirebaseUser(null);
+      setProfile(null);
+      setPlanSummary(null);
+      if (redirectToLogin) {
+        const nextPath = explicitNext || getCurrentReturnPath(pathnameRef.current);
+        const safeNext =
+          nextPath.startsWith("/") && !nextPath.startsWith("//")
+            ? nextPath
+            : "/dashboard";
+        router.replace(`/login?next=${encodeURIComponent(safeNext)}`);
+      }
+    },
+    [router],
+  );
+
+  const refreshSession = useCallback(async (): Promise<boolean> => {
     const auth = getFirebaseAuth();
     const current = auth.currentUser;
     if (current) {
       try {
         const synced = await syncServerSession(current, true);
-        if (synced.user) setProfile(synced.user);
-        if (synced.planSummary) setPlanSummary(synced.planSummary);
-        return;
+        if (synced.user) {
+          setProfile(synced.user);
+          setPlanSummary(synced.planSummary);
+          return true;
+        }
+        await clearInvalidSessionAndRedirect(isProtectedPath(pathname));
+        return false;
       } catch (err) {
-        console.error("[AuthProvider] forced session refresh failed:", err);
+        console.warn(
+          "[AuthProvider] forced session refresh failed:",
+          err instanceof Error ? err.name : "unknown",
+        );
+        if (isInvalidSessionError(err)) {
+          await clearInvalidSessionAndRedirect(isProtectedPath(pathname));
+        }
+        return false;
       }
     }
-    const res = await fetch("/api/auth/session", { cache: "no-store" });
-    if (res.ok) {
-      const data = (await res.json()) as {
-        user?: ClipStackUserProfile | null;
-        planSummary?: ClientPlanSummary | null;
-      };
-      if (data.user) setProfile(data.user);
-      if (data.planSummary) setPlanSummary(data.planSummary);
+    try {
+      const res = await fetch("/api/auth/session", { cache: "no-store" });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          user?: ClipStackUserProfile | null;
+          planSummary?: ClientPlanSummary | null;
+        };
+        if (data.user) {
+          setProfile(data.user);
+          if (data.planSummary) setPlanSummary(data.planSummary);
+          return true;
+        }
+      }
+      if (res.status === 401 || res.status === 403 || res.ok) {
+        await clearInvalidSessionAndRedirect(isProtectedPath(pathname));
+      }
+      return false;
+    } catch {
+      return false;
     }
-  }, []);
+  }, [clearInvalidSessionAndRedirect, pathname]);
 
   useEffect(() => {
     void initFirebaseAnalytics();
@@ -256,7 +338,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             setPlanSummary(synced.planSummary);
           }
         } catch (err) {
-          console.error("[AuthProvider] session sync failed:", err);
+          console.warn(
+            "[AuthProvider] session sync failed:",
+            err instanceof Error ? err.name : "unknown",
+          );
+          if (active && isInvalidSessionError(err)) {
+            await clearInvalidSessionAndRedirect(isProtectedPath(pathnameRef.current));
+          }
         } finally {
           if (active) setLoading(false);
         }
@@ -280,7 +368,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           if (synced.user) setProfile(synced.user);
           if (synced.planSummary) setPlanSummary(synced.planSummary);
         })
-        .catch(() => {});
+        .catch((err) => {
+          if (active && isInvalidSessionError(err)) {
+            void clearInvalidSessionAndRedirect(isProtectedPath(pathnameRef.current));
+          }
+        });
     };
 
     const refreshInterval = setInterval(refreshCookie, 45 * 60 * 1000);
@@ -297,13 +389,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       clearInterval(refreshInterval);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, []);
+  }, [clearInvalidSessionAndRedirect]);
 
   const protectedRoute = isProtectedPath(pathname);
 
   useEffect(() => {
     if (!loading && protectedRoute && !firebaseUser) {
-      const nextParam = encodeURIComponent(pathname);
+      const nextParam = encodeURIComponent(getCurrentReturnPath(pathname));
       router.replace(`/login?next=${nextParam}`);
     }
   }, [loading, protectedRoute, firebaseUser, pathname, router]);
@@ -374,15 +466,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setPlanSummary(synced.planSummary);
   }, []);
 
-  const signOut = useCallback(async () => {
-    const auth = getFirebaseAuth();
-    await firebaseSignOut(auth);
-    await fetch("/api/auth/session", { method: "DELETE" }).catch(() => {});
-    setFirebaseUser(null);
-    setProfile(null);
-    setPlanSummary(null);
-    router.push("/login");
-  }, [router]);
+  const signOut = useCallback(
+    async (opts?: { redirectNext?: string }) => {
+      const auth = getFirebaseAuth();
+      await firebaseSignOut(auth).catch(() => {});
+      await fetch("/api/auth/session", { method: "DELETE" }).catch(() => {});
+      setFirebaseUser(null);
+      setProfile(null);
+      setPlanSummary(null);
+      const next = opts?.redirectNext;
+      if (next && next.startsWith("/") && !next.startsWith("//")) {
+        router.replace(`/login?next=${encodeURIComponent(next)}`);
+        return;
+      }
+      router.push("/login");
+    },
+    [router],
+  );
 
   const value = useMemo<AuthContextValue>(
     () => ({

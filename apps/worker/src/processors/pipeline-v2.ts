@@ -4,6 +4,7 @@ import {
   buildSentenceUnits,
   chunkSentenceUnits,
   computeEditorialScoreFromRubric,
+  computeMaxClipsForDuration,
   dedupeOverlappingCandidates,
   formatSentenceUnitsForPrompt,
   normalizeClipCategory,
@@ -17,6 +18,7 @@ import {
   type ClipSegment,
   type ExtractedCandidate,
   type JudgedCandidate,
+  type JudgeRatingSource,
   type ParsedTopic,
   type PipelineChunkRecord,
   type ProjectLens,
@@ -96,6 +98,25 @@ const extractCandidateSchema = z.object({
   opening_quote: z.string().trim().max(260).default(""),
 });
 
+function fmtMinSec(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return "0:00";
+  const whole = Math.round(sec);
+  const mins = Math.floor(whole / 60);
+  const rem = whole % 60;
+  return `${mins}:${String(rem).padStart(2, "0")}`;
+}
+
+function parseJudgeDimension(raw: unknown): { value: number; isDefault: boolean } {
+  if (raw === null || raw === undefined || raw === "") {
+    return { value: 3, isDefault: true };
+  }
+  const num = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(num) || num < 1 || num > 5) {
+    return { value: 3, isDefault: true };
+  }
+  return { value: num, isDefault: false };
+}
+
 const judgeResultItemSchema = z.object({
   candidate_id: z.string().trim().min(1).max(16),
   verdict: z
@@ -116,10 +137,10 @@ const judgeResultItemSchema = z.object({
     .string()
     .nullish()
     .transform((v) => normalizeClipCategory(v)),
-  hook: z.coerce.number().min(0).max(5).catch(3),
-  standalone: z.coerce.number().min(0).max(5).catch(3),
-  payoff: z.coerce.number().min(0).max(5).catch(3),
-  relevance: z.coerce.number().min(0).max(5).catch(3),
+  hook: z.unknown().optional(),
+  standalone: z.unknown().optional(),
+  payoff: z.unknown().optional(),
+  relevance: z.unknown().optional(),
   best_platform: z
     .string()
     .nullish()
@@ -401,6 +422,58 @@ Return ONLY valid JSON:
   return mergeBatches(partials);
 }
 
+export interface SectionDiagnostic {
+  index: number;
+  startId: string;
+  endId: string;
+  startSec: number;
+  endSec: number;
+  status: PipelineChunkRecord["status"];
+  rawCandidates: number;
+  validCandidates: number;
+  rejectedCandidates: number;
+  shiftedEndCount: number;
+  timestamps: string[];
+}
+
+export interface PipelineDiagnostics {
+  durationSec: number;
+  maxClips: number;
+  sections: SectionDiagnostic[];
+  funnel: {
+    rawExtracted: number;
+    validExtracted: number;
+    afterDedupe: number;
+    judgeReturned: number;
+    judgeMissed: number;
+    judgeFailedBatches: number;
+    judgeDefaultFallbackCount: number;
+    judgePartialDefaultCount: number;
+    judgeKeep: number;
+    judgeFix: number;
+    judgeReject: number;
+    selectedCount: number;
+    selectedRange: string | null;
+  };
+  judgeRatings: Array<{
+    id: string;
+    section: number;
+    startSec: number;
+    endSec: number;
+    verdict: JudgedCandidate["verdict"];
+    source: JudgeRatingSource;
+    scoreIsDefault: boolean;
+    defaultedFields: string[];
+    rawRatings: {
+      hook: unknown;
+      standalone: unknown;
+      payoff: unknown;
+      relevance: unknown;
+    };
+    editorialScore: number;
+  }>;
+}
+
 export interface RunV2PipelineResult {
   selectedClips: JudgedCandidate[];
   remixes: Array<{
@@ -417,6 +490,7 @@ export interface RunV2PipelineResult {
   parseOrCallError: boolean;
   approvedMoments: JudgedCandidate[];
   videoProfile?: VideoProfile | null;
+  diagnostics?: PipelineDiagnostics;
 }
 
 export async function runClippingPipelineV2(params: {
@@ -449,7 +523,7 @@ export async function runClippingPipelineV2(params: {
     customPrompt,
     words,
     durationSec,
-    maxClips = lens === "custom_prompt" ? 15 : 8,
+    maxClips = computeMaxClipsForDuration(durationSec, lens),
     maxRemixes = 4,
     remixRequestPrompt,
     minClipSec = 15,
@@ -566,6 +640,20 @@ Return only JSON matching the schema.
     status: "retrying",
   }));
 
+  const sectionDiagnostics: SectionDiagnostic[] = chunks.map((ch, idx) => ({
+    index: idx,
+    startId: ch[0]!.id,
+    endId: ch[ch.length - 1]!.id,
+    startSec: ch[0]!.startSec,
+    endSec: ch[ch.length - 1]!.endSec,
+    status: "retrying",
+    rawCandidates: 0,
+    validCandidates: 0,
+    rejectedCandidates: 0,
+    shiftedEndCount: 0,
+    timestamps: [],
+  }));
+
   const extractSubChunk = async (
     chunkSentences: typeof sentences,
     sectionLabel: string,
@@ -607,11 +695,16 @@ ${formatSentenceUnitsForPrompt(chunkSentences)}
         );
       }
       const rawList = (rawObj as { candidates: unknown[] }).candidates;
+      const secDiag = sectionDiagnostics[sourceChunkIdx]!;
+      secDiag.rawCandidates += rawList.length;
       const validated: ExtractedCandidate[] = [];
 
       for (const entry of rawList) {
         const parsed = extractCandidateSchema.safeParse(entry);
-        if (!parsed.success) continue;
+        if (!parsed.success) {
+          secDiag.rejectedCandidates += 1;
+          continue;
+        }
         const c = parsed.data;
         const resolved = resolveSentenceRangeToClipTimes(
           sentenceMap,
@@ -623,10 +716,18 @@ ${formatSentenceUnitsForPrompt(chunkSentences)}
             maxSec: maxClipSec,
             sourceDurationSec: durationSec > 0 ? durationSec : undefined,
             allowedIds,
+            preferCleanEndGap: true,
+            sentences,
           },
         );
-        if (!resolved) continue;
+        if (!resolved) {
+          secDiag.rejectedCandidates += 1;
+          continue;
+        }
 
+        if (resolved.shiftedEndId) {
+          secDiag.shiftedEndCount += 1;
+        }
         const cleanTopics = c.topic_ids
           .map((id) => id.trim().toUpperCase())
           .filter((id) => validTopicIds.has(id));
@@ -634,7 +735,7 @@ ${formatSentenceUnitsForPrompt(chunkSentences)}
         validated.push({
           id: "",
           startId: c.start_id.trim().toUpperCase(),
-          endId: c.end_id.trim().toUpperCase(),
+          endId: (resolved.endId ?? c.end_id).trim().toUpperCase(),
           startWordIdx: resolved.startWordIdx,
           endWordIdx: resolved.endWordIdx,
           startSec: resolved.startSec,
@@ -647,6 +748,11 @@ ${formatSentenceUnitsForPrompt(chunkSentences)}
           text: resolved.text,
           sourceChunkIdx,
         });
+      }
+
+      secDiag.validCandidates += validated.length;
+      for (const v of validated) {
+        secDiag.timestamps.push(`${fmtMinSec(v.startSec)}-${fmtMinSec(v.endSec)}`);
       }
 
       if (rawList.length > 0 && validated.length === 0 && allowSplit) {
@@ -755,12 +861,51 @@ ${formatSentenceUnitsForPrompt(chunkSentences)}
     id: `C${idx + 1}`,
   }));
 
+  for (const sec of sectionDiagnostics) {
+    sec.status = chunkRecords[sec.index]?.status ?? sec.status;
+    console.log(
+      `[worker:v2:diag] project=${projectId} section=${sec.index + 1}/${chunks.length} ` +
+        `${sec.startId}..${sec.endId} (${fmtMinSec(sec.startSec)}-${fmtMinSec(sec.endSec)}) ` +
+        `status=${sec.status} raw=${sec.rawCandidates} valid=${sec.validCandidates} ` +
+        `rejected=${sec.rejectedCandidates} shiftedEnd=${sec.shiftedEndCount} ` +
+        `ts=[${sec.timestamps.join(", ")}]`,
+    );
+  }
+  const rawExtractedTotal = sectionDiagnostics.reduce((s, d) => s + d.rawCandidates, 0);
+  const validExtractedTotal = extractedAll.length;
+  console.log(
+    `[worker:v2:diag] project=${projectId} extract-summary: sections=${chunks.length} ` +
+      `failedSections=${failedCount} raw=${rawExtractedTotal} valid=${validExtractedTotal} ` +
+      `afterDedupe=${deduped.length} maxClips=${maxClips} duration=${fmtMinSec(durationSec)}`,
+  );
+
   if (deduped.length === 0) {
     const coverage: TopicCoverageEntry[] = topics.map((t) => ({
       id: t.id,
       label: t.label,
       status: failedCount > 0 ? "unprocessed" : "not_found",
     }));
+    const diagnostics: PipelineDiagnostics = {
+      durationSec,
+      maxClips,
+      sections: sectionDiagnostics,
+      funnel: {
+        rawExtracted: rawExtractedTotal,
+        validExtracted: validExtractedTotal,
+        afterDedupe: 0,
+        judgeReturned: 0,
+        judgeMissed: 0,
+        judgeFailedBatches: 0,
+        judgeDefaultFallbackCount: 0,
+        judgePartialDefaultCount: 0,
+        judgeKeep: 0,
+        judgeFix: 0,
+        judgeReject: 0,
+        selectedCount: 0,
+        selectedRange: null,
+      },
+      judgeRatings: [],
+    };
     return {
       selectedClips: [],
       remixes: [],
@@ -770,6 +915,7 @@ ${formatSentenceUnitsForPrompt(chunkSentences)}
       parseOrCallError: failedCount > 0,
       approvedMoments: [],
       videoProfile,
+      diagnostics,
     };
   }
 
@@ -869,13 +1015,39 @@ ${batch.map((item) => item.block).join("\n\n")}
       }
       const resultsList = (raw as { results: unknown[] }).results;
       const batchById = new Map(batch.map((x) => [x.cand.id, x]));
+      const returnedIds = resultsList
+        .map((e) => (e && typeof e === "object" ? String((e as { candidate_id?: unknown }).candidate_id ?? "") : ""))
+        .filter(Boolean);
 
       for (const entry of resultsList) {
         const parsed = judgeResultItemSchema.safeParse(entry);
-        if (!parsed.success) continue;
+        if (!parsed.success) {
+          console.warn(
+            `[worker:v2:judge] project=${projectId} batch=${b + 1}/${judgeBatches.length} skipped invalid judge entry:`,
+            JSON.stringify(entry),
+          );
+          continue;
+        }
         const r = parsed.data;
         const match = batchById.get(r.candidate_id.trim().toUpperCase());
         if (!match) continue;
+
+        const hookParsed = parseJudgeDimension(r.hook);
+        const standaloneParsed = parseJudgeDimension(r.standalone);
+        const payoffParsed = parseJudgeDimension(r.payoff);
+        const relevanceParsed = parseJudgeDimension(r.relevance);
+        const defaultedFields: string[] = [];
+        if (hookParsed.isDefault) defaultedFields.push("hook");
+        if (standaloneParsed.isDefault) defaultedFields.push("standalone");
+        if (payoffParsed.isDefault) defaultedFields.push("payoff");
+        if (relevanceParsed.isDefault) defaultedFields.push("relevance");
+        const judgeSource: JudgeRatingSource =
+          defaultedFields.length === 4
+            ? "default_fallback"
+            : defaultedFields.length > 0
+              ? "judge_partial_default"
+              : "judge";
+        const scoreIsDefault = defaultedFields.length > 0;
 
         let finalStartId = match.cand.startId;
         let finalEndId = match.cand.endId;
@@ -896,11 +1068,13 @@ ${batch.map((item) => item.block).join("\n\n")}
               maxSec: Math.max(140, maxClipSec),
               sourceDurationSec: durationSec > 0 ? durationSec : undefined,
               allowedIds: match.allowedIds,
+              preferCleanEndGap: true,
+              sentences,
             },
           );
           if (fixed) {
             finalStartId = r.start_id.trim().toUpperCase();
-            finalEndId = r.end_id.trim().toUpperCase();
+            finalEndId = (fixed.endId ?? r.end_id).trim().toUpperCase();
             finalStartWordIdx = fixed.startWordIdx;
             finalEndWordIdx = fixed.endWordIdx;
             finalStartSec = fixed.startSec;
@@ -908,6 +1082,26 @@ ${batch.map((item) => item.block).join("\n\n")}
             finalText = fixed.text;
           }
         }
+
+        const editorialScore = computeEditorialScoreFromRubric({
+          hook: hookParsed.value,
+          standalone: standaloneParsed.value,
+          payoff: payoffParsed.value,
+          relevance: relevanceParsed.value,
+        });
+        const rawRatings = {
+          hook: r.hook ?? null,
+          standalone: r.standalone ?? null,
+          payoff: r.payoff ?? null,
+          relevance: r.relevance ?? null,
+        };
+
+        console.log(
+          `[worker:v2:judge] project=${projectId} id=${match.cand.id} sec=${match.cand.sourceChunkIdx + 1} ` +
+            `(${fmtMinSec(finalStartSec)}-${fmtMinSec(finalEndSec)}) verdict=${r.verdict} source=${judgeSource} ` +
+            `raw={h:${JSON.stringify(rawRatings.hook)},s:${JSON.stringify(rawRatings.standalone)},p:${JSON.stringify(rawRatings.payoff)},r:${JSON.stringify(rawRatings.relevance)}} ` +
+            `score=${editorialScore}${defaultedFields.length ? ` defaulted=[${defaultedFields.join(",")}]` : ""}`,
+        );
 
         const resolvedCategory: ClipCategory | undefined = r.category ?? match.cand.category;
         judgedMap.set(match.cand.id, {
@@ -921,19 +1115,26 @@ ${batch.map((item) => item.block).join("\n\n")}
           endSec: finalEndSec,
           text: finalText,
           verdict: r.verdict,
-          hook: r.hook,
-          standalone: r.standalone,
-          payoff: r.payoff,
-          relevance: r.relevance,
+          hook: hookParsed.value,
+          standalone: standaloneParsed.value,
+          payoff: payoffParsed.value,
+          relevance: relevanceParsed.value,
           bestPlatform: normalizeTargetPlatform(r.best_platform),
           judgeReason: (r.reason || match.cand.why).slice(0, 400),
-          editorialScore: computeEditorialScoreFromRubric({
-            hook: r.hook,
-            standalone: r.standalone,
-            payoff: r.payoff,
-            relevance: r.relevance,
-          }),
+          editorialScore,
+          judgeSource,
+          scoreIsDefault,
+          defaultedFields,
+          rawRatings,
         });
+      }
+
+      const missingInBatch = batch.filter((item) => !judgedMap.has(item.cand.id));
+      if (missingInBatch.length > 0) {
+        console.warn(
+          `[worker:v2:judge] project=${projectId} batch=${b + 1}/${judgeBatches.length} ` +
+            `missed [${missingInBatch.map((m) => m.cand.id).join(", ")}]; returned IDs=[${returnedIds.join(", ")}]`,
+        );
       }
     } catch (err) {
       judgeFailedCount += 1;
@@ -943,10 +1144,16 @@ ${batch.map((item) => item.block).join("\n\n")}
       );
     }
 
-    // Any candidate missed by the Judge batch defaults to neutral "keep" so a
-    // Judge hiccup never silently wipes valid extracted clips.
+    // Any candidate missed by the Judge batch falls back to neutral "keep" flagged
+    // explicitly with scoreIsDefault=true so default scores are never mistaken for
+    // real judge ratings or allowed to outrank judge-scored clips.
     for (const item of batch) {
       if (!judgedMap.has(item.cand.id)) {
+        console.warn(
+          `[worker:v2:judge] project=${projectId} id=${item.cand.id} sec=${item.cand.sourceChunkIdx + 1} ` +
+            `(${fmtMinSec(item.cand.startSec)}-${fmtMinSec(item.cand.endSec)}) source=default_fallback ` +
+            `score=60 defaulted=[hook,standalone,payoff,relevance]`,
+        );
         judgedMap.set(item.cand.id, {
           ...item.cand,
           verdict: "keep",
@@ -957,6 +1164,10 @@ ${batch.map((item) => item.block).join("\n\n")}
           bestPlatform: "youtube_shorts",
           judgeReason: item.cand.why,
           editorialScore: 60,
+          judgeSource: "default_fallback",
+          scoreIsDefault: true,
+          defaultedFields: ["hook", "standalone", "payoff", "relevance"],
+          rawRatings: { hook: null, standalone: null, payoff: null, relevance: null },
         });
       }
     }
@@ -992,6 +1203,66 @@ ${batch.map((item) => item.block).join("\n\n")}
   }
 
   const approvedMoments = judged.filter((c) => c.verdict !== "reject");
+
+  const judgeKeep = judged.filter((c) => c.verdict === "keep").length;
+  const judgeFix = judged.filter((c) => c.verdict === "fix").length;
+  const judgeReject = judged.filter((c) => c.verdict === "reject").length;
+  const judgeDefaultFallbackCount = judged.filter(
+    (c) => c.judgeSource === "default_fallback",
+  ).length;
+  const judgePartialDefaultCount = judged.filter(
+    (c) => c.judgeSource === "judge_partial_default",
+  ).length;
+  const judgeReturned = judged.length - judgeDefaultFallbackCount;
+  const selectedRange =
+    selected.length > 0
+      ? `${fmtMinSec(selected[0]!.startSec)}-${fmtMinSec(selected[selected.length - 1]!.endSec)}`
+      : null;
+  const diagnostics: PipelineDiagnostics = {
+    durationSec,
+    maxClips,
+    sections: sectionDiagnostics,
+    funnel: {
+      rawExtracted: rawExtractedTotal,
+      validExtracted: validExtractedTotal,
+      afterDedupe: deduped.length,
+      judgeReturned,
+      judgeMissed: judgeDefaultFallbackCount,
+      judgeFailedBatches: judgeFailedCount,
+      judgeDefaultFallbackCount,
+      judgePartialDefaultCount,
+      judgeKeep,
+      judgeFix,
+      judgeReject,
+      selectedCount: selected.length,
+      selectedRange,
+    },
+    judgeRatings: judged.map((c) => ({
+      id: c.id,
+      section: c.sourceChunkIdx + 1,
+      startSec: c.startSec,
+      endSec: c.endSec,
+      verdict: c.verdict,
+      source: c.judgeSource ?? "judge",
+      scoreIsDefault: Boolean(c.scoreIsDefault),
+      defaultedFields: c.defaultedFields ?? [],
+      rawRatings: c.rawRatings ?? {
+        hook: c.hook,
+        standalone: c.standalone,
+        payoff: c.payoff,
+        relevance: c.relevance,
+      },
+      editorialScore: c.editorialScore,
+    })),
+  };
+
+  console.log(
+    `[worker:v2:diag] project=${projectId} funnel: raw=${rawExtractedTotal} -> valid=${validExtractedTotal} ` +
+      `-> deduped=${deduped.length} -> judged(returned=${judgeReturned}, defaultFallback=${judgeDefaultFallbackCount}, ` +
+      `partialDefault=${judgePartialDefaultCount}, failedBatches=${judgeFailedCount}, ` +
+      `keep=${judgeKeep}, fix=${judgeFix}, reject=${judgeReject}) ` +
+      `-> selected=${selected.length}/${maxClips}${selectedRange ? ` span=${selectedRange}` : ""}`,
+  );
 
   // Stage 8: Unified Remix path for short and long videos:
   // 1) Numbered moments (M1, M2, ...) with FULL text and NO timestamps.
@@ -1329,5 +1600,6 @@ Return ONLY valid JSON matching this shape:
     parseOrCallError: failedCount > 0 || judgeFailedCount > 0 || remixFailed,
     approvedMoments,
     videoProfile,
+    diagnostics,
   };
 }

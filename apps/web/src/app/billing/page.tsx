@@ -174,7 +174,7 @@ export default function BillingPage() {
     }
   };
 
-  const currentTier = data?.subscription.planTier ?? "free";
+  const currentTier = data?.subscription.planTier ?? null;
 
   return (
     <div className="min-h-screen bg-[#ececea] text-[#111111]">
@@ -247,7 +247,7 @@ export default function BillingPage() {
                 </p>
                 <div className="mt-1 flex items-center gap-3">
                   <span className="text-2xl font-semibold">
-                    {PLAN_CONFIG[currentTier].label}
+                    {PLAN_CONFIG[data.subscription.planTier].label}
                   </span>
                   <span className="rounded-full bg-[#111111] px-2.5 py-0.5 text-[10px] font-bold uppercase text-white">
                     {data.subscription.status}
@@ -257,7 +257,7 @@ export default function BillingPage() {
                   {data.planSummary.remainingCredits} /{" "}
                   {data.planSummary.monthlyCreditsTotal} credits remaining this
                   month • {data.planSummary.seatCap} seat(s) • max{" "}
-                  {PLAN_CONFIG[currentTier].maxExportResolution.toUpperCase()}{" "}
+                  {PLAN_CONFIG[data.subscription.planTier].maxExportResolution.toUpperCase()}{" "}
                   exports
                   {data.subscription.currentPeriodEnd &&
                     ` • Next billing date: ${new Date(

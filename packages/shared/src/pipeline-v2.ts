@@ -69,6 +69,11 @@ export interface ExtractedCandidate {
 
 export type JudgeVerdict = "keep" | "fix" | "reject";
 
+export type JudgeRatingSource =
+  | "judge"
+  | "judge_partial_default"
+  | "default_fallback";
+
 export interface JudgedCandidate extends ExtractedCandidate {
   verdict: JudgeVerdict;
   hook: number;
@@ -78,10 +83,39 @@ export interface JudgedCandidate extends ExtractedCandidate {
   bestPlatform: TargetPlatform;
   judgeReason: string;
   editorialScore: number;
+  judgeSource?: JudgeRatingSource;
+  scoreIsDefault?: boolean;
+  defaultedFields?: string[];
+  rawRatings?: {
+    hook: unknown;
+    standalone: unknown;
+    payoff: unknown;
+    relevance: unknown;
+  };
 }
 
 const MIN_TAIL_PAD_SEC = 0.22;
 const HEAD_PAD_SEC = 0.08;
+const MIN_CLEAN_END_GAP_SEC = 0.06;
+const PREFERRED_CLEAN_END_GAP_SEC = 0.15;
+
+/**
+ * Scales maximum clip count with video duration (no minimum count).
+ * Example: <=20m -> 8, 30m -> 9, 60m -> 12, 86–90m -> 15, 120m -> 18, >=140m -> 20.
+ * `custom_prompt` keeps a floor of 15 so multi-topic lists are not truncated.
+ */
+export function computeMaxClipsForDuration(
+  durationSec: number,
+  lens?: string | null,
+): number {
+  const safeMin =
+    Number.isFinite(durationSec) && durationSec > 0 ? durationSec / 60 : 0;
+  const scaled = Math.min(20, Math.max(8, Math.round(6 + safeMin / 10)));
+  if (lens === "custom_prompt") {
+    return Math.max(15, scaled);
+  }
+  return scaled;
+}
 
 /**
  * Formats a 0-based index into a fixed-width sentence ID like "S0001".
@@ -147,6 +181,14 @@ export function buildSentenceUnits(words: WordToken[]): SentenceUnit[] {
     const pauseGap = nextToken.s - token.e;
     const hasClausePunct = /[,;:]["')\]]*$/.test(token.w.trim());
     const isSegmentGranularity = token.granularity === "segment";
+    const isBareNumber = /^\d+$/.test(token.w.trim());
+    const nextLooksLikePhraseContinuation = /^[a-z0-9]/.test(nextToken.w.trim());
+
+    const softBreak =
+      len >= 42 &&
+      !isBareNumber &&
+      (pauseGap >= 0.15 || hasClausePunct || !nextLooksLikePhraseContinuation);
+    const hardBreak = len >= 60 && !(isBareNumber && nextLooksLikePhraseContinuation);
 
     const shouldBreak =
       isSegmentGranularity ||
@@ -155,7 +197,9 @@ export function buildSentenceUnits(words: WordToken[]): SentenceUnit[] {
       pauseGap >= 0.7 ||
       (pauseGap >= 0.5 && len >= 12) ||
       (hasClausePunct && len >= 32) ||
-      len >= 42;
+      softBreak ||
+      hardBreak ||
+      len >= 72;
 
     if (shouldBreak) {
       flush(i);
@@ -239,9 +283,36 @@ export function chunkSentenceUnits(
   return chunks;
 }
 
+function computeSafeEndSecBeforeNextWord(
+  lastWord: WordToken,
+  nextWord: WordToken | undefined,
+  maxSource: number,
+  tailPadSec: number,
+): number {
+  const paddedEnd = Math.min(maxSource, lastWord.e + tailPadSec);
+  if (!nextWord) {
+    return Number(Math.max(lastWord.e, paddedEnd).toFixed(3));
+  }
+  const gap = nextWord.s - lastWord.e;
+  if (gap > 0.02) {
+    // Genuine gap: add tail padding but strictly stop >= 20ms before the next word.
+    return Number(Math.min(paddedEnd, nextWord.s - 0.02).toFixed(3));
+  }
+  if (gap > 0) {
+    // Tiny positive gap (<= 20ms): stop at the midpoint so last sound finishes without bleeding.
+    const mid = lastWord.e + gap * 0.5;
+    return Number(Math.min(maxSource, mid).toFixed(3));
+  }
+  // Zero or negative Whisper gap: never add tail padding past lastWord.e.
+  return Number(Math.min(maxSource, lastWord.e).toFixed(3));
+}
+
 /**
  * Resolves model-returned sentence IDs strictly from code-side timestamps.
  * Rejects unknown IDs, reversed ranges, and durations outside [minSec, maxSec].
+ * When `preferCleanEndGap` is enabled and the selected end sentence has no gap
+ * before the next spoken word, checks nearby sentence boundaries (forward first,
+ * then backward) for a cleaner pause within [minSec, maxSec].
  */
 export function resolveSentenceRangeToClipTimes(
   sentenceMap: Map<string, SentenceUnit>,
@@ -253,6 +324,8 @@ export function resolveSentenceRangeToClipTimes(
     maxSec?: number;
     sourceDurationSec?: number;
     allowedIds?: Set<string>;
+    preferCleanEndGap?: boolean;
+    sentences?: SentenceUnit[];
   },
 ): {
   startWordIdx: number;
@@ -260,6 +333,9 @@ export function resolveSentenceRangeToClipTimes(
   startSec: number;
   endSec: number;
   text: string;
+  endId?: string;
+  endGapSec?: number | null;
+  shiftedEndId?: boolean;
 } | null {
   const normStart = startId.trim().toUpperCase();
   const normEnd = endId.trim().toUpperCase();
@@ -268,40 +344,106 @@ export function resolveSentenceRangeToClipTimes(
   }
 
   const startSent = sentenceMap.get(normStart);
-  const endSent = sentenceMap.get(normEnd);
+  let endSent = sentenceMap.get(normEnd);
   if (!startSent || !endSent) return null;
   if (endSent.index < startSent.index) return null;
 
   const startWordIdx = startSent.startWordIdx;
-  const endWordIdx = endSent.endWordIdx;
   const firstWord = words[startWordIdx];
-  const lastWord = words[endWordIdx];
-  if (!firstWord || !lastWord) return null;
+  if (!firstWord) return null;
 
   const prevWord = startWordIdx > 0 ? words[startWordIdx - 1] : undefined;
-  const nextWord = endWordIdx + 1 < words.length ? words[endWordIdx + 1] : undefined;
-
-  const maxSource =
-    opts?.sourceDurationSec && opts.sourceDurationSec > 0
-      ? opts.sourceDurationSec
-      : lastWord.e + MIN_TAIL_PAD_SEC;
-
   const minHeadStart = prevWord ? Math.max(0, prevWord.e + 0.02) : 0;
   const startSec = Number(
     Math.max(minHeadStart, firstWord.s - HEAD_PAD_SEC).toFixed(3),
   );
 
-  const rawEnd = Math.min(maxSource, lastWord.e + MIN_TAIL_PAD_SEC);
-  const clampedEnd = nextWord ? Math.min(rawEnd, nextWord.s - 0.02) : rawEnd;
-  const endSec = Number(Math.max(lastWord.e, clampedEnd).toFixed(3));
-
-  const dur = endSec - startSec;
   const minSec = opts?.minSec ?? 12;
   const maxSec = opts?.maxSec ?? 140;
-  if (!Number.isFinite(dur) || dur < minSec || dur > maxSec) {
+
+  const evalEndSent = (candidate: SentenceUnit) => {
+    const lastWord = words[candidate.endWordIdx];
+    if (!lastWord) return null;
+    const nextWord =
+      candidate.endWordIdx + 1 < words.length
+        ? words[candidate.endWordIdx + 1]
+        : undefined;
+    const maxSource =
+      opts?.sourceDurationSec && opts.sourceDurationSec > 0
+        ? opts.sourceDurationSec
+        : lastWord.e + MIN_TAIL_PAD_SEC;
+    const endSec = computeSafeEndSecBeforeNextWord(
+      lastWord,
+      nextWord,
+      maxSource,
+      MIN_TAIL_PAD_SEC,
+    );
+    const gapSec = nextWord
+      ? Number((nextWord.s - lastWord.e).toFixed(3))
+      : null;
+    return {
+      sent: candidate,
+      endWordIdx: candidate.endWordIdx,
+      endSec,
+      gapSec,
+      dur: endSec - startSec,
+    };
+  };
+
+  let chosen = evalEndSent(endSent);
+  if (!chosen) return null;
+  let shiftedEndId = false;
+
+  const orderedSentences =
+    opts?.sentences ??
+    Array.from(sentenceMap.values()).sort((a, b) => a.index - b.index);
+
+  if (
+    opts?.preferCleanEndGap &&
+    chosen.gapSec !== null &&
+    chosen.gapSec < MIN_CLEAN_END_GAP_SEC
+  ) {
+    // Prefer nearby sentence endings (+1..+2 forward first to finish the thought,
+    // then -1..-2 backward) that have a genuine pause before the next spoken word.
+    const offsets = [1, 2, -1, -2];
+    let bestClean: ReturnType<typeof evalEndSent> = null;
+    for (const offset of offsets) {
+      const targetIdx = endSent.index + offset;
+      if (targetIdx < startSent.index || targetIdx >= orderedSentences.length) {
+        continue;
+      }
+      const candSent = orderedSentences[targetIdx];
+      if (!candSent) continue;
+      if (opts.allowedIds && !opts.allowedIds.has(candSent.id)) continue;
+      const evaluated = evalEndSent(candSent);
+      if (!evaluated) continue;
+      if (!Number.isFinite(evaluated.dur) || evaluated.dur < minSec || evaluated.dur > maxSec) {
+        continue;
+      }
+      const hasPreferredGap =
+        evaluated.gapSec === null || evaluated.gapSec >= PREFERRED_CLEAN_END_GAP_SEC;
+      const hasCleanGap =
+        evaluated.gapSec === null || evaluated.gapSec >= MIN_CLEAN_END_GAP_SEC;
+      if (hasPreferredGap) {
+        bestClean = evaluated;
+        break;
+      }
+      if (hasCleanGap && !bestClean) {
+        bestClean = evaluated;
+      }
+    }
+    if (bestClean) {
+      chosen = bestClean;
+      endSent = bestClean.sent;
+      shiftedEndId = true;
+    }
+  }
+
+  if (!Number.isFinite(chosen.dur) || chosen.dur < minSec || chosen.dur > maxSec) {
     return null;
   }
 
+  const endWordIdx = chosen.endWordIdx;
   const text = words
     .slice(startWordIdx, endWordIdx + 1)
     .map((w) => w.w.trim())
@@ -310,7 +452,16 @@ export function resolveSentenceRangeToClipTimes(
     .replace(/\s+/g, " ")
     .trim();
 
-  return { startWordIdx, endWordIdx, startSec, endSec, text };
+  return {
+    startWordIdx,
+    endWordIdx,
+    startSec,
+    endSec: chosen.endSec,
+    text,
+    endId: endSent.id,
+    endGapSec: chosen.gapSec,
+    shiftedEndId,
+  };
 }
 
 /**
@@ -454,6 +605,7 @@ export function selectAutoClipsWithVariety(params: {
     .filter((c) => c.verdict !== "reject")
     .sort(
       (a, b) =>
+        Number(Boolean(a.scoreIsDefault)) - Number(Boolean(b.scoreIsDefault)) ||
         b.editorialScore - a.editorialScore ||
         b.payoff - a.payoff ||
         a.startSec - b.startSec,
@@ -499,6 +651,7 @@ export function selectAutoClipsWithVariety(params: {
       const cb = categoryCounts.get(catKey(b)) ?? 0;
       return (
         ca - cb ||
+        Number(Boolean(a.scoreIsDefault)) - Number(Boolean(b.scoreIsDefault)) ||
         b.editorialScore - a.editorialScore ||
         b.payoff - a.payoff ||
         a.startSec - b.startSec
@@ -536,6 +689,7 @@ export function selectClipsWithTopicCoverage(params: {
     .filter((c) => c.verdict !== "reject")
     .sort(
       (a, b) =>
+        Number(Boolean(a.scoreIsDefault)) - Number(Boolean(b.scoreIsDefault)) ||
         b.editorialScore - a.editorialScore ||
         b.payoff - a.payoff ||
         a.startSec - b.startSec,

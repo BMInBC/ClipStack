@@ -225,6 +225,7 @@ export interface ProjectAccessContext {
     progress_percent: number | null;
     progress_label: string | null;
     pipeline_run_id: string | null;
+    stage_started_at: string | null;
     updated_at: string | null;
     created_at: string;
   };
@@ -265,6 +266,7 @@ export async function resolveProjectAccess(
     progress_percent: number | null;
     progress_label: string | null;
     pipeline_run_id: string | null;
+    stage_started_at: string | null;
     updated_at: string | null;
     created_at: string;
     member_role: TeamRole | null;
@@ -332,6 +334,7 @@ export async function resolveProjectAccess(
         typeof row.progress_percent === "number" ? row.progress_percent : null,
       progress_label: row.progress_label ?? null,
       pipeline_run_id: row.pipeline_run_id ?? null,
+      stage_started_at: row.stage_started_at ?? null,
       updated_at: row.updated_at ?? null,
       created_at: row.created_at,
     },

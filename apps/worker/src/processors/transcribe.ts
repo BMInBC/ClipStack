@@ -22,6 +22,7 @@ import {
   reportStageProgress,
 } from "../progress.js";
 import { addMediaFastJobSafe } from "../redis.js";
+import { clearStageStart, recordStageStart, recordStageTiming } from "../stage-timings.js";
 
 const MAX_WHISPER_FILE_BYTES = 24 * 1024 * 1024; // 24 MiB safety margin under Groq's 25 MB limit
 const AUDIO_CHUNK_SECONDS = 600; // 10-minute chunks keep long recordings reliable and fast
@@ -173,10 +174,12 @@ function extractTokensFromResponse(
 
 export async function processTranscribeJob(
   payload: TranscribeJobPayload,
-  options?: { isRetry?: boolean; isFinalAttempt?: boolean },
+  options?: { isRetry?: boolean; isFinalAttempt?: boolean; queueWaitMs?: number },
 ): Promise<void> {
   const { projectId, runId } = payload;
   const isFinalAttempt = options?.isFinalAttempt ?? true;
+  const stageStartedAtMs = Date.now();
+  let knownDurationSec: number | null = null;
   const workDir = path.join(os.tmpdir(), "jobs", `transcribe-${projectId}-${Date.now()}`);
   const progress = createProgressReporter({
     projectId,
@@ -212,7 +215,9 @@ export async function processTranscribeJob(
       project.duration_sec,
       `project ${projectId}`,
     );
+    knownDurationSec = durationSec;
     await checkProjectCreditBalanceBeforeAnalysis(projectId, durationSec);
+    await recordStageStart(projectId, runId);
     if (options?.isRetry) {
       await progress.emit(0, "Retrying...", { reset: true });
     }
@@ -388,6 +393,16 @@ export async function processTranscribeJob(
     );
 
     progress.stop();
+    await recordStageTiming({
+      projectId,
+      runId,
+      stage: "transcribing",
+      videoDurationSec: durationSec,
+      queueWaitMs: options?.queueWaitMs,
+      durationMs: Date.now() - stageStartedAtMs,
+      outcome: "completed",
+    });
+    await clearStageStart(projectId, runId);
     const advanced = await reportStageProgress(
       projectId,
       "analyzing",
@@ -406,7 +421,17 @@ export async function processTranscribeJob(
     );
   } catch (err) {
     progress.stop();
+    await recordStageTiming({
+      projectId,
+      runId,
+      stage: "transcribing",
+      videoDurationSec: knownDurationSec,
+      queueWaitMs: options?.queueWaitMs,
+      durationMs: Date.now() - stageStartedAtMs,
+      outcome: "failed",
+    });
     if (isFinalAttempt) {
+      await clearStageStart(projectId, runId);
       const message = err instanceof Error ? err.message : String(err);
       await markProjectFailed(projectId, message, { runId });
     }

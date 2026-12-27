@@ -149,7 +149,15 @@ export async function getAuthenticatedUser(
   try {
     const verified = await verifyFirebaseIdToken(token);
     return await upsertUserFromFirebaseToken(verified);
-  } catch {
+  } catch (err) {
+    const code =
+      err && typeof err === "object" && "code" in err
+        ? String((err as { code?: unknown }).code)
+        : err instanceof Error
+          ? err.name
+          : "unknown";
+    // Log only non-secret error classification — never log the token or full payload.
+    console.warn(`[auth] session token verification failed (${code})`);
     return null;
   }
 }

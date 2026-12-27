@@ -1010,10 +1010,18 @@ export function snapManualBoundaryEdit(
   }
 
   // When the user explicitly picked an end word, ensure that word is cleanly included
+  // without pushing past the start of the next spoken word.
   let adjustedEnd = padded.endSec;
   if (typeof options?.endIdx === "number") {
     const pickedEnd = words[bestEndIdx]!;
-    adjustedEnd = Math.max(adjustedEnd, pickedEnd.e + 0.025);
+    const nextWord = bestEndIdx + 1 < words.length ? words[bestEndIdx + 1] : null;
+    const desiredEnd = pickedEnd.e + 0.025;
+    const safeEnd = nextWord
+      ? nextWord.s > pickedEnd.e + 0.005
+        ? Math.min(desiredEnd, nextWord.s - 0.005)
+        : pickedEnd.e
+      : desiredEnd;
+    adjustedEnd = Math.max(adjustedEnd, safeEnd);
   }
 
   const clampedStart = clampDuration(adjustedStart, maxMediaEnd);

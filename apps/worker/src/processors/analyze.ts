@@ -7,6 +7,7 @@ import {
   type ClipEditData,
   type ClipSegment,
   type ClipViralityScore,
+  computeMaxClipsForDuration,
   computePlatformFit,
   computePaddedTimesFromIndices,
   expandToCompleteSentenceBounds,
@@ -36,6 +37,7 @@ import {
   markProjectFailed,
   markProjectReady,
 } from "../progress.js";
+import { clearStageStart, recordStageStart, recordStageTiming } from "../stage-timings.js";
 
 const HANGING_STARTER_WORDS = new Set([
   "you've",
@@ -1368,10 +1370,17 @@ export async function replaceDraftClipsTransactionally(
 
 export async function processAnalyzeJob(
   payload: AnalyzeJobPayload,
-  options?: { isFinalAttempt?: boolean; isRetry?: boolean; callGroq?: GroqCallFn },
+  options?: {
+    isFinalAttempt?: boolean;
+    isRetry?: boolean;
+    queueWaitMs?: number;
+    callGroq?: GroqCallFn;
+  },
 ): Promise<void> {
   const { projectId, runId } = payload;
   const isFinalAttempt = options?.isFinalAttempt ?? true;
+  const stageStartedAtMs = Date.now();
+  let knownDurationSec: number | null = null;
   const progress = createProgressReporter({
     projectId,
     status: "analyzing",
@@ -1425,9 +1434,11 @@ export async function processAnalyzeJob(
       project.duration_sec,
       `project ${projectId}`,
     );
+    knownDurationSec = durationSec;
     if (options?.isRetry) {
       await progress.emit(0, "Retrying...", { reset: true });
     }
+    await recordStageStart(projectId, runId);
     await progress.emit(15, "Verifying credits & transcript...");
     progress.startHeartbeat();
     // Check balance and charge once per project BEFORE starting AI analysis
@@ -1571,7 +1582,7 @@ export async function processAnalyzeJob(
         customPrompt: project.custom_prompt,
         words,
         durationSec,
-        maxClips: project.lens === "custom_prompt" ? 15 : 8,
+        maxClips: computeMaxClipsForDuration(durationSec, project.lens),
         maxRemixes: 4,
         callGroq: options?.callGroq ?? createGroqCompletionWithRetry,
         extractJson: extractJsonObject,
@@ -1745,10 +1756,30 @@ export async function processAnalyzeJob(
     await syncProjectEditTimeline(projectId);
 
     progress.stop();
+    await recordStageTiming({
+      projectId,
+      runId,
+      stage: "analyzing",
+      videoDurationSec: durationSec,
+      queueWaitMs: options?.queueWaitMs,
+      durationMs: Date.now() - stageStartedAtMs,
+      outcome: "completed",
+    });
+    await clearStageStart(projectId, runId);
     await markProjectReady(projectId, readyLabel, { runId });
   } catch (err) {
     progress.stop();
+    await recordStageTiming({
+      projectId,
+      runId,
+      stage: "analyzing",
+      videoDurationSec: knownDurationSec,
+      queueWaitMs: options?.queueWaitMs,
+      durationMs: Date.now() - stageStartedAtMs,
+      outcome: "failed",
+    });
     if (isFinalAttempt && (await isActivePipelineRun(projectId, runId))) {
+      await clearStageStart(projectId, runId);
       const message = err instanceof Error ? err.message : String(err);
       await markProjectFailed(projectId, message, { runId });
       await refundProjectAnalysisCredits(projectId).catch((refundErr) => {

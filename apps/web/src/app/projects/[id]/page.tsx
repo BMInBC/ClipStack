@@ -42,6 +42,7 @@ import {
   PLATFORM_CONFIGS,
   type PlanDefinition,
   type PlanTier,
+  type ProcessingTimeEstimate,
   type ProjectStatus,
   resolveAudibleSegmentEndSec,
   snapManualBoundaryEdit,
@@ -108,6 +109,8 @@ interface ProjectDetail {
   progress_label?: string | null;
   pipeline_run_id?: string | null;
   queue_state?: "active" | "waiting" | "delayed" | "none";
+  eta?: ProcessingTimeEstimate | null;
+  stage_started_at?: string | null;
   updated_at?: string | null;
 }
 
@@ -465,7 +468,7 @@ export default function ProjectStudioPage() {
   } | null>(null);
   const lastSyncedClipIdRef = useRef<string | null>(null);
 
-  const { refreshSession } = useAuth();
+  const { refreshSession, signOut } = useAuth();
 
   const loadProject = useCallback(async () => {
     try {
@@ -474,10 +477,21 @@ export default function ProjectStudioPage() {
       });
       if (res.status === 401) {
         // Session cookie may have expired while the tab was open; refresh Firebase token and retry once.
-        await refreshSession();
+        const refreshed = await refreshSession();
+        if (!refreshed) {
+          return;
+        }
         res = await fetch(`/api/projects/${projectId}`, {
           cache: "no-store",
         });
+        if (res.status === 401) {
+          const returnTo =
+            typeof window !== "undefined"
+              ? `${window.location.pathname}${window.location.search}`
+              : `/projects/${projectId}`;
+          await signOut({ redirectNext: returnTo });
+          return;
+        }
       }
       if (!res.ok) {
         const err = (await res.json().catch(() => ({}))) as { error?: string };
@@ -627,7 +641,7 @@ export default function ProjectStudioPage() {
     } finally {
       setLoading(false);
     }
-  }, [projectId, refreshSession]);
+  }, [projectId, refreshSession, signOut]);
 
   useEffect(() => {
     void loadProject();
@@ -2937,11 +2951,15 @@ export default function ProjectStudioPage() {
                       : (activeStage && stageProgress[activeStage.key]?.label) ||
                         activeStage?.defaultHint ||
                         "Processing video...";
+                    const processingEtaLabel =
+                      !isPreIngest && project?.eta?.label
+                        ? project.eta.label
+                        : null;
 
                     return (
                       <>
                         <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2 text-xs">
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
                             <span className="h-2 w-2 animate-pulse rounded-full bg-[#f2503f]" />
                             <span className="font-semibold text-[#111111]">
                               {activeStage?.label ?? "Processing"}
@@ -2949,6 +2967,11 @@ export default function ProjectStudioPage() {
                             <span className="text-[#6f6f6d]">
                               — {activeLabel}
                             </span>
+                            {processingEtaLabel && (
+                              <span className="rounded-full border border-black/10 bg-[#ececea] px-2.5 py-0.5 text-[11px] font-medium text-[#525250]">
+                                {processingEtaLabel}
+                              </span>
+                            )}
                           </div>
                           <span className="font-mono-tech text-xs font-bold text-[#f2503f]">
                             {overallPercent}% overall
@@ -3053,6 +3076,22 @@ export default function ProjectStudioPage() {
             <div className="mt-6 grid gap-6 lg:grid-cols-12">
               <div className="glass-card-subtle h-[520px] animate-pulse rounded-2xl lg:col-span-7" />
               <div className="glass-card-subtle h-[520px] animate-pulse rounded-2xl lg:col-span-5" />
+            </div>
+          ) : fetchError && !project ? (
+            <div className="mt-6 rounded-2xl border border-black/10 bg-white/80 p-8 text-center">
+              <p className="text-sm font-medium text-[#111111]">
+                Unable to load this project right now.
+              </p>
+              <p className="mt-1 text-xs text-[#6f6f6d]">
+                Check your connection or sign in again to continue.
+              </p>
+              <button
+                type="button"
+                onClick={() => void loadProject()}
+                className="mt-4 rounded-full bg-[#111111] px-4 py-2 text-xs font-medium text-white"
+              >
+                Retry
+              </button>
             </div>
           ) : clipsViewMode === "grid" && clips.length > 0 ? (
             <ClipGridShowcase

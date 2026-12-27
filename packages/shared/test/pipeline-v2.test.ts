@@ -5,6 +5,7 @@ import {
   buildSentenceUnits,
   chunkSentenceUnits,
   computeEditorialScoreFromRubric,
+  computeMaxClipsForDuration,
   dedupeOverlappingCandidates,
   linkImportSchema,
   normalizeClipCategory,
@@ -512,5 +513,123 @@ describe("Clipping Pipeline v2 helpers", () => {
     assert.equal(topics[0]!.id, "T1");
     assert.equal(topics[0]!.label, "Dangote lesson");
     assert.equal(topics[2]!.id, "T3");
+  });
+
+  it("scales maxClips with video length with no minimum count", () => {
+    assert.equal(computeMaxClipsForDuration(300, "auto"), 8);
+    assert.equal(computeMaxClipsForDuration(1200, "auto"), 8);
+    assert.equal(computeMaxClipsForDuration(1800, "auto"), 9);
+    assert.equal(computeMaxClipsForDuration(3600, "auto"), 12);
+    assert.equal(computeMaxClipsForDuration(5179, "auto"), 15);
+    assert.equal(computeMaxClipsForDuration(5400, "auto"), 15);
+    assert.equal(computeMaxClipsForDuration(7200, "auto"), 18);
+    assert.equal(computeMaxClipsForDuration(10800, "auto"), 20);
+    assert.equal(computeMaxClipsForDuration(600, "custom_prompt"), 15);
+    assert.equal(computeMaxClipsForDuration(7200, "custom_prompt"), 18);
+  });
+
+  it("keeps phrases like '10 years from now.' intact instead of hard-breaking at word 42", () => {
+    const text =
+      "And if you can live in those two mind frames if you can have like both this long term vision and this bias for short term action you do not let a day pass without doing something that is going to benefit you 10 years from now. Next sentence starts here.";
+    const words = makeWords(text.split(/(?<=\.)\s+/), 0, 0.25, 0.8);
+    const units = buildSentenceUnits(words);
+    assert.equal(units.length, 2);
+    assert.ok(units[0]!.text.endsWith("10 years from now."));
+    assert.ok(units[1]!.text.startsWith("Next sentence"));
+  });
+
+  it("ends clips after last word and strictly before next word, and shifts to a cleaner sentence end when there is no gap", () => {
+    // Build words where S0001..S0004 end with a negative/zero gap, and S0005 has a 0.5s clean pause.
+    const tokens: WordToken[] = [];
+    let t = 0;
+    const pushSentence = (text: string, gapAfter: number) => {
+      const ws = text.split(/\s+/);
+      for (let i = 0; i < ws.length; i++) {
+        const w = ws[i]!;
+        const s = Number(t.toFixed(3));
+        const e = Number((t + 0.4).toFixed(3));
+        tokens.push({ w, s, e, startMs: Math.round(s * 1000), endMs: Math.round(e * 1000), granularity: "word" });
+        t = i === ws.length - 1 ? e + gapAfter : e + 0.02;
+      }
+    };
+    pushSentence("First sentence sets up the core idea cleanly today.", 0.3);
+    pushSentence("Second sentence develops the point with concrete proof.", 0.3);
+    pushSentence("Third sentence adds a clear step everyone understands.", 0.3);
+    pushSentence("Fourth sentence runs right into the next word.", -0.04); // negative gap!
+    pushSentence("Fifth sentence finishes cleanly with a breath pause.", 0.5);
+    pushSentence("Sixth sentence starts a brand new thought afterward.", 0.3);
+
+    const units = buildSentenceUnits(tokens);
+    const map = new Map(units.map((u) => [u.id, u]));
+
+    // With preferCleanEndGap=true, S0004 (negative gap -0.04s) shifts cleanly to S0005 (0.5s gap)
+    const shifted = resolveSentenceRangeToClipTimes(map, tokens, "S0001", "S0004", {
+      minSec: 5,
+      maxSec: 60,
+      preferCleanEndGap: true,
+      sentences: units,
+    });
+    assert.ok(shifted);
+    assert.equal(shifted.shiftedEndId, true);
+    assert.equal(shifted.endId, "S0005");
+    const s5Last = tokens[units[4]!.endWordIdx]!;
+    const s6First = tokens[units[5]!.startWordIdx]!;
+    assert.ok(shifted.endSec >= s5Last.e, "endSec must include last sound of last word");
+    assert.ok(shifted.endSec < s6First.s, "endSec must end strictly before next word starts");
+
+    // Captions sliced with pinned end_word_idx must never include the next word
+    const rebased = sliceAndRebaseWordsForSegments(tokens, [
+      {
+        start_sec: shifted.startSec,
+        end_sec: shifted.endSec,
+        start_word_idx: shifted.startWordIdx,
+        end_word_idx: shifted.endWordIdx,
+      },
+    ]);
+    assert.equal(rebased[rebased.length - 1]!.w, "pause.");
+    assert.ok(!rebased.some((w) => w.w === "Sixth"));
+
+    // Without shifting, zero/negative gap must never add tail padding past lastWord.e
+    const unshifted = resolveSentenceRangeToClipTimes(map, tokens, "S0001", "S0004", {
+      minSec: 5,
+      maxSec: 60,
+      preferCleanEndGap: false,
+    });
+    assert.ok(unshifted);
+    const s4Last = tokens[units[3]!.endWordIdx]!;
+    assert.equal(unshifted.endSec, s4Last.e);
+  });
+
+  it("ranks real judge-scored late clips ahead of default-scored early fallbacks", () => {
+    const base: Omit<JudgedCandidate, "id" | "startSec" | "endSec" | "category" | "editorialScore" | "verdict" | "scoreIsDefault"> = {
+      startId: "S0001",
+      endId: "S0005",
+      startWordIdx: 0,
+      endWordIdx: 10,
+      topicIds: [],
+      title: "Clip",
+      why: "why",
+      openingQuote: "hi",
+      text: "hi",
+      sourceChunkIdx: 0,
+      hook: 3,
+      standalone: 3,
+      payoff: 3,
+      relevance: 3,
+      bestPlatform: "youtube_shorts",
+      judgeReason: "solid",
+    };
+
+    const picked = selectAutoClipsWithVariety({
+      judged: [
+        { ...base, id: "EARLY_DEF", startSec: 60, endSec: 90, category: "advice", editorialScore: 60, verdict: "keep", scoreIsDefault: true },
+        { ...base, id: "LATE_REAL", startSec: 4200, endSec: 4240, category: "advice", editorialScore: 55, verdict: "keep", scoreIsDefault: false },
+      ],
+      maxTotal: 1,
+    });
+    assert.deepEqual(
+      picked.map((c) => c.id),
+      ["LATE_REAL"],
+    );
   });
 });

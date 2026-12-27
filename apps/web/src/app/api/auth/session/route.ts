@@ -7,15 +7,32 @@ import {
 } from "@/lib/auth";
 import { getUserPlanAndCreditSummary } from "@/lib/workspace";
 
+function clearSessionCookie(response: NextResponse): NextResponse {
+  response.cookies.set({
+    name: SESSION_COOKIE_NAME,
+    value: "",
+    httpOnly: true,
+    sameSite: "lax",
+    secure: process.env.NODE_ENV === "production",
+    path: "/",
+    maxAge: 0,
+  });
+  return response;
+}
+
 export async function GET(request: Request) {
   const user = await getAuthenticatedUser(request);
   if (!user) {
-    return NextResponse.json({ user: null, planSummary: null });
+    const response = NextResponse.json(
+      { user: null, planSummary: null, authenticated: false },
+      { status: 401 },
+    );
+    return clearSessionCookie(response);
   }
   const planSummary = await getUserPlanAndCreditSummary(user.id).catch(
     () => null,
   );
-  return NextResponse.json({ user, planSummary });
+  return NextResponse.json({ user, planSummary, authenticated: true });
 }
 
 export async function POST(request: Request) {
@@ -49,29 +66,24 @@ export async function POST(request: Request) {
     });
     return response;
   } catch (err) {
-    console.error("[POST /api/auth/session]", err);
-    return NextResponse.json(
+    const code =
+      err && typeof err === "object" && "code" in err
+        ? String((err as { code?: unknown }).code)
+        : err instanceof Error
+          ? err.name
+          : "unknown";
+    console.warn(`[POST /api/auth/session] failed (${code})`);
+    const response = NextResponse.json(
       {
-        error:
-          err instanceof Error
-            ? err.message
-            : "Failed to verify Firebase session",
+        error: "Failed to verify Firebase session",
       },
       { status: 401 },
     );
+    return clearSessionCookie(response);
   }
 }
 
 export async function DELETE() {
   const response = NextResponse.json({ ok: true });
-  response.cookies.set({
-    name: SESSION_COOKIE_NAME,
-    value: "",
-    httpOnly: true,
-    sameSite: "lax",
-    secure: process.env.NODE_ENV === "production",
-    path: "/",
-    maxAge: 0,
-  });
-  return response;
+  return clearSessionCookie(response);
 }
