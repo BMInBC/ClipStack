@@ -3,8 +3,9 @@ import {
   isLegacyYoutubeImportEnabled,
   youtubeImportSchema,
 } from "@clipstack/shared";
+import { newId, nowIso } from "@clipstack/shared/firestore";
 import { requireAuthenticatedUser } from "@/lib/auth";
-import { pool } from "@/lib/db";
+import { COLLECTIONS, db } from "@/lib/db";
 import { addMediaFastJob } from "@/lib/redis";
 import {
   getUserPlanAndCreditSummary,
@@ -79,31 +80,54 @@ export async function POST(request: Request) {
     }
 
     const initialTitle = title?.trim() || "YouTube Video Import";
-    const projectRes = await pool.query<{ id: string }>(
-      `INSERT INTO projects (user_id, team_id, title, lens, custom_prompt, status, source_r2_key)
-       VALUES ($1, $2, $3, $4, $5, 'ingesting', '')
-       RETURNING id`,
-      [user.id, summary.team?.id ?? null, initialTitle, lens, customPrompt ?? null],
-    );
-
-    const projectId = projectRes.rows[0]!.id;
+    const projectId = newId();
+    const ts = nowIso();
+    await db.collection(COLLECTIONS.projects).doc(projectId).set({
+      id: projectId,
+      user_id: user.id,
+      team_id: summary.team?.id ?? null,
+      title: initialTitle,
+      source_type: "legacy_youtube",
+      source_url: url,
+      lens,
+      custom_prompt: customPrompt ?? null,
+      status: "ingesting",
+      source_r2_key: "",
+      proxy_r2_key: null,
+      audio_r2_key: null,
+      face_track_r2_key: null,
+      edit_timeline_r2_key: null,
+      duration_sec: null,
+      fps: 30,
+      width: null,
+      height: null,
+      error_message: null,
+      analysis_credits_charged: 0,
+      analysis_charged_at: null,
+      media_purged_at: null,
+      progress_percent: null,
+      progress_label: null,
+      pipeline_run_id: null,
+      stage_started_at: null,
+      clip_count: 0,
+      updated_at: ts,
+      created_at: ts,
+    });
 
     try {
       await addMediaFastJob("youtube_import", { projectId, url });
     } catch (queueErr) {
-      await pool
-        .query(
-          `UPDATE projects
-           SET status = 'failed', error_message = $1, updated_at = NOW()
-           WHERE id = $2`,
-          [
-            (queueErr instanceof Error
-              ? queueErr.message
-              : "Could not queue import"
-            ).slice(0, 1000),
-            projectId,
-          ],
-        )
+      await db
+        .collection(COLLECTIONS.projects)
+        .doc(projectId)
+        .update({
+          status: "failed",
+          error_message: (queueErr instanceof Error
+            ? queueErr.message
+            : "Could not queue import"
+          ).slice(0, 1000),
+          updated_at: nowIso(),
+        })
         .catch(() => {});
       throw queueErr;
     }

@@ -1,8 +1,9 @@
 import { NextResponse } from "next/server";
 import { assetUpdateSchema } from "@clipstack/shared";
+import { nowIso } from "@clipstack/shared/firestore";
 import { evaluateAssetEditPermission } from "@/lib/asset-permissions";
 import { requireAuthenticatedUser } from "@/lib/auth";
-import { pool } from "@/lib/db";
+import { COLLECTIONS, db } from "@/lib/db";
 import { resolveProjectAccess } from "@/lib/workspace";
 
 export async function PATCH(
@@ -24,19 +25,20 @@ export async function PATCH(
       );
     }
 
-    const lookup = await pool.query<{ id: string; project_id: string }>(
-      "SELECT id, project_id FROM written_assets WHERE id = $1",
-      [id],
-    );
-    const existing = lookup.rows[0];
-    if (!existing) {
+    const assetRef = db.collection(COLLECTIONS.writtenAssets).doc(id);
+    const snap = await assetRef.get();
+    if (!snap.exists) {
       return NextResponse.json(
         { error: "Written asset not found" },
         { status: 404 },
       );
     }
+    const existing = snap.data() as Record<string, unknown>;
 
-    const access = await resolveProjectAccess(auth.user.id, existing.project_id);
+    const access = await resolveProjectAccess(
+      auth.user.id,
+      String(existing.project_id ?? ""),
+    );
     const decision = evaluateAssetEditPermission(access);
     if (!decision.allowed) {
       return NextResponse.json(
@@ -45,23 +47,22 @@ export async function PATCH(
       );
     }
 
-    const res = await pool.query(
-      `UPDATE written_assets
-       SET content_md = $1, updated_at = NOW()
-       WHERE id = $2
-       RETURNING id, project_id, clip_id, platform, content_md, updated_at`,
-      [parsed.data.content_md, id],
-    );
+    const updatedAt = nowIso();
+    await assetRef.update({
+      content_md: parsed.data.content_md,
+      updated_at: updatedAt,
+    });
 
-    const asset = res.rows[0];
-    if (!asset) {
-      return NextResponse.json(
-        { error: "Written asset not found" },
-        { status: 404 },
-      );
-    }
-
-    return NextResponse.json({ asset });
+    return NextResponse.json({
+      asset: {
+        id: snap.id,
+        project_id: existing.project_id,
+        clip_id: existing.clip_id ?? null,
+        platform: existing.platform,
+        content_md: parsed.data.content_md,
+        updated_at: updatedAt,
+      },
+    });
   } catch (err) {
     console.error("[PATCH /api/assets/[id]]", err);
     return NextResponse.json(

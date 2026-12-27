@@ -9,7 +9,9 @@ import {
   type RemixJobPayload,
   type WordToken,
 } from "@clipstack/shared";
-import { pool } from "../db.js";
+import { COLLECTIONS } from "@clipstack/shared/firestore";
+import { getJsonFromS3 } from "@clipstack/shared/storage";
+import { db } from "../db.js";
 import { requirePositiveDurationSec } from "../credits.js";
 import { publishProjectEvent } from "../redis.js";
 import {
@@ -52,32 +54,30 @@ export async function processRemixJob(
   const { projectId, prompt, mode, replaceExisting = false } = payload;
 
   try {
-    const projectRes = await pool.query<{
-      id: string;
-      title: string;
-      duration_sec: string | null;
-    }>(
-      `SELECT id, title, duration_sec
-       FROM projects
-       WHERE id = $1`,
-      [projectId],
-    );
-
-    const project = projectRes.rows[0];
-    if (!project) {
+    const projectSnap = await db.collection(COLLECTIONS.projects).doc(projectId).get();
+    if (!projectSnap.exists) {
       throw new Error(`Project not found: ${projectId}`);
     }
+    const pData = projectSnap.data() as Record<string, unknown>;
+    const project = {
+      id: projectSnap.id,
+      title: String(pData.title ?? ""),
+      duration_sec:
+        pData.duration_sec !== null && pData.duration_sec !== undefined
+          ? String(pData.duration_sec)
+          : null,
+    };
 
-    const transcriptRes = await pool.query<{ words: WordToken[] }>(
-      "SELECT words FROM transcripts WHERE project_id = $1",
-      [projectId],
-    );
-    const transcript = transcriptRes.rows[0];
-    if (!transcript || !Array.isArray(transcript.words) || transcript.words.length === 0) {
+    const transcriptSnap = await db
+      .collection(COLLECTIONS.transcripts)
+      .doc(projectId)
+      .get();
+    const wordsKey = transcriptSnap.data()?.words_r2_key as string | undefined;
+    const blob = await getJsonFromS3<{ words?: WordToken[] }>(wordsKey);
+    const words = Array.isArray(blob?.words) ? blob.words : [];
+    if (!transcriptSnap.exists || words.length === 0) {
       throw new Error(`Transcript words not available for project ${projectId}`);
     }
-
-    const words = transcript.words;
     const durationSec = requirePositiveDurationSec(
       project.duration_sec,
       `project ${projectId}`,

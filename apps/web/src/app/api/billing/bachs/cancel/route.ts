@@ -1,8 +1,8 @@
 import { NextResponse } from "next/server";
+import { normalizeDocId, nowIso } from "@clipstack/shared/firestore";
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { cancelBachsSubscription } from "@/lib/bachs";
-import { pool } from "@/lib/db";
-import { ensureAppSchema } from "@/lib/schema";
+import { COLLECTIONS, db } from "@/lib/db";
 
 export async function POST(request: Request) {
   try {
@@ -10,47 +10,38 @@ export async function POST(request: Request) {
     if (auth.response) return auth.response;
     const user = auth.user;
 
-    await ensureAppSchema();
-    const res = await pool.query<{
-      bachs_subscription_id: string | null;
-      subscription_status: string;
-    }>(
-      `SELECT bachs_subscription_id, subscription_status
-       FROM users
-       WHERE id = $1
-       LIMIT 1`,
-      [user.id],
-    );
-
-    const row = res.rows[0];
-    if (!row?.bachs_subscription_id) {
+    const userRef = db.collection(COLLECTIONS.users).doc(user.id);
+    const snap = await userRef.get();
+    const subId = snap.data()?.bachs_subscription_id as string | undefined;
+    if (!subId) {
       return NextResponse.json(
         { error: "No active Bachs subscription found for this account." },
         { status: 400 },
       );
     }
 
-    await cancelBachsSubscription(row.bachs_subscription_id, true);
+    await cancelBachsSubscription(subId, true);
+    await userRef.update({ subscription_status: "non_renewing" });
 
-    await pool.query(
-      `UPDATE users
-       SET subscription_status = 'non_renewing'
-       WHERE id = $1`,
-      [user.id],
-    );
-
-    await pool.query(
-      `INSERT INTO billing_events (
-         provider, event_key, event_type, user_id, plan_tier, subscription_code, raw_payload
-       ) VALUES ('bachs', $1, 'subscription.cancel_requested', $2, $3, $4, '{}'::jsonb)
-       ON CONFLICT (event_key) DO NOTHING`,
-      [
-        `bachs:cancel:${row.bachs_subscription_id}:${Date.now()}`,
-        user.id,
-        user.plan_tier,
-        row.bachs_subscription_id,
-      ],
-    );
+    const eventKey = `bachs:cancel:${subId}:${Date.now()}`;
+    const docId = normalizeDocId(eventKey);
+    await db
+      .collection(COLLECTIONS.billingEvents)
+      .doc(docId)
+      .set({
+        id: docId,
+        provider: "bachs",
+        event_key: eventKey,
+        event_type: "subscription.cancel_requested",
+        user_id: user.id,
+        plan_tier: user.plan_tier,
+        amount_kobo: null,
+        currency: "USD",
+        reference: null,
+        subscription_code: subId,
+        raw_payload: {},
+        created_at: nowIso(),
+      });
 
     return NextResponse.json({
       ok: true,

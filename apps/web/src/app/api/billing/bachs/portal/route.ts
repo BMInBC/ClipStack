@@ -1,8 +1,7 @@
 import { NextResponse } from "next/server";
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { createBachsPortalSession } from "@/lib/bachs";
-import { pool } from "@/lib/db";
-import { ensureAppSchema } from "@/lib/schema";
+import { COLLECTIONS, db } from "@/lib/db";
 
 export async function POST(request: Request) {
   try {
@@ -10,13 +9,8 @@ export async function POST(request: Request) {
     if (auth.response) return auth.response;
     const user = auth.user;
 
-    await ensureAppSchema();
-    const res = await pool.query<{ bachs_customer_id: string | null }>(
-      `SELECT bachs_customer_id FROM users WHERE id = $1 LIMIT 1`,
-      [user.id],
-    );
-
-    const customerId = res.rows[0]?.bachs_customer_id;
+    const snap = await db.collection(COLLECTIONS.users).doc(user.id).get();
+    const customerId = snap.data()?.bachs_customer_id as string | undefined;
     if (!customerId) {
       return NextResponse.json(
         { error: "No Bachs billing account found yet. Subscribe to a plan first." },

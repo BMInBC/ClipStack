@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { teamMemberUpdateSchema } from "@clipstack/shared";
 import { requireAuthenticatedUser } from "@/lib/auth";
-import { pool } from "@/lib/db";
+import { COLLECTIONS, db } from "@/lib/db";
 import { getUserPlanAndCreditSummary } from "@/lib/workspace";
 
 export async function PATCH(
@@ -30,33 +30,25 @@ export async function PATCH(
       );
     }
 
-    const setClauses: string[] = [];
-    const values: unknown[] = [];
-
-    if (parsed.data.role !== undefined) {
-      values.push(parsed.data.role);
-      setClauses.push(`role = $${values.length}`);
-    }
+    const patch: Record<string, unknown> = {};
+    if (parsed.data.role !== undefined) patch.role = parsed.data.role;
     if (parsed.data.monthly_credit_cap !== undefined) {
-      values.push(parsed.data.monthly_credit_cap);
-      setClauses.push(`monthly_credit_cap = $${values.length}`);
+      patch.monthly_credit_cap = parsed.data.monthly_credit_cap;
     }
 
-    if (setClauses.length === 0) {
+    if (Object.keys(patch).length === 0) {
       return NextResponse.json(
         { error: "No valid fields to update" },
         { status: 400 },
       );
     }
 
-    const targetRes = await pool.query<{ user_id: string; role: string }>(
-      "SELECT user_id, role FROM team_members WHERE id = $1 AND team_id = $2",
-      [memberId, summary.team.id],
-    );
-    const target = targetRes.rows[0];
-    if (!target) {
+    const ref = db.collection(COLLECTIONS.teamMembers).doc(memberId);
+    const snap = await ref.get();
+    if (!snap.exists || snap.data()?.team_id !== summary.team.id) {
       return NextResponse.json({ error: "Member not found" }, { status: 404 });
     }
+    const target = snap.data() as Record<string, unknown>;
     if (
       parsed.data.role !== undefined &&
       target.user_id === summary.team.owner_user_id
@@ -67,20 +59,18 @@ export async function PATCH(
       );
     }
 
-    values.push(memberId, summary.team.id);
-    const res = await pool.query(
-      `UPDATE team_members
-       SET ${setClauses.join(", ")}
-       WHERE id = $${values.length - 1} AND team_id = $${values.length}
-       RETURNING id, user_id, role, monthly_credit_cap`,
-      values,
-    );
-
-    if (!res.rows[0]) {
-      return NextResponse.json({ error: "Member not found" }, { status: 404 });
-    }
-
-    return NextResponse.json({ member: res.rows[0] });
+    await ref.update(patch);
+    return NextResponse.json({
+      member: {
+        id: snap.id,
+        user_id: target.user_id,
+        role: patch.role ?? target.role,
+        monthly_credit_cap:
+          "monthly_credit_cap" in patch
+            ? patch.monthly_credit_cap
+            : target.monthly_credit_cap ?? null,
+      },
+    });
   } catch (err) {
     console.error("[PATCH /api/team/members/[memberId]]", err);
     return NextResponse.json(
@@ -107,22 +97,19 @@ export async function DELETE(
     }
 
     const { memberId } = await context.params;
-    const targetRes = await pool.query<{ user_id: string; role: string }>(
-      "SELECT user_id, role FROM team_members WHERE id = $1 AND team_id = $2",
-      [memberId, summary.team.id],
-    );
-    const target = targetRes.rows[0];
-    if (!target) {
+    const ref = db.collection(COLLECTIONS.teamMembers).doc(memberId);
+    const snap = await ref.get();
+    if (!snap.exists || snap.data()?.team_id !== summary.team.id) {
       return NextResponse.json({ error: "Member not found" }, { status: 404 });
     }
-    if (target.user_id === summary.team.owner_user_id) {
+    if (snap.data()?.user_id === summary.team.owner_user_id) {
       return NextResponse.json(
         { error: "The team owner cannot be removed." },
         { status: 400 },
       );
     }
 
-    await pool.query("DELETE FROM team_members WHERE id = $1", [memberId]);
+    await ref.delete();
     return NextResponse.json({ removedId: memberId });
   } catch (err) {
     console.error("[DELETE /api/team/members/[memberId]]", err);

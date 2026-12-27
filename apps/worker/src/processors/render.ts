@@ -29,9 +29,14 @@ import {
   resolveEffectivePlanTier,
   type WordToken,
 } from "@clipstack/shared";
-import { downloadObjectToFile, uploadFileToS3 } from "@clipstack/shared/storage";
+import { COLLECTIONS } from "@clipstack/shared/firestore";
+import {
+  downloadObjectToFile,
+  getJsonFromS3,
+  uploadFileToS3,
+} from "@clipstack/shared/storage";
 import { resolveAudioAwareSegments } from "../audio-boundaries.js";
-import { ensureWorkerSchema, pool } from "../db.js";
+import { db } from "../db.js";
 import {
   buildDynamicCropAxisExpr,
   buildDynamicCropXExpr,
@@ -430,71 +435,66 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
   const workDir = path.join(os.tmpdir(), "jobs", `render-${clipId}`);
 
   try {
-    await ensureWorkerSchema();
-
-    const rowRes = await pool.query<{
-      clip_id: string;
-      start_sec: string;
-      end_sec: string;
-      segments: ClipSegment[] | null;
-      layout_mode: LayoutMode;
-      crop_config: CropConfig | null;
-      caption_preset: string;
-      edit_data: Partial<ClipEditData> | null;
-      source_r2_key: string | null;
-      width: number | null;
-      height: number | null;
-      team_id: string | null;
-      timeline_clip: EditTimeline["clips"][number] | null;
-      timeline_duration_ms: number | null;
-      user_brand_kit: Partial<BrandKit> | null;
-      team_brand_kit: Partial<BrandKit> | null;
-      billing_plan_tier: string;
-      billing_owner_email: string;
-      words: WordToken[] | null;
-    }>(
-      `SELECT c.id AS clip_id,
-              c.start_sec,
-              c.end_sec,
-              c.segments,
-              c.layout_mode,
-              c.crop_config,
-              c.caption_preset,
-              c.edit_data,
-              p.source_r2_key,
-              p.width,
-              p.height,
-              p.team_id,
-              (
-                SELECT elem
-                FROM jsonb_array_elements(COALESCE(p.edit_timeline->'clips', '[]'::jsonb)) AS elem
-                WHERE elem->>'id' = c.id::text
-                LIMIT 1
-              ) AS timeline_clip,
-              CASE
-                WHEN (p.edit_timeline->'source'->>'duration_ms') ~ '^[0-9]+(\\.[0-9]+)?$'
-                  THEN (p.edit_timeline->'source'->>'duration_ms')::numeric
-                ELSE NULL
-              END AS timeline_duration_ms,
-              u.brand_kit AS user_brand_kit,
-              t_team.brand_kit AS team_brand_kit,
-              COALESCE(t_owner.plan_tier, u.plan_tier) AS billing_plan_tier,
-              COALESCE(t_owner.email, u.email) AS billing_owner_email,
-              t.words
-       FROM clips c
-       JOIN projects p ON p.id = c.project_id
-       JOIN users u ON u.id = p.user_id
-       LEFT JOIN teams t_team ON t_team.id = p.team_id
-       LEFT JOIN users t_owner ON t_owner.id = t_team.owner_user_id
-       LEFT JOIN transcripts t ON t.project_id = p.id
-       WHERE c.id = $1 AND p.id = $2`,
-      [clipId, projectId],
-    );
-
-    const row = rowRes.rows[0];
-    if (!row) {
+    const clipSnap = await db.collection(COLLECTIONS.clips).doc(clipId).get();
+    const projectSnap = await db.collection(COLLECTIONS.projects).doc(projectId).get();
+    if (!clipSnap.exists || !projectSnap.exists) {
       throw new Error(`Clip ${clipId} not found for project ${projectId}`);
     }
+    const cData = clipSnap.data() as Record<string, unknown>;
+    const pData = projectSnap.data() as Record<string, unknown>;
+    if (String(cData.project_id ?? "") !== projectId) {
+      throw new Error(`Clip ${clipId} does not belong to project ${projectId}`);
+    }
+
+    const userId = String(pData.user_id ?? "");
+    const teamId = typeof pData.team_id === "string" && pData.team_id ? pData.team_id : null;
+
+    const [userSnap, teamSnap, transcriptSnap, timelineBlob] = await Promise.all([
+      db.collection(COLLECTIONS.users).doc(userId).get(),
+      teamId ? db.collection(COLLECTIONS.teams).doc(teamId).get() : Promise.resolve(null),
+      db.collection(COLLECTIONS.transcripts).doc(projectId).get(),
+      payload.timelineClip
+        ? Promise.resolve(null)
+        : getJsonFromS3<EditTimeline>(pData.edit_timeline_r2_key as string | undefined),
+    ]);
+
+    const uData = (userSnap.data() ?? {}) as Record<string, unknown>;
+    const tData = (teamSnap?.data() ?? {}) as Record<string, unknown>;
+    const teamOwnerSnap =
+      teamId && typeof tData.owner_user_id === "string" && tData.owner_user_id
+        ? await db.collection(COLLECTIONS.users).doc(tData.owner_user_id).get()
+        : null;
+    const billingOwner = (teamOwnerSnap?.data() ?? uData) as Record<string, unknown>;
+
+    const wordsKey = transcriptSnap.data()?.words_r2_key as string | undefined;
+    const transcriptBlob = await getJsonFromS3<{ words?: WordToken[] }>(wordsKey);
+
+    const row = {
+      clip_id: clipSnap.id,
+      start_sec: String(cData.start_sec ?? "0"),
+      end_sec: String(cData.end_sec ?? "0"),
+      segments: (Array.isArray(cData.segments) ? cData.segments : null) as ClipSegment[] | null,
+      layout_mode: (cData.layout_mode as LayoutMode) || "crop_9_16",
+      crop_config: (cData.crop_config as CropConfig | null) ?? null,
+      caption_preset: String(cData.caption_preset ?? "karaoke_lime"),
+      edit_data: (cData.edit_data as Partial<ClipEditData> | null) ?? null,
+      source_r2_key: typeof pData.source_r2_key === "string" ? pData.source_r2_key : null,
+      width: pData.width !== null && pData.width !== undefined ? Number(pData.width) : null,
+      height: pData.height !== null && pData.height !== undefined ? Number(pData.height) : null,
+      team_id: teamId,
+      timeline_clip:
+        timelineBlob?.clips?.find((c) => c.id === clipId) ?? null,
+      timeline_duration_ms:
+        typeof timelineBlob?.source?.duration_ms === "number"
+          ? timelineBlob.source.duration_ms
+          : null,
+      user_brand_kit: (uData.brand_kit as Partial<BrandKit> | null) ?? null,
+      team_brand_kit: (tData.brand_kit as Partial<BrandKit> | null) ?? null,
+      billing_plan_tier: String(billingOwner.plan_tier ?? "free"),
+      billing_owner_email: String(billingOwner.email ?? ""),
+      words: Array.isArray(transcriptBlob?.words) ? transcriptBlob.words : null,
+    };
+
     if (!row.source_r2_key) {
       throw new Error(
         "Original source video expired and was deleted after the free-tier retention period.",
@@ -576,9 +576,9 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
     const xOffsetRatio = Math.min(1, Math.max(0, cropBox.x));
     const yOffsetRatio = Math.min(1, Math.max(0, cropBox.y));
 
-    await pool.query("UPDATE clips SET status = 'rendering' WHERE id = $1", [
-      clipId,
-    ]);
+    await db.collection(COLLECTIONS.clips).doc(clipId).update({
+      status: "rendering",
+    });
     await publishProjectEvent({
       type: "clip.progress",
       projectId,
@@ -817,14 +817,11 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
       uploadFileToS3(srtKey, srtPath, "application/x-subrip"),
     ]);
 
-    await pool.query(
-      `UPDATE clips
-       SET status = 'completed',
-           output_r2_key = $1,
-           srt_r2_key = $2
-       WHERE id = $3`,
-      [outputKey, srtKey, clipId],
-    );
+    await db.collection(COLLECTIONS.clips).doc(clipId).update({
+      status: "completed",
+      output_r2_key: outputKey,
+      srt_r2_key: srtKey,
+    });
 
     await publishProjectEvent({
       type: "clip.progress",
@@ -836,9 +833,11 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    await pool.query("UPDATE clips SET status = 'failed' WHERE id = $1", [
-      clipId,
-    ]);
+    await db
+      .collection(COLLECTIONS.clips)
+      .doc(clipId)
+      .update({ status: "failed" })
+      .catch(() => {});
     await publishProjectEvent({
       type: "clip.progress",
       projectId,

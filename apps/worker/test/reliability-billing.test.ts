@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { beforeEach, describe, it } from "node:test";
 import type Groq from "groq-sdk";
 import type { WordToken } from "@clipstack/shared";
-import { pool } from "../src/db.js";
+import { COLLECTIONS, creditCounterKey } from "@clipstack/shared/firestore";
+import { transcriptBlobKey } from "@clipstack/shared/storage";
+import { installInMemoryFirestore } from "./mock-firestore.js";
 import {
   checkAndChargeProjectAnalysisCredits,
   InsufficientCreditsError,
@@ -93,267 +95,52 @@ interface FakeDbState {
 }
 
 function installFakePool(state: FakeDbState) {
-  const getProject = (id: string) =>
-    state.project.id === id ? state.project : state.extraProjects?.[id];
+  const fs = installInMemoryFirestore();
+  fs.seedDoc(COLLECTIONS.users, state.user.id, { ...state.user });
+  fs.seedDoc(COLLECTIONS.projects, state.project.id, {
+    ...state.project,
+    duration_sec:
+      state.project.duration_sec !== null ? Number(state.project.duration_sec) : null,
+    clip_count: state.clips.filter((c) => c.project_id === state.project.id).length,
+  });
+  for (const [id, proj] of Object.entries(state.extraProjects ?? {})) {
+    fs.seedDoc(COLLECTIONS.projects, id, {
+      ...proj,
+      duration_sec: proj.duration_sec !== null ? Number(proj.duration_sec) : null,
+      clip_count: state.clips.filter((c) => c.project_id === id).length,
+    });
+  }
+  for (const c of state.clips) {
+    fs.seedDoc(COLLECTIONS.clips, c.id, { ...c });
+  }
+  state.ledger.forEach((l, i) => {
+    fs.seedDoc(COLLECTIONS.creditLedger, `seed-l-${i}`, {
+      ...l,
+      created_at: l.created_at instanceof Date ? l.created_at.toISOString() : String(l.created_at),
+    });
+  });
+  if (state.failInsertOnIndex !== undefined) {
+    fs.failOnSet?.(COLLECTIONS.clips, state.failInsertOnIndex);
+  }
 
-  const execQuery = async (
-    sql: string,
-    params: unknown[] = [],
-  ): Promise<{ rows: unknown[]; rowCount: number }> => {
-    const norm = sql.replace(/\s+/g, " ").trim();
-    state.queryLog.push(norm);
-
-    if (
-      norm === "BEGIN" ||
-      norm === "COMMIT" ||
-      norm === "ROLLBACK" ||
-      norm.startsWith("DO $$") ||
-      norm.startsWith("ALTER TABLE") ||
-      norm.startsWith("CREATE TABLE") ||
-      norm.startsWith("CREATE INDEX")
-    ) {
-      return { rows: [], rowCount: 0 };
-    }
-
-    if (norm.includes("pg_advisory_xact_lock")) {
-      state.advisoryLocks.push(String(params[0] ?? ""));
-      return { rows: [{ pg_advisory_xact_lock: "" }], rowCount: 1 };
-    }
-
-    if (
-      norm.includes("FROM projects") &&
-      (norm.includes("WHERE id = $1") || norm.includes("WHERE p.id = $1"))
-    ) {
-      const id = String(params[0]);
-      const proj = getProject(id);
-      if (!proj) return { rows: [], rowCount: 0 };
-      return {
-        rows: [
-          {
-            ...proj,
-            project_id: proj.id,
-            billing_plan_tier: state.user.plan_tier,
-            billing_extra_seats: state.user.extra_seats,
-            billing_owner_email: state.user.email,
-            member_monthly_cap: null,
-          },
-        ],
-        rowCount: 1,
-      };
-    }
-
-    if (norm.includes("FROM users p_owner")) {
-      return {
-        rows: [
-          {
-            billing_plan_tier: state.user.plan_tier,
-            billing_extra_seats: state.user.extra_seats,
-            billing_owner_email: state.user.email,
-            member_monthly_cap: null,
-          },
-        ],
-        rowCount: 1,
-      };
-    }
-
-    if (norm.includes("FROM credit_ledger") && norm.includes("SUM(CASE WHEN amount < 0 OR reason = 'analysis_refund'")) {
-      const periodKey = String(params[params.length - 1]);
-      const matching = state.ledger.filter(
-        (l) => l.period_key === periodKey && l.user_id === String(params[0]),
-      );
-      const sum = matching.reduce((acc, row) => {
-        if (row.amount < 0 || row.reason === "analysis_refund") {
-          return acc - row.amount;
-        }
-        return acc;
-      }, 0);
-      return { rows: [{ used: String(sum) }], rowCount: 1 };
-    }
-
-    if (norm.includes("FROM credit_ledger") && norm.includes("reason = 'project_analysis'")) {
-      const pid = String(params[0]);
-      const rows = state.ledger
-        .filter((l) => l.project_id === pid && l.reason === "project_analysis" && l.amount < 0)
-        .sort((a, b) => b.created_at.getTime() - a.created_at.getTime());
-      return { rows: rows.slice(0, 1), rowCount: rows.length > 0 ? 1 : 0 };
-    }
-
-    if (norm.startsWith("INSERT INTO credit_ledger")) {
-      const isRefund = norm.includes("'analysis_refund'");
-      state.ledger.push({
-        user_id: String(params[0]),
-        team_id: params[1] ? String(params[1]) : null,
-        project_id: params[2] ? String(params[2]) : null,
-        amount: Number(params[3]),
-        reason: isRefund ? "analysis_refund" : "project_analysis",
-        period_key: String(params[4]),
-        created_at: new Date(),
+  const sync = () => {
+    const p = fs.getDoc(COLLECTIONS.projects, state.project.id);
+    if (p) {
+      Object.assign(state.project, {
+        ...p,
+        duration_sec:
+          p.duration_sec !== null && p.duration_sec !== undefined
+            ? String(p.duration_sec)
+            : null,
       });
-      return { rows: [], rowCount: 1 };
     }
-
-    if (norm.startsWith("UPDATE projects SET analysis_credits_charged = $1")) {
-      const proj = getProject(String(params[1]));
-      if (proj) {
-        proj.analysis_credits_charged = Number(params[0]);
-        proj.analysis_charged_at = new Date().toISOString();
-      }
-      return { rows: [], rowCount: proj ? 1 : 0 };
-    }
-
-    if (norm.startsWith("UPDATE projects SET analysis_credits_charged = 0")) {
-      const proj = getProject(String(params[0]));
-      if (proj) {
-        proj.analysis_credits_charged = 0;
-        proj.analysis_charged_at = null;
-      }
-      return { rows: [], rowCount: proj ? 1 : 0 };
-    }
-
-    if (norm.startsWith("UPDATE projects SET status = 'ready'")) {
-      const proj = getProject(String(params[1]));
-      if (proj) {
-        proj.status = "ready";
-        proj.error_message = null;
-        proj.progress_label = String(params[0] ?? "");
-      }
-      return { rows: [], rowCount: proj ? 1 : 0 };
-    }
-
-    if (norm.startsWith("UPDATE projects SET status = 'failed'")) {
-      const proj = getProject(String(params[1]));
-      if (proj) {
-        proj.status = "failed";
-        proj.error_message = String(params[0] ?? "");
-      }
-      return { rows: [], rowCount: proj ? 1 : 0 };
-    }
-
-    if (norm.startsWith("UPDATE users SET monthly_sec_used = monthly_sec_used + $1")) {
-      state.user.monthly_sec_used += Number(params[0]);
-      return { rows: [], rowCount: 1 };
-    }
-
-    if (norm.startsWith("UPDATE users SET monthly_sec_used = GREATEST(0, monthly_sec_used - $1)")) {
-      state.user.monthly_sec_used = Math.max(0, state.user.monthly_sec_used - Number(params[0]));
-      return { rows: [], rowCount: 1 };
-    }
-
-    if (norm.includes("SELECT 1 AS exists FROM clips WHERE project_id = $1")) {
-      const exists = state.clips.some((c) => c.project_id === String(params[0]));
-      return { rows: exists ? [{ exists: 1 }] : [], rowCount: exists ? 1 : 0 };
-    }
-
-    if (norm.startsWith("DELETE FROM written_assets")) {
-      state.writtenAssetsCount = 0;
-      return { rows: [], rowCount: 1 };
-    }
-
-    if (norm.startsWith("DELETE FROM clips WHERE project_id = $1 AND status = 'draft'")) {
-      const pid = String(params[0]);
-      const before = state.clips.length;
-      state.clips = state.clips.filter((c) => !(c.project_id === pid && c.status === "draft"));
-      return { rows: [], rowCount: before - state.clips.length };
-    }
-
-    if (norm.startsWith("INSERT INTO clips")) {
-      const insertIdx = state.clips.filter((c) => c.id.startsWith("new-")).length;
-      if (state.failInsertOnIndex !== undefined && insertIdx === state.failInsertOnIndex) {
-        throw new Error("Simulated clip insert failure");
-      }
-      state.clips.push({
-        id: `new-${insertIdx}`,
-        project_id: String(params[0]),
-        title: String(params[1]),
-        status: "draft",
-        start_sec: Number(params[3]),
-        end_sec: Number(params[4]),
-      });
-      return { rows: [], rowCount: 1 };
-    }
-
-    return { rows: [], rowCount: 0 };
+    const u = fs.getDoc(COLLECTIONS.users, state.user.id);
+    if (u) Object.assign(state.user, u);
+    state.clips = fs.listDocs(COLLECTIONS.clips) as unknown as FakeDbState["clips"];
+    state.ledger = fs.listDocs(COLLECTIONS.creditLedger) as unknown as FakeDbState["ledger"];
   };
 
-  (pool as unknown as { query: typeof execQuery }).query = execQuery;
-
-  (pool as unknown as { connect: () => Promise<unknown> }).connect = async () => {
-    let releaseLock!: () => void;
-    let snapshot: {
-      project: typeof state.project;
-      extraProjects: Record<string, FakeDbState["project"]> | undefined;
-      user: typeof state.user;
-      ledger: typeof state.ledger;
-      clips: typeof state.clips;
-    } | null = null;
-    let inTx = false;
-
-    const acquireTx = async () => {
-      const prev = state.txChain;
-      let nextResolve!: () => void;
-      state.txChain = new Promise<void>((r) => {
-        nextResolve = r;
-      });
-      await prev;
-      releaseLock = nextResolve;
-    };
-
-    const cloneExtras = (extras?: Record<string, FakeDbState["project"]>) =>
-      extras
-        ? Object.fromEntries(
-            Object.entries(extras).map(([k, v]) => [k, { ...v }]),
-          )
-        : undefined;
-
-    return {
-      query: async (sql: string, params: unknown[] = []) => {
-        const norm = sql.replace(/\s+/g, " ").trim();
-        if (norm === "BEGIN") {
-          await acquireTx();
-          inTx = true;
-          snapshot = {
-            project: { ...state.project },
-            extraProjects: cloneExtras(state.extraProjects),
-            user: { ...state.user },
-            ledger: state.ledger.map((r) => ({ ...r })),
-            clips: state.clips.map((c) => ({ ...c })),
-          };
-          return { rows: [], rowCount: 0 };
-        }
-        if (norm === "COMMIT") {
-          inTx = false;
-          snapshot = null;
-          releaseLock?.();
-          return { rows: [], rowCount: 0 };
-        }
-        if (norm === "ROLLBACK") {
-          if (inTx && snapshot) {
-            state.project = snapshot.project;
-            state.extraProjects = snapshot.extraProjects;
-            state.user = snapshot.user;
-            state.ledger = snapshot.ledger;
-            state.clips = snapshot.clips;
-          }
-          inTx = false;
-          snapshot = null;
-          releaseLock?.();
-          return { rows: [], rowCount: 0 };
-        }
-        return execQuery(sql, params);
-      },
-      release: () => {
-        if (inTx && snapshot) {
-          state.project = snapshot.project;
-          state.extraProjects = snapshot.extraProjects;
-          state.user = snapshot.user;
-          state.ledger = snapshot.ledger;
-          state.clips = snapshot.clips;
-          inTx = false;
-          releaseLock?.();
-        }
-      },
-    };
-  };
+  return { fs, sync };
 }
 
 function makeBaseState(overrides?: Partial<FakeDbState>): FakeDbState {
@@ -725,15 +512,10 @@ describe("Clipping Reliability & Billing Fixes", () => {
     const blockB = Array.from({ length: 8 }, (_, i) => `Idea two sentence ${i + 1} gives another clear perspective.`);
     const words = makeWords([...blockA, ...blockB], 0, 0.35, 0.3);
     state.project.duration_sec = String(Math.ceil(words[words.length - 1]!.e));
-    installFakePool(state);
-
-    const origQuery = pool.query.bind(pool) as (sql: string, params?: unknown[]) => Promise<unknown>;
-    (pool as unknown as { query: typeof origQuery }).query = async (sql, params) => {
-      if (sql.includes("FROM transcripts WHERE project_id")) {
-        return { rows: [{ words }], rowCount: 1 };
-      }
-      return origQuery(sql, params);
-    };
+    const { fs, sync } = installFakePool(state);
+    const tKey = transcriptBlobKey("proj-1");
+    fs.setBlob(tKey, { full_text: "", words });
+    fs.seedDoc(COLLECTIONS.transcripts, "proj-1", { project_id: "proj-1", words_r2_key: tKey, word_count: words.length });
 
     const prevMock = process.env.DEV_MOCK_AI;
     process.env.DEV_MOCK_AI = "false";
@@ -777,6 +559,7 @@ describe("Clipping Reliability & Billing Fixes", () => {
           ),
         (err: Error) => err.message === "couldn't build a remix from this video",
       );
+      sync();
       assert.equal(state.clips.length, 0);
     } finally {
       if (prevMock !== undefined) process.env.DEV_MOCK_AI = prevMock;
@@ -868,10 +651,11 @@ describe("Clipping Reliability & Billing Fixes", () => {
       ],
       failInsertOnIndex: 1,
     });
-    installFakePool(state);
+    const { sync } = installFakePool(state);
 
     // Empty replacements must NOT delete existing drafts
     const insertedEmpty = await replaceDraftClipsTransactionally("proj-1", []);
+    sync();
     assert.equal(insertedEmpty, 0);
     assert.equal(state.clips.length, 2);
 
@@ -884,6 +668,7 @@ describe("Clipping Reliability & Billing Fixes", () => {
         ]),
       /Simulated clip insert failure/,
     );
+    sync();
     assert.deepEqual(
       state.clips.map((c) => c.id),
       ["old-draft", "exported"],
@@ -893,15 +678,17 @@ describe("Clipping Reliability & Billing Fixes", () => {
 
   it("refunds idempotently on double refund, reverses monthly_sec_used in same period, and ignores non-empty clips", async () => {
     const state = makeBaseState();
-    installFakePool(state);
+    const { fs, sync } = installFakePool(state);
 
     const charged = await checkAndChargeProjectAnalysisCredits("proj-1", 600);
+    sync();
     assert.equal(charged.charged, 10);
     assert.equal(state.user.monthly_sec_used, 600);
     assert.equal(state.project.analysis_credits_charged, 10);
 
     // First refund succeeds
     const r1 = await refundProjectAnalysisCredits("proj-1");
+    sync();
     assert.equal(r1.refunded, 10);
     assert.equal(r1.alreadyRefunded, false);
     assert.equal(state.project.analysis_credits_charged, 0);
@@ -914,6 +701,7 @@ describe("Clipping Reliability & Billing Fixes", () => {
 
     // Second refund is a no-op (idempotent)
     const r2 = await refundProjectAnalysisCredits("proj-1");
+    sync();
     assert.equal(r2.refunded, 0);
     assert.equal(r2.alreadyRefunded, true);
     assert.equal(
@@ -921,19 +709,19 @@ describe("Clipping Reliability & Billing Fixes", () => {
       1,
     );
 
-    // Net usage total subtracts refund back to 0
-    const usageRes = (await pool.query(
-      `SELECT COALESCE(SUM(CASE WHEN amount < 0 OR reason = 'analysis_refund' THEN -amount ELSE 0 END), 0)::text AS used
-       FROM credit_ledger
-       WHERE user_id = $1 AND team_id IS NULL AND period_key = $2`,
-      ["user-1", state.ledger[0]!.period_key],
-    )) as { rows: Array<{ used: string }> };
-    assert.equal(usageRes.rows[0]!.used, "0");
+    // Atomic counter doc returns 0 net usage after refund
+    const ck = creditCounterKey({
+      kind: "user",
+      userId: "user-1",
+      periodKey: state.ledger[0]!.period_key,
+    });
+    assert.equal(fs.getDoc(COLLECTIONS.creditUsageCounters, ck)?.used, 0);
 
     // Re-charge and add a clip -> refund must be skipped (has_clips)
     await checkAndChargeProjectAnalysisCredits("proj-1", 600);
-    state.clips.push({ id: "c1", project_id: "proj-1", title: "Clip", status: "draft", start_sec: 0, end_sec: 30 });
+    fs.seedDoc(COLLECTIONS.clips, "c1", { project_id: "proj-1", title: "Clip", status: "draft", start_sec: 0, end_sec: 30 });
     const rWithClip = await refundProjectAnalysisCredits("proj-1");
+    sync();
     assert.equal(rWithClip.refunded, 0);
     assert.equal(rWithClip.reason, "has_clips");
     assert.equal(state.project.analysis_credits_charged, 10);
@@ -977,13 +765,14 @@ describe("Clipping Reliability & Billing Fixes", () => {
         },
       },
     });
-    installFakePool(state);
+    const { sync } = installFakePool(state);
 
     // Two distinct projects charging 20 credits each against a 30-credit Free pool
     const settled = await Promise.allSettled([
       checkAndChargeProjectAnalysisCredits("proj-a", 1200),
       checkAndChargeProjectAnalysisCredits("proj-b", 1200),
     ]);
+    sync();
 
     const fulfilled = settled.filter(
       (r): r is PromiseFulfilledResult<{ charged: number; alreadyCharged: boolean }> =>
@@ -996,7 +785,6 @@ describe("Clipping Reliability & Billing Fixes", () => {
     assert.equal(fulfilled[0]!.value.charged, 20);
     assert.equal(rejected.length, 1);
     assert.ok(rejected[0]!.reason instanceof InsufficientCreditsError);
-    assert.equal(state.advisoryLocks.filter((l) => l === "user-1").length, 2);
     assert.equal(state.ledger.length, 1);
   });
 
@@ -1031,15 +819,10 @@ describe("Clipping Reliability & Billing Fixes", () => {
       period_key: `${new Date().getUTCFullYear()}-${String(new Date().getUTCMonth() + 1).padStart(2, "0")}`,
       created_at: new Date(),
     });
-    installFakePool(state);
-
-    const origQuery = pool.query.bind(pool) as (sql: string, params?: unknown[]) => Promise<unknown>;
-    (pool as unknown as { query: typeof origQuery }).query = async (sql, params) => {
-      if (sql.includes("FROM transcripts WHERE project_id")) {
-        return { rows: [{ full_text: "hello", words: makeWords(["Hello world."]) }], rowCount: 1 };
-      }
-      return origQuery(sql, params);
-    };
+    const { fs, sync } = installFakePool(state);
+    const tKey = transcriptBlobKey("proj-1");
+    fs.setBlob(tKey, { full_text: "hello", words: makeWords(["Hello world."]) });
+    fs.seedDoc(COLLECTIONS.transcripts, "proj-1", { project_id: "proj-1", words_r2_key: tKey, word_count: 2 });
 
     const prevKey = process.env.GROQ_API_KEY;
     const prevMock = process.env.DEV_MOCK_AI;
@@ -1048,10 +831,12 @@ describe("Clipping Reliability & Billing Fixes", () => {
     try {
       // Attempt 1 (not final): throws, does NOT refund
       await assert.rejects(() => processAnalyzeJob({ projectId: "proj-1" }, { isFinalAttempt: false }));
+      sync();
       assert.equal(state.project.analysis_credits_charged, 10);
 
       // Final attempt: throws AND refunds
       await assert.rejects(() => processAnalyzeJob({ projectId: "proj-1" }, { isFinalAttempt: true }));
+      sync();
       assert.equal(state.project.analysis_credits_charged, 0);
       assert.equal(state.user.monthly_sec_used, 0);
     } finally {
@@ -1062,18 +847,14 @@ describe("Clipping Reliability & Billing Fixes", () => {
 
   it("keeps the charge when every section succeeds with no matches", async () => {
     const state = makeBaseState();
-    installFakePool(state);
+    const { fs, sync } = installFakePool(state);
 
     const words = makeWords(
       Array.from({ length: 12 }, (_, i) => `Casual chat line ${i + 1} with no strong clips.`),
     );
-    const origQuery = pool.query.bind(pool) as (sql: string, params?: unknown[]) => Promise<unknown>;
-    (pool as unknown as { query: typeof origQuery }).query = async (sql, params) => {
-      if (sql.includes("FROM transcripts WHERE project_id")) {
-        return { rows: [{ full_text: "chat", words }], rowCount: 1 };
-      }
-      return origQuery(sql, params);
-    };
+    const tKey = transcriptBlobKey("proj-1");
+    fs.setBlob(tKey, { full_text: "chat", words });
+    fs.seedDoc(COLLECTIONS.transcripts, "proj-1", { project_id: "proj-1", words_r2_key: tKey, word_count: words.length });
 
     const prevMock = process.env.DEV_MOCK_AI;
     process.env.DEV_MOCK_AI = "false";
@@ -1085,6 +866,7 @@ describe("Clipping Reliability & Billing Fixes", () => {
           callGroq: async () => JSON.stringify({ candidates: [] }),
         },
       );
+      sync();
       assert.equal(state.project.status, "ready");
       assert.equal(state.project.progress_label, "no clips found");
       assert.equal(state.project.analysis_credits_charged, 10);
@@ -1100,7 +882,7 @@ describe("Clipping Reliability & Billing Fixes", () => {
 
   it("refunds the charge when no clips are produced and one section fails", async () => {
     const state = makeBaseState();
-    installFakePool(state);
+    const { fs, sync } = installFakePool(state);
 
     const longSentences = Array.from(
       { length: 95 },
@@ -1108,14 +890,10 @@ describe("Clipping Reliability & Billing Fixes", () => {
     );
     const words = makeWords(longSentences, 0, 0.4, 0.4);
     state.project.duration_sec = "600";
-
-    const origQuery = pool.query.bind(pool) as (sql: string, params?: unknown[]) => Promise<unknown>;
-    (pool as unknown as { query: typeof origQuery }).query = async (sql, params) => {
-      if (sql.includes("FROM transcripts WHERE project_id")) {
-        return { rows: [{ full_text: "long", words }], rowCount: 1 };
-      }
-      return origQuery(sql, params);
-    };
+    fs.seedDoc(COLLECTIONS.projects, "proj-1", { ...state.project, duration_sec: 600 });
+    const tKey = transcriptBlobKey("proj-1");
+    fs.setBlob(tKey, { full_text: "long", words });
+    fs.seedDoc(COLLECTIONS.transcripts, "proj-1", { project_id: "proj-1", words_r2_key: tKey, word_count: words.length });
 
     const prevMock = process.env.DEV_MOCK_AI;
     process.env.DEV_MOCK_AI = "false";
@@ -1138,6 +916,7 @@ describe("Clipping Reliability & Billing Fixes", () => {
           ),
         /could not be processed/i,
       );
+      sync();
       assert.equal(state.project.status, "failed");
       assert.equal(state.project.analysis_credits_charged, 0);
       assert.equal(state.project.analysis_charged_at, null);

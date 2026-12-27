@@ -5,9 +5,15 @@ import {
   buildProjectEditTimeline,
   type IngestJobPayload,
 } from "@clipstack/shared";
-import { downloadObjectToFile, uploadFileToS3 } from "@clipstack/shared/storage";
+import { COLLECTIONS, nowIso } from "@clipstack/shared/firestore";
+import {
+  downloadObjectToFile,
+  editTimelineBlobKey,
+  putJsonToS3,
+  uploadFileToS3,
+} from "@clipstack/shared/storage";
 import { checkProjectCreditBalanceBeforeAnalysis } from "../credits.js";
-import { ensureWorkerSchema, pool } from "../db.js";
+import { db } from "../db.js";
 import { type ProbeMetadata, runFfmpeg, runFfprobe } from "../ffmpeg.js";
 import {
   createProgressReporter,
@@ -67,22 +73,17 @@ export async function processIngestJob(
   });
 
   try {
-    await ensureWorkerSchema();
     if (!(await isActivePipelineRun(projectId, runId))) {
       console.log(
         `[worker:ingest] Skipping stale run ${runId} for project ${projectId}`,
       );
       return;
     }
-    const projectRes = await pool.query<{
-      id: string;
-      source_r2_key: string;
-    }>("SELECT id, source_r2_key FROM projects WHERE id = $1", [projectId]);
-
-    const project = projectRes.rows[0];
-    if (!project) {
+    const projectSnap = await db.collection(COLLECTIONS.projects).doc(projectId).get();
+    if (!projectSnap.exists) {
       throw new Error(`Project not found: ${projectId}`);
     }
+    const project = projectSnap.data() as { source_r2_key: string };
 
     if (options?.isRetry) {
       await progress.emit(0, "Retrying...", { reset: true });
@@ -280,39 +281,37 @@ export async function processIngestJob(
       clips: [],
     });
 
-    const updateRes = await pool.query<{ id: string }>(
-      `UPDATE projects
-       SET proxy_r2_key = $1,
-           audio_r2_key = $2,
-           duration_sec = $3,
-           fps = $4,
-           width = $5,
-           height = $6,
-           face_track = '[]'::jsonb,
-           edit_timeline = $7::jsonb,
-           status = 'transcribing',
-           progress_percent = 5,
-           progress_label = 'Starting speech transcription...',
-           error_message = NULL,
-           updated_at = NOW()
-       WHERE id = $8
-         AND ($9::text IS NULL OR pipeline_run_id IS NULL OR pipeline_run_id = $9)
-       RETURNING id`,
-      [
-        finalProxyKey,
-        audioKey,
-        probe.durationSec,
-        probe.fps,
-        probe.width,
-        probe.height,
-        JSON.stringify(initialTimeline),
-        projectId,
-        runId ?? null,
-      ],
-    );
+    const timelineKey = editTimelineBlobKey(projectId);
+    await putJsonToS3(timelineKey, initialTimeline);
+
+    const updated = await db.runTransaction(async (tx) => {
+      const ref = db.collection(COLLECTIONS.projects).doc(projectId);
+      const snap = await tx.get(ref);
+      if (!snap.exists) return false;
+      const current = snap.data()?.pipeline_run_id;
+      if (runId && current !== null && current !== undefined && current !== runId) {
+        return false;
+      }
+      tx.update(ref, {
+        proxy_r2_key: finalProxyKey,
+        audio_r2_key: audioKey,
+        duration_sec: probe.durationSec,
+        fps: probe.fps,
+        width: probe.width,
+        height: probe.height,
+        face_track_r2_key: null,
+        edit_timeline_r2_key: timelineKey,
+        status: "transcribing",
+        progress_percent: 5,
+        progress_label: "Starting speech transcription...",
+        error_message: null,
+        updated_at: nowIso(),
+      });
+      return true;
+    });
 
     progress.stop();
-    if (runId && (updateRes.rowCount ?? updateRes.rows.length) === 0) {
+    if (runId && !updated) {
       console.log(
         `[worker:ingest] Run ${runId} superseded before handoff for project ${projectId}; skipping transcribe enqueue`,
       );

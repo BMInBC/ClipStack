@@ -1,15 +1,13 @@
 import { NextResponse } from "next/server";
 import {
   type BrandKit,
-  brandKitPatchSchema,
   brandKitSchema,
   DEFAULT_BRAND_KIT,
   hasPlanFeature,
-  mergeBrandKitUpdate,
 } from "@clipstack/shared";
 import { getPresignedGetUrl } from "@clipstack/shared/storage";
 import { requireAuthenticatedUser } from "@/lib/auth";
-import { pool } from "@/lib/db";
+import { COLLECTIONS, db } from "@/lib/db";
 import { getUserPlanAndCreditSummary } from "@/lib/workspace";
 
 export async function GET(request: Request) {
@@ -25,23 +23,16 @@ export async function GET(request: Request) {
       scopeParam === "personal" ? null : teamIdParam || undefined,
     );
 
-    const isTeamScope =
-      Boolean(summary.team) && scopeParam !== "personal";
+    const isTeamScope = Boolean(summary.team) && scopeParam !== "personal";
 
-    let rawKit: Record<string, unknown> | null = null;
-    if (isTeamScope && summary.team) {
-      const tRes = await pool.query<{ brand_kit: Record<string, unknown> | null }>(
-        "SELECT brand_kit FROM teams WHERE id = $1",
-        [summary.team.id],
-      );
-      rawKit = tRes.rows[0]?.brand_kit ?? null;
-    } else {
-      const uRes = await pool.query<{ brand_kit: Record<string, unknown> | null }>(
-        "SELECT brand_kit FROM users WHERE id = $1",
-        [auth.user.id],
-      );
-      rawKit = uRes.rows[0]?.brand_kit ?? null;
-    }
+    const snap =
+      isTeamScope && summary.team
+        ? await db.collection(COLLECTIONS.teams).doc(summary.team.id).get()
+        : await db.collection(COLLECTIONS.users).doc(auth.user.id).get();
+    const rawKit = (snap.data()?.brand_kit ?? null) as Record<
+      string,
+      unknown
+    > | null;
 
     const merged: BrandKit = brandKitSchema.parse({
       ...DEFAULT_BRAND_KIT,
@@ -95,7 +86,7 @@ export async function PATCH(request: Request) {
     }
 
     const body = (await request.json()) as unknown;
-    const parsed = brandKitPatchSchema.safeParse(body);
+    const parsed = brandKitSchema.safeParse(body);
 
     if (!parsed.success) {
       return NextResponse.json(
@@ -105,7 +96,6 @@ export async function PATCH(request: Request) {
     }
 
     const isTeamScope = Boolean(summary.team) && scopeParam !== "personal";
-    let merged: Record<string, unknown>;
     if (isTeamScope && summary.team) {
       if (summary.team.role === "viewer") {
         return NextResponse.json(
@@ -113,38 +103,22 @@ export async function PATCH(request: Request) {
           { status: 403 },
         );
       }
-      const existingRes = await pool.query<{
-        brand_kit: Record<string, unknown> | null;
-      }>("SELECT brand_kit FROM teams WHERE id = $1", [summary.team.id]);
-      merged = mergeBrandKitUpdate(
-        existingRes.rows[0]?.brand_kit ?? null,
-        parsed.data,
-      );
-      await pool.query(
-        "UPDATE teams SET brand_kit = $1::jsonb WHERE id = $2",
-        [JSON.stringify(merged), summary.team.id],
-      );
+      await db
+        .collection(COLLECTIONS.teams)
+        .doc(summary.team.id)
+        .update({ brand_kit: parsed.data });
     } else {
-      const existingRes = await pool.query<{
-        brand_kit: Record<string, unknown> | null;
-      }>("SELECT brand_kit FROM users WHERE id = $1", [auth.user.id]);
-      merged = mergeBrandKitUpdate(
-        existingRes.rows[0]?.brand_kit ?? null,
-        parsed.data,
-      );
-      await pool.query(
-        "UPDATE users SET brand_kit = $1::jsonb WHERE id = $2",
-        [JSON.stringify(merged), auth.user.id],
-      );
+      await db
+        .collection(COLLECTIONS.users)
+        .doc(auth.user.id)
+        .update({ brand_kit: parsed.data });
     }
 
-    const logoR2Key =
-      typeof merged.logoR2Key === "string" ? merged.logoR2Key : null;
-    const logoUrl = logoR2Key
-      ? await getPresignedGetUrl(logoR2Key, 3600).catch(() => null)
+    const logoUrl = parsed.data.logoR2Key
+      ? await getPresignedGetUrl(parsed.data.logoR2Key, 3600).catch(() => null)
       : null;
 
-    return NextResponse.json({ brandKit: merged, logoUrl });
+    return NextResponse.json({ brandKit: parsed.data, logoUrl });
   } catch (err) {
     console.error("[PATCH /api/brand-kit]", err);
     return NextResponse.json(

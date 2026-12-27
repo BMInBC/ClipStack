@@ -1,5 +1,6 @@
 import type { ProjectSseEvent, ProjectStatus } from "@clipstack/shared";
-import { pool } from "./db.js";
+import { COLLECTIONS, nowIso } from "@clipstack/shared/firestore";
+import { db } from "./db.js";
 import { publishProjectEvent } from "./redis.js";
 
 function clampPercent(value: number): number {
@@ -8,30 +9,56 @@ function clampPercent(value: number): number {
 }
 
 export interface ProgressDeps {
-  query?: (
-    sql: string,
-    values?: unknown[],
-  ) => Promise<{ rowCount: number | null; rows: Record<string, unknown>[] }>;
+  getProjectRunId?: (projectId: string) => Promise<{ exists: boolean; pipeline_run_id: string | null }>;
+  updateProjectIfActive?: (
+    projectId: string,
+    runId: string | null,
+    patch: Record<string, unknown>,
+  ) => Promise<boolean>;
   publish?: (event: ProjectSseEvent) => Promise<void>;
+}
+
+async function defaultGetProjectRunId(projectId: string) {
+  const snap = await db.collection(COLLECTIONS.projects).doc(projectId).get();
+  if (!snap.exists) return { exists: false, pipeline_run_id: null };
+  const raw = snap.data()?.pipeline_run_id;
+  return {
+    exists: true,
+    pipeline_run_id: typeof raw === "string" ? raw : null,
+  };
+}
+
+async function defaultUpdateProjectIfActive(
+  projectId: string,
+  runId: string | null,
+  patch: Record<string, unknown>,
+): Promise<boolean> {
+  const ref = db.collection(COLLECTIONS.projects).doc(projectId);
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) return false;
+    const current = snap.data()?.pipeline_run_id;
+    if (runId !== null && current !== null && current !== undefined && current !== runId) {
+      return false;
+    }
+    tx.update(ref, patch);
+    return true;
+  });
 }
 
 /**
  * Returns true if the given runId is still the active pipeline run for this
- * project (or if no runId / no pipeline_run_id is recorded). Returns false if
- * a newer run has superseded this one, so late work can exit quietly.
+ * project (or if no runId / no pipeline_run_id is recorded).
  */
 export async function isActivePipelineRun(
   projectId: string,
   runId?: string,
   deps?: ProgressDeps,
 ): Promise<boolean> {
-  const query = deps?.query ?? ((sql, values) => pool.query(sql, values));
-  const res = await query(
-    "SELECT pipeline_run_id FROM projects WHERE id = $1",
-    [projectId],
-  );
-  if (!res.rows[0]) return false;
-  const current = res.rows[0].pipeline_run_id;
+  const getRun = deps?.getProjectRunId ?? defaultGetProjectRunId;
+  const info = await getRun(projectId);
+  if (!info.exists) return false;
+  const current = info.pipeline_run_id;
   if (typeof current === "string" && current.startsWith("watchdog-failed-")) {
     return false;
   }
@@ -40,11 +67,7 @@ export async function isActivePipelineRun(
 }
 
 /**
- * Persists stage progress (so reloads/SSE reconnects and the watchdog can see
- * real state) and broadcasts it to the studio.
- *
- * When `opts.runId` is provided, updates from an older run are ignored so a
- * late worker cannot overwrite a newer run's status or emit stale SSE events.
+ * Persists stage progress and broadcasts it over Redis SSE.
  */
 export async function reportStageProgress(
   projectId: string,
@@ -56,26 +79,21 @@ export async function reportStageProgress(
 ): Promise<boolean> {
   const pct = clampPercent(percent);
   const label = stageLabel.slice(0, 200);
-  const timestamp = new Date().toISOString();
+  const timestamp = nowIso();
   const runId = opts?.runId ?? null;
-  const query = deps?.query ?? ((sql, values) => pool.query(sql, values));
+  const update = deps?.updateProjectIfActive ?? defaultUpdateProjectIfActive;
   const publish = deps?.publish ?? publishProjectEvent;
 
   let persisted = true;
   try {
-    const res = await query(
-      `UPDATE projects
-       SET status = $2,
-           progress_percent = $3,
-           progress_label = $4,
-           error_message = NULL,
-           updated_at = NOW()
-       WHERE id = $1
-         AND ($5::text IS NULL OR pipeline_run_id IS NULL OR pipeline_run_id = $5)
-       RETURNING id`,
-      [projectId, status, pct, label, runId],
-    );
-    if (runId && (res.rowCount ?? res.rows.length) === 0) {
+    const updated = await update(projectId, runId, {
+      status,
+      progress_percent: pct,
+      progress_label: label,
+      error_message: null,
+      updated_at: timestamp,
+    });
+    if (runId && !updated) {
       return false;
     }
   } catch (err) {
@@ -135,7 +153,7 @@ export function createProgressReporter(params: {
     process.env.WORKER_MAX_SILENT_MS || 5 * 60 * 1000,
   );
   let timer: NodeJS.Timeout | null = null;
-  const query = params.deps?.query ?? ((sql, values) => pool.query(sql, values));
+  const update = params.deps?.updateProjectIfActive ?? defaultUpdateProjectIfActive;
 
   const send = async (reset?: boolean) =>
     reportStageProgress(
@@ -152,18 +170,15 @@ export function createProgressReporter(params: {
 
   const touchAlive = async () => {
     if (Date.now() - lastRealChangeAt >= maxSilentMs) {
-      // Stop touching updated_at if no real progress occurred for maxSilentMs
-      // so the watchdog reliably marks stalled projects failed.
       return;
     }
-    await query(
-      `UPDATE projects
-       SET updated_at = NOW()
-       WHERE id = $1
-         AND status = $2
-         AND ($3::text IS NULL OR pipeline_run_id IS NULL OR pipeline_run_id = $3)`,
-      [params.projectId, params.status, params.runId ?? null],
-    ).catch(() => {});
+    try {
+      await update(params.projectId, params.runId ?? null, {
+        updated_at: nowIso(),
+      });
+    } catch {
+      // ignore heartbeat failures
+    }
   };
 
   return {
@@ -209,23 +224,18 @@ export async function markProjectFailed(
 ): Promise<boolean> {
   const message = rawMessage.slice(0, 1000);
   const runId = opts?.runId ?? null;
-  const query = deps?.query ?? ((sql, values) => pool.query(sql, values));
+  const update = deps?.updateProjectIfActive ?? defaultUpdateProjectIfActive;
   const publish = deps?.publish ?? publishProjectEvent;
 
   try {
-    const res = await query(
-      `UPDATE projects
-       SET status = 'failed',
-           error_message = $1,
-           progress_percent = NULL,
-           progress_label = NULL,
-           updated_at = NOW()
-       WHERE id = $2
-         AND ($3::text IS NULL OR pipeline_run_id IS NULL OR pipeline_run_id = $3)
-       RETURNING id`,
-      [message, projectId, runId],
-    );
-    if (runId && (res.rowCount ?? res.rows.length) === 0) {
+    const updated = await update(projectId, runId, {
+      status: "failed",
+      error_message: message,
+      progress_percent: null,
+      progress_label: null,
+      updated_at: nowIso(),
+    });
+    if (runId && !updated) {
       return false;
     }
   } catch (err) {
@@ -242,7 +252,7 @@ export async function markProjectFailed(
     status: "failed",
     errorMessage: message,
     ...(opts?.runId ? { runId: opts.runId } : {}),
-    timestamp: new Date().toISOString(),
+    timestamp: nowIso(),
   }).catch(() => {});
 
   return true;
@@ -255,22 +265,17 @@ export async function markProjectReady(
   deps?: ProgressDeps,
 ): Promise<boolean> {
   const runId = opts?.runId ?? null;
-  const query = deps?.query ?? ((sql, values) => pool.query(sql, values));
+  const update = deps?.updateProjectIfActive ?? defaultUpdateProjectIfActive;
   const publish = deps?.publish ?? publishProjectEvent;
 
-  const res = await query(
-    `UPDATE projects
-     SET status = 'ready',
-         error_message = NULL,
-         progress_percent = 100,
-         progress_label = $1,
-         updated_at = NOW()
-     WHERE id = $2
-       AND ($3::text IS NULL OR pipeline_run_id IS NULL OR pipeline_run_id = $3)
-     RETURNING id`,
-    [stageLabel, projectId, runId],
-  );
-  if (runId && (res.rowCount ?? res.rows.length) === 0) {
+  const updated = await update(projectId, runId, {
+    status: "ready",
+    error_message: null,
+    progress_percent: 100,
+    progress_label: stageLabel,
+    updated_at: nowIso(),
+  });
+  if (runId && !updated) {
     return false;
   }
 
@@ -281,7 +286,7 @@ export async function markProjectReady(
     percent: 100,
     stageLabel,
     ...(opts?.runId ? { runId: opts.runId } : {}),
-    timestamp: new Date().toISOString(),
+    timestamp: nowIso(),
   }).catch(() => {});
 
   return true;

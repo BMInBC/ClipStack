@@ -8,12 +8,17 @@ import {
   type TranscriptTimingGranularity,
   type WordToken,
 } from "@clipstack/shared";
-import { downloadObjectToFile } from "@clipstack/shared/storage";
+import { COLLECTIONS, nowIso } from "@clipstack/shared/firestore";
+import {
+  downloadObjectToFile,
+  putJsonToS3,
+  transcriptBlobKey,
+} from "@clipstack/shared/storage";
 import {
   checkProjectCreditBalanceBeforeAnalysis,
   requirePositiveDurationSec,
 } from "../credits.js";
-import { ensureWorkerSchema, pool } from "../db.js";
+import { db } from "../db.js";
 import { runFfmpeg, runFfprobe } from "../ffmpeg.js";
 import {
   createProgressReporter,
@@ -190,23 +195,19 @@ export async function processTranscribeJob(
   });
 
   try {
-    await ensureWorkerSchema();
     if (!(await isActivePipelineRun(projectId, runId))) {
       console.log(
         `[worker:transcribe] Skipping stale run ${runId} for project ${projectId}`,
       );
       return;
     }
-    const projectRes = await pool.query<{
-      id: string;
-      user_id: string;
-      audio_r2_key: string | null;
-      duration_sec: string | null;
-    }>(
-      "SELECT id, user_id, audio_r2_key, duration_sec FROM projects WHERE id = $1",
-      [projectId],
-    );
-    const project = projectRes.rows[0];
+    const projectSnap = await db.collection(COLLECTIONS.projects).doc(projectId).get();
+    const project = projectSnap.exists
+      ? (projectSnap.data() as {
+          audio_r2_key?: string | null;
+          duration_sec?: number | string | null;
+        })
+      : null;
     if (!project || !project.audio_r2_key) {
       throw new Error(`Project audio missing for project ${projectId}`);
     }
@@ -384,13 +385,22 @@ export async function processTranscribeJob(
     }
 
     await progress.emit(90, "Saving transcript timestamps...");
-    await pool.query(
-      `INSERT INTO transcripts (project_id, language, full_text, words, timing_granularity)
-       VALUES ($1, $2, $3, $4::jsonb, $5)
-       ON CONFLICT (project_id)
-       DO UPDATE SET language = EXCLUDED.language, full_text = EXCLUDED.full_text, words = EXCLUDED.words, timing_granularity = EXCLUDED.timing_granularity`,
-      [projectId, language, fullText, JSON.stringify(words), timingGranularity],
-    );
+    const wordsKey = transcriptBlobKey(projectId);
+    await putJsonToS3(wordsKey, { full_text: fullText, words });
+    const lastEndSec = words.length > 0 ? words[words.length - 1]!.e : 0;
+    await db
+      .collection(COLLECTIONS.transcripts)
+      .doc(projectId)
+      .set({
+        id: projectId,
+        project_id: projectId,
+        language,
+        timing_granularity: timingGranularity,
+        words_r2_key: wordsKey,
+        word_count: words.length,
+        last_end_sec: lastEndSec,
+        updated_at: nowIso(),
+      });
 
     progress.stop();
     await recordStageTiming({

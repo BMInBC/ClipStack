@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { uploadCompleteSchema } from "@clipstack/shared";
+import { nowIso } from "@clipstack/shared/firestore";
 import { completeMultipartUpload } from "@clipstack/shared/storage";
 import { requireAuthenticatedUser } from "@/lib/auth";
-import { pool } from "@/lib/db";
+import { COLLECTIONS, db } from "@/lib/db";
 import {
   addMediaFastJob,
   getProjectPipelineQueueState,
@@ -52,18 +53,14 @@ export async function POST(request: Request) {
     await completeMultipartUpload(access.project.source_r2_key, uploadId, parts);
 
     const runId = randomUUID();
-
-    await pool.query(
-      `UPDATE projects
-       SET status = 'ingesting',
-           error_message = NULL,
-           progress_percent = 5,
-           progress_label = 'Starting video ingest...',
-           pipeline_run_id = $2,
-           updated_at = NOW()
-       WHERE id = $1`,
-      [projectId, runId],
-    );
+    await db.collection(COLLECTIONS.projects).doc(projectId).update({
+      status: "ingesting",
+      error_message: null,
+      progress_percent: 5,
+      progress_label: "Starting video ingest...",
+      pipeline_run_id: runId,
+      updated_at: nowIso(),
+    });
 
     try {
       await addMediaFastJob(
@@ -72,23 +69,19 @@ export async function POST(request: Request) {
         { jobId: `ingest-${projectId}-${runId}` },
       );
     } catch (queueErr) {
-      await pool
-        .query(
-          `UPDATE projects
-           SET status = 'failed',
-               error_message = $1,
-               progress_percent = NULL,
-               progress_label = NULL,
-               updated_at = NOW()
-           WHERE id = $2`,
-          [
-            `Could not queue processing: ${queueErr instanceof Error ? queueErr.message : "queue unavailable"}`.slice(
-              0,
-              1000,
-            ),
-            projectId,
-          ],
-        )
+      await db
+        .collection(COLLECTIONS.projects)
+        .doc(projectId)
+        .update({
+          status: "failed",
+          error_message: `Could not queue processing: ${queueErr instanceof Error ? queueErr.message : "queue unavailable"}`.slice(
+            0,
+            1000,
+          ),
+          progress_percent: null,
+          progress_label: null,
+          updated_at: nowIso(),
+        })
         .catch(() => {});
       throw queueErr;
     }

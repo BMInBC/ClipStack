@@ -1,9 +1,9 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { evaluateSeatCap, normalizePlanTier } from "@clipstack/shared";
+import { newId, nowIso } from "@clipstack/shared/firestore";
 import { requireAuthenticatedUser } from "@/lib/auth";
-import { pool } from "@/lib/db";
-import { ensureAppSchema } from "@/lib/schema";
+import { COLLECTIONS, db } from "@/lib/db";
 
 const acceptSchema = z.object({
   token: z.string().trim().min(4).max(128),
@@ -14,7 +14,6 @@ export async function POST(request: Request) {
     const auth = await requireAuthenticatedUser(request);
     if (auth.response) return auth.response;
 
-    await ensureAppSchema();
     const body = (await request.json()) as unknown;
     const parsed = acceptSchema.safeParse(body);
     if (!parsed.success) {
@@ -24,91 +23,90 @@ export async function POST(request: Request) {
       );
     }
 
-    const client = await pool.connect();
-    try {
-      await client.query("BEGIN");
-
-      const invRes = await client.query<{
-        id: string;
-        team_id: string;
-        email: string;
-        role: string;
-        status: string;
-        owner_plan_tier: string;
-        owner_extra_seats: number;
-      }>(
-        `SELECT ti.id, ti.team_id, ti.email, ti.role, ti.status,
-                u.plan_tier AS owner_plan_tier,
-                u.extra_seats AS owner_extra_seats
-         FROM team_invites ti
-         JOIN teams t ON t.id = ti.team_id
-         JOIN users u ON u.id = t.owner_user_id
-         WHERE ti.token = $1
-         FOR UPDATE`,
-        [parsed.data.token],
+    const result = await db.runTransaction(async (tx) => {
+      const invSnap = await tx.get(
+        db
+          .collection(COLLECTIONS.teamInvites)
+          .where("token", "==", parsed.data.token)
+          .limit(1),
       );
-
-      const invite = invRes.rows[0];
-      if (!invite || invite.status !== "pending") {
-        await client.query("ROLLBACK");
-        return NextResponse.json(
-          { error: "Invite not found or no longer pending" },
-          { status: 404 },
-        );
+      if (invSnap.empty) {
+        return { status: 404 as const, error: "Invite not found or no longer pending" };
+      }
+      const invDoc = invSnap.docs[0]!;
+      const invite = invDoc.data() as Record<string, unknown>;
+      if (invite.status !== "pending") {
+        return { status: 404 as const, error: "Invite not found or no longer pending" };
+      }
+      if (
+        String(invite.email ?? "").toLowerCase() !==
+        auth.user.email.toLowerCase()
+      ) {
+        return {
+          status: 403 as const,
+          error: "This invite belongs to a different email address.",
+        };
       }
 
-      if (invite.email.toLowerCase() !== auth.user.email.toLowerCase()) {
-        await client.query("ROLLBACK");
-        return NextResponse.json(
-          { error: "This invite belongs to a different email address." },
-          { status: 403 },
-        );
+      const teamId = String(invite.team_id ?? "");
+      const teamSnap = await tx.get(db.collection(COLLECTIONS.teams).doc(teamId));
+      if (!teamSnap.exists) {
+        return { status: 404 as const, error: "Team not found" };
       }
+      const ownerId = String(teamSnap.data()?.owner_user_id ?? "");
+      const ownerSnap = await tx.get(db.collection(COLLECTIONS.users).doc(ownerId));
+      const owner = (ownerSnap.data() ?? {}) as Record<string, unknown>;
 
-      const memberCountRes = await client.query<{ cnt: string }>(
-        "SELECT COUNT(*)::text AS cnt FROM team_members WHERE team_id = $1",
-        [invite.team_id],
+      const membersSnap = await tx.get(
+        db.collection(COLLECTIONS.teamMembers).where("team_id", "==", teamId),
       );
-      const currentMembers =
-        Number.parseInt(memberCountRes.rows[0]?.cnt ?? "0", 10) || 0;
-
       const seatCheck = evaluateSeatCap({
-        planTier: normalizePlanTier(invite.owner_plan_tier),
-        extraSeats: invite.owner_extra_seats,
-        currentSeatsUsed: currentMembers,
+        planTier: normalizePlanTier(String(owner.plan_tier ?? "free")),
+        extraSeats: Number(owner.extra_seats ?? 0) || 0,
+        currentSeatsUsed: membersSnap.size,
       });
 
       if (!seatCheck.allowed) {
-        await client.query("ROLLBACK");
-        return NextResponse.json(
-          { error: seatCheck.reason },
-          { status: 403 },
-        );
+        return {
+          status: 403 as const,
+          error: seatCheck.reason || "Team seat cap reached.",
+        };
       }
 
-      await client.query(
-        `INSERT INTO team_members (team_id, user_id, role)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (team_id, user_id) DO NOTHING`,
-        [invite.team_id, auth.user.id, invite.role],
+      const alreadyMember = membersSnap.docs.some(
+        (d) => d.data().user_id === auth.user.id,
       );
+      if (!alreadyMember) {
+        const memberId = newId();
+        tx.set(db.collection(COLLECTIONS.teamMembers).doc(memberId), {
+          id: memberId,
+          team_id: teamId,
+          user_id: auth.user.id,
+          role: String(invite.role ?? "editor"),
+          monthly_credit_cap: null,
+          created_at: nowIso(),
+        });
+      }
 
-      await client.query(
-        "UPDATE team_invites SET status = 'accepted' WHERE id = $1",
-        [invite.id],
+      tx.update(invDoc.ref, { status: "accepted" });
+      return {
+        status: 200 as const,
+        teamId,
+        role: String(invite.role ?? "editor"),
+      };
+    });
+
+    if (result.status !== 200) {
+      return NextResponse.json(
+        { error: result.error },
+        { status: result.status },
       );
-
-      await client.query("COMMIT");
-      return NextResponse.json({
-        teamId: invite.team_id,
-        role: invite.role,
-      });
-    } catch (err) {
-      await client.query("ROLLBACK").catch(() => {});
-      throw err;
-    } finally {
-      client.release();
     }
+
+    return NextResponse.json({
+      teamId: result.teamId,
+      role: result.role,
+    });
   } catch (err) {
     console.error("[POST /api/team/invites/accept]", err);
     return NextResponse.json(

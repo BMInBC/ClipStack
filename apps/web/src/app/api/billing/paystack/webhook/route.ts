@@ -1,12 +1,12 @@
 import { NextResponse } from "next/server";
 import { isAdminEmail } from "@clipstack/shared";
-import { pool } from "@/lib/db";
+import { normalizeDocId, nowIso } from "@clipstack/shared/firestore";
+import { COLLECTIONS, db } from "@/lib/db";
 import {
   recordAndApplyPaystackUpgrade,
   resolvePaidPlanTierFromPayload,
   verifyPaystackWebhookSignature,
 } from "@/lib/paystack";
-import { ensureAppSchema } from "@/lib/schema";
 
 interface PaystackWebhookBody {
   event?: string;
@@ -44,29 +44,32 @@ async function resolveUserIdFromWebhook(
   const subCode =
     data.subscription_code || data.subscription?.subscription_code;
   if (subCode) {
-    const bySub = await pool.query<{ id: string }>(
-      "SELECT id FROM users WHERE paystack_subscription_code = $1 LIMIT 1",
-      [subCode],
-    );
-    if (bySub.rows[0]) return bySub.rows[0].id;
+    const snap = await db
+      .collection(COLLECTIONS.users)
+      .where("paystack_subscription_code", "==", subCode)
+      .limit(1)
+      .get();
+    if (!snap.empty) return snap.docs[0]!.id;
   }
 
   const custCode = data.customer?.customer_code;
   if (custCode) {
-    const byCust = await pool.query<{ id: string }>(
-      "SELECT id FROM users WHERE paystack_customer_code = $1 LIMIT 1",
-      [custCode],
-    );
-    if (byCust.rows[0]) return byCust.rows[0].id;
+    const snap = await db
+      .collection(COLLECTIONS.users)
+      .where("paystack_customer_code", "==", custCode)
+      .limit(1)
+      .get();
+    if (!snap.empty) return snap.docs[0]!.id;
   }
 
   const email = data.customer?.email?.trim().toLowerCase();
   if (email) {
-    const byEmail = await pool.query<{ id: string }>(
-      "SELECT id FROM users WHERE LOWER(email) = $1 LIMIT 1",
-      [email],
-    );
-    if (byEmail.rows[0]) return byEmail.rows[0].id;
+    const snap = await db
+      .collection(COLLECTIONS.users)
+      .where("email", "==", email)
+      .limit(1)
+      .get();
+    if (!snap.empty) return snap.docs[0]!.id;
   }
 
   return null;
@@ -84,7 +87,6 @@ export async function POST(request: Request) {
       );
     }
 
-    await ensureAppSchema();
     const payload = JSON.parse(rawBody) as PaystackWebhookBody;
     const event = payload.event ?? "";
     const data = payload.data;
@@ -137,47 +139,39 @@ export async function POST(request: Request) {
       return NextResponse.json({ received: true });
     }
 
-    await pool.query(
-      `INSERT INTO billing_events (
-         provider, event_key, event_type, user_id, plan_tier, amount_kobo, currency, reference, subscription_code, raw_payload
-       ) VALUES ('paystack', $1, $2, $3, NULL, $4, $5, $6, $7, $8::jsonb)
-       ON CONFLICT (event_key) DO NOTHING`,
-      [
-        eventKey,
-        event,
-        userId,
-        typeof data.amount === "number" ? data.amount : null,
-        data.currency ?? "NGN",
-        data.reference ?? null,
-        subscriptionCode,
-        JSON.stringify(payload),
-      ],
-    );
+    const docId = normalizeDocId(eventKey);
+    const eventRef = db.collection(COLLECTIONS.billingEvents).doc(docId);
+    const existing = await eventRef.get();
+    if (!existing.exists) {
+      await eventRef.set({
+        id: docId,
+        provider: "paystack",
+        event_key: eventKey,
+        event_type: event,
+        user_id: userId,
+        plan_tier: null,
+        amount_kobo: typeof data.amount === "number" ? data.amount : null,
+        currency: data.currency ?? "NGN",
+        reference: data.reference ?? null,
+        subscription_code: subscriptionCode,
+        raw_payload: payload,
+        created_at: nowIso(),
+      });
+    }
 
+    const userRef = db.collection(COLLECTIONS.users).doc(userId);
     if (event === "invoice.payment_failed") {
-      await pool.query(
-        "UPDATE users SET subscription_status = 'past_due' WHERE id = $1",
-        [userId],
-      );
+      await userRef.update({ subscription_status: "past_due" });
     } else if (event === "subscription.not_renew") {
-      await pool.query(
-        "UPDATE users SET subscription_status = 'non_renewing' WHERE id = $1",
-        [userId],
-      );
+      await userRef.update({ subscription_status: "non_renewing" });
     } else if (event === "subscription.disable") {
-      const userRes = await pool.query<{ email: string }>(
-        "SELECT email FROM users WHERE id = $1 LIMIT 1",
-        [userId],
-      );
-      const email = userRes.rows[0]?.email;
+      const userSnap = await userRef.get();
+      const email = userSnap.data()?.email as string | undefined;
       const keepPro = isAdminEmail(email);
-      await pool.query(
-        `UPDATE users
-         SET subscription_status = 'cancelled',
-             plan_tier = CASE WHEN $2 THEN 'pro' ELSE 'free' END
-         WHERE id = $1`,
-        [userId, keepPro],
-      );
+      await userRef.update({
+        subscription_status: "cancelled",
+        plan_tier: keepPro ? "pro" : "free",
+      });
     }
 
     return NextResponse.json({ received: true });

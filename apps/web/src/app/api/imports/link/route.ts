@@ -7,8 +7,9 @@ import {
   resolveAndValidateHost,
   RIGHTS_CONFIRMATION_TEXT,
 } from "@clipstack/shared";
+import { newId, nowIso } from "@clipstack/shared/firestore";
 import { requireAuthenticatedUser } from "@/lib/auth";
-import { pool } from "@/lib/db";
+import { COLLECTIONS, db } from "@/lib/db";
 import { addMediaFastJob } from "@/lib/redis";
 import {
   getUserPlanAndCreditSummary,
@@ -102,19 +103,21 @@ export async function POST(request: Request) {
     }
 
     const cfg = getImportConfig();
-    const rateRes = await pool.query<{
-      last_hour: string;
-      last_day: string;
-    }>(
-      `SELECT
-         COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '1 hour')::text AS last_hour,
-         COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '24 hours')::text AS last_day
-       FROM rights_confirmations
-       WHERE user_id = $1 AND source_type = 'link'`,
-      [user.id],
-    );
-    const lastHour = Number.parseInt(rateRes.rows[0]?.last_hour ?? "0", 10) || 0;
-    const lastDay = Number.parseInt(rateRes.rows[0]?.last_day ?? "0", 10) || 0;
+    const dayAgoIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const hourAgoMs = Date.now() - 60 * 60 * 1000;
+    const rateSnap = await db
+      .collection(COLLECTIONS.rightsConfirmations)
+      .where("user_id", "==", user.id)
+      .where("source_type", "==", "link")
+      .where("created_at", ">=", dayAgoIso)
+      .get();
+
+    const lastDay = rateSnap.size;
+    let lastHour = 0;
+    for (const doc of rateSnap.docs) {
+      const createdMs = Date.parse(String(doc.data().created_at ?? "")) || 0;
+      if (createdMs >= hourAgoMs) lastHour += 1;
+    }
 
     if (lastHour >= cfg.rateLimitPerHour) {
       return NextResponse.json(
@@ -135,7 +138,6 @@ export async function POST(request: Request) {
       );
     }
 
-    // Pre-queue DNS/SSRF check
     try {
       await resolveAndValidateHost(classified.hostname);
     } catch {
@@ -150,36 +152,53 @@ export async function POST(request: Request) {
     }
 
     const initialTitle = title?.trim() || "Link Video Import";
-    const projectRes = await pool.query<{ id: string }>(
-      `INSERT INTO projects (
-         user_id, team_id, title, source_type, source_url, lens, custom_prompt, status, source_r2_key
-       )
-       VALUES ($1, $2, $3, 'link', $4, $5, $6, 'ingesting', '')
-       RETURNING id`,
-      [
-        user.id,
-        summary.team?.id ?? null,
-        initialTitle,
-        classified.displayUrl,
-        lens,
-        customPrompt ?? null,
-      ],
-    );
+    const projectId = newId();
+    const confirmId = newId();
+    const ts = nowIso();
 
-    const projectId = projectRes.rows[0]!.id;
-
-    await pool.query(
-      `INSERT INTO rights_confirmations (
-         user_id, project_id, source_type, source_url, checkbox_text_version, checkbox_text
-       ) VALUES ($1, $2, 'link', $3, $4, $5)`,
-      [
-        user.id,
-        projectId,
-        classified.displayUrl,
-        rightsTextVersion,
-        RIGHTS_CONFIRMATION_TEXT,
-      ],
-    );
+    const batch = db.batch();
+    batch.set(db.collection(COLLECTIONS.projects).doc(projectId), {
+      id: projectId,
+      user_id: user.id,
+      team_id: summary.team?.id ?? null,
+      title: initialTitle,
+      source_type: "link",
+      source_url: classified.displayUrl,
+      lens,
+      custom_prompt: customPrompt ?? null,
+      status: "ingesting",
+      source_r2_key: "",
+      proxy_r2_key: null,
+      audio_r2_key: null,
+      face_track_r2_key: null,
+      edit_timeline_r2_key: null,
+      duration_sec: null,
+      fps: 30,
+      width: null,
+      height: null,
+      error_message: null,
+      analysis_credits_charged: 0,
+      analysis_charged_at: null,
+      media_purged_at: null,
+      progress_percent: null,
+      progress_label: null,
+      pipeline_run_id: null,
+      stage_started_at: null,
+      clip_count: 0,
+      updated_at: ts,
+      created_at: ts,
+    });
+    batch.set(db.collection(COLLECTIONS.rightsConfirmations).doc(confirmId), {
+      id: confirmId,
+      user_id: user.id,
+      project_id: projectId,
+      source_type: "link",
+      source_url: classified.displayUrl,
+      checkbox_text_version: rightsTextVersion,
+      checkbox_text: RIGHTS_CONFIRMATION_TEXT,
+      created_at: ts,
+    });
+    await batch.commit();
 
     try {
       await addMediaFastJob("link_import", {
@@ -190,19 +209,17 @@ export async function POST(request: Request) {
         maxFileSizeBytes: summary.planConfig.maxImportFileSizeBytes,
       });
     } catch (queueErr) {
-      await pool
-        .query(
-          `UPDATE projects
-           SET status = 'failed', error_message = $1, updated_at = NOW()
-           WHERE id = $2`,
-          [
-            (queueErr instanceof Error
-              ? queueErr.message
-              : "Could not queue import"
-            ).slice(0, 1000),
-            projectId,
-          ],
-        )
+      await db
+        .collection(COLLECTIONS.projects)
+        .doc(projectId)
+        .update({
+          status: "failed",
+          error_message: (queueErr instanceof Error
+            ? queueErr.message
+            : "Could not queue import"
+          ).slice(0, 1000),
+          updated_at: nowIso(),
+        })
         .catch(() => {});
       throw queueErr;
     }

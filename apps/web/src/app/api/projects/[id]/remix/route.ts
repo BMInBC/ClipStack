@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { remixRequestSchema } from "@clipstack/shared";
 import { requireAuthenticatedUser } from "@/lib/auth";
-import { pool } from "@/lib/db";
+import { COLLECTIONS, db } from "@/lib/db";
 import { addMediaFastJob } from "@/lib/redis";
 import {
   requireProjectRole,
@@ -34,13 +34,8 @@ export async function POST(
     const roleErr = requireProjectRole(access.role, ["owner", "editor"]);
     if (roleErr) return roleErr;
 
-    const res = await pool.query<{ has_transcript: boolean }>(
-      "SELECT (id IS NOT NULL) AS has_transcript FROM transcripts WHERE project_id = $1",
-      [id],
-    );
-
-    const row = res.rows[0];
-    if (!row?.has_transcript) {
+    const tSnap = await db.collection(COLLECTIONS.transcripts).doc(id).get();
+    if (!tSnap.exists) {
       return NextResponse.json(
         { error: "Transcript is not ready yet for this project" },
         { status: 400 },

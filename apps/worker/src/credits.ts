@@ -4,7 +4,13 @@ import {
   getCurrentPeriodKey,
   resolveEffectivePlanTier,
 } from "@clipstack/shared";
-import { ensureWorkerSchema, pool } from "./db.js";
+import {
+  COLLECTIONS,
+  creditCounterKey,
+  newId,
+  nowIso,
+} from "@clipstack/shared/firestore";
+import { db } from "./db.js";
 
 export class InsufficientCreditsError extends Error {
   constructor(message: string) {
@@ -33,87 +39,190 @@ export function requirePositiveDurationSec(
   return parsed;
 }
 
-const NET_CREDITS_USED_SQL = `COALESCE(SUM(CASE WHEN amount < 0 OR reason = 'analysis_refund' THEN -amount ELSE 0 END), 0)::text AS used`;
+function netLedgerDelta(row: { amount?: unknown; reason?: unknown }): number {
+  const amount = Number(row.amount ?? 0);
+  if (!Number.isFinite(amount)) return 0;
+  if (amount < 0 || row.reason === "analysis_refund") {
+    return -amount;
+  }
+  return 0;
+}
 
-interface ProjectCreditContextRow {
-  project_id: string;
-  user_id: string;
-  team_id: string | null;
-  duration_sec: string | null;
-  analysis_credits_charged: number;
-  analysis_charged_at: string | null;
-  billing_plan_tier: string;
-  billing_extra_seats: number;
-  billing_owner_email: string;
-  member_monthly_cap: number | null;
+interface BillingContext {
+  projectId: string;
+  userId: string;
+  teamId: string | null;
+  durationSec: number | null;
+  analysisCreditsCharged: number;
+  analysisChargedAt: string | null;
+  billingPlanTier: string;
+  billingExtraSeats: number;
+  billingOwnerEmail: string;
+  memberMonthlyCap: number | null;
 }
 
 async function loadProjectCreditContext(
   projectId: string,
-): Promise<ProjectCreditContextRow> {
-  await ensureWorkerSchema();
-
-  const res = await pool.query<ProjectCreditContextRow>(
-    `SELECT p.id AS project_id,
-            p.user_id,
-            p.team_id,
-            p.duration_sec,
-            p.analysis_credits_charged,
-            p.analysis_charged_at,
-            COALESCE(t_owner.plan_tier, p_owner.plan_tier) AS billing_plan_tier,
-            COALESCE(t_owner.extra_seats, p_owner.extra_seats) AS billing_extra_seats,
-            COALESCE(t_owner.email, p_owner.email) AS billing_owner_email,
-            tm.monthly_credit_cap AS member_monthly_cap
-     FROM projects p
-     JOIN users p_owner ON p_owner.id = p.user_id
-     LEFT JOIN teams t ON t.id = p.team_id
-     LEFT JOIN users t_owner ON t_owner.id = t.owner_user_id
-     LEFT JOIN team_members tm ON tm.team_id = p.team_id AND tm.user_id = p.user_id
-     WHERE p.id = $1
-     LIMIT 1`,
-    [projectId],
-  );
-
-  const row = res.rows[0];
-  if (!row) {
+  tx?: FirebaseFirestore.Transaction,
+): Promise<BillingContext> {
+  const projRef = db.collection(COLLECTIONS.projects).doc(projectId);
+  const projSnap = tx ? await tx.get(projRef) : await projRef.get();
+  if (!projSnap.exists) {
     throw new Error(`Project not found: ${projectId}`);
   }
-  return row;
+  const proj = projSnap.data() as Record<string, unknown>;
+  const userId = String(proj.user_id ?? "");
+  const teamId = typeof proj.team_id === "string" && proj.team_id ? proj.team_id : null;
+
+  const pOwnerRef = db.collection(COLLECTIONS.users).doc(userId);
+  const pOwnerSnap = tx ? await tx.get(pOwnerRef) : await pOwnerRef.get();
+  const pOwner = (pOwnerSnap.data() ?? {}) as Record<string, unknown>;
+
+  let billingOwner = pOwner;
+  let memberMonthlyCap: number | null = null;
+
+  if (teamId) {
+    const teamRef = db.collection(COLLECTIONS.teams).doc(teamId);
+    const teamSnap = tx ? await tx.get(teamRef) : await teamRef.get();
+    const team = teamSnap.data() as Record<string, unknown> | undefined;
+    if (team && typeof team.owner_user_id === "string" && team.owner_user_id) {
+      const tOwnerRef = db.collection(COLLECTIONS.users).doc(team.owner_user_id);
+      const tOwnerSnap = tx ? await tx.get(tOwnerRef) : await tOwnerRef.get();
+      if (tOwnerSnap.exists) {
+        billingOwner = (tOwnerSnap.data() ?? {}) as Record<string, unknown>;
+      }
+    }
+
+    const memberQuery = db
+      .collection(COLLECTIONS.teamMembers)
+      .where("team_id", "==", teamId)
+      .where("user_id", "==", userId)
+      .limit(1);
+    const memberSnap = tx ? await tx.get(memberQuery) : await memberQuery.get();
+    const memberData = memberSnap.docs[0]?.data() as Record<string, unknown> | undefined;
+    if (
+      memberData &&
+      memberData.monthly_credit_cap !== null &&
+      memberData.monthly_credit_cap !== undefined
+    ) {
+      const parsed = Number(memberData.monthly_credit_cap);
+      memberMonthlyCap = Number.isFinite(parsed) ? parsed : null;
+    }
+  }
+
+  const rawDur = proj.duration_sec;
+  const durationSec =
+    rawDur !== null && rawDur !== undefined && Number.isFinite(Number(rawDur))
+      ? Number(rawDur)
+      : null;
+
+  return {
+    projectId,
+    userId,
+    teamId,
+    durationSec,
+    analysisCreditsCharged: Number(proj.analysis_credits_charged ?? 0) || 0,
+    analysisChargedAt:
+      typeof proj.analysis_charged_at === "string" ? proj.analysis_charged_at : null,
+    billingPlanTier: String(billingOwner.plan_tier ?? "free"),
+    billingExtraSeats: Number(billingOwner.extra_seats ?? 0) || 0,
+    billingOwnerEmail: String(billingOwner.email ?? ""),
+    memberMonthlyCap,
+  };
+}
+
+async function readCounterOrFallback(
+  key: string,
+  fallbackQuery: () => FirebaseFirestore.Query,
+  tx?: FirebaseFirestore.Transaction,
+): Promise<{ used: number; ref: FirebaseFirestore.DocumentReference }> {
+  const ref = db.collection(COLLECTIONS.creditUsageCounters).doc(key);
+  const snap = tx ? await tx.get(ref) : await ref.get();
+  if (snap.exists) {
+    const val = Number((snap.data() as Record<string, unknown>)?.used ?? 0);
+    return { used: Number.isFinite(val) ? Math.max(0, val) : 0, ref };
+  }
+  const q = fallbackQuery();
+  const ledgerSnap = tx ? await tx.get(q) : await q.get();
+  let sum = 0;
+  for (const doc of ledgerSnap.docs) {
+    sum += netLedgerDelta(doc.data() as Record<string, unknown>);
+  }
+  return { used: Math.max(0, sum), ref };
 }
 
 async function queryPeriodUsage(
-  ctx: ProjectCreditContextRow,
+  ctx: BillingContext,
   periodKey: string,
-): Promise<{ poolUsed: number; memberUsed: number }> {
-  if (ctx.team_id) {
-    const [poolRes, memberRes] = await Promise.all([
-      pool.query<{ used: string }>(
-        `SELECT ${NET_CREDITS_USED_SQL}
-         FROM credit_ledger
-         WHERE team_id = $1 AND period_key = $2`,
-        [ctx.team_id, periodKey],
+  tx?: FirebaseFirestore.Transaction,
+): Promise<{
+  poolUsed: number;
+  memberUsed: number;
+  poolRef: FirebaseFirestore.DocumentReference;
+  memberRef: FirebaseFirestore.DocumentReference | null;
+}> {
+  if (ctx.teamId) {
+    const poolKey = creditCounterKey({
+      kind: "team",
+      teamId: ctx.teamId,
+      periodKey,
+    });
+    const memberKey = creditCounterKey({
+      kind: "team_member",
+      teamId: ctx.teamId,
+      userId: ctx.userId,
+      periodKey,
+    });
+    const [poolCounter, memberCounter] = await Promise.all([
+      readCounterOrFallback(
+        poolKey,
+        () =>
+          db
+            .collection(COLLECTIONS.creditLedger)
+            .where("team_id", "==", ctx.teamId)
+            .where("period_key", "==", periodKey),
+        tx,
       ),
-      pool.query<{ used: string }>(
-        `SELECT ${NET_CREDITS_USED_SQL}
-         FROM credit_ledger
-         WHERE team_id = $1 AND user_id = $2 AND period_key = $3`,
-        [ctx.team_id, ctx.user_id, periodKey],
+      readCounterOrFallback(
+        memberKey,
+        () =>
+          db
+            .collection(COLLECTIONS.creditLedger)
+            .where("team_id", "==", ctx.teamId)
+            .where("user_id", "==", ctx.userId)
+            .where("period_key", "==", periodKey),
+        tx,
       ),
     ]);
     return {
-      poolUsed: Number.parseInt(poolRes.rows[0]?.used ?? "0", 10) || 0,
-      memberUsed: Number.parseInt(memberRes.rows[0]?.used ?? "0", 10) || 0,
+      poolUsed: poolCounter.used,
+      memberUsed: memberCounter.used,
+      poolRef: poolCounter.ref,
+      memberRef: memberCounter.ref,
     };
   }
 
-  const res = await pool.query<{ used: string }>(
-    `SELECT ${NET_CREDITS_USED_SQL}
-     FROM credit_ledger
-     WHERE user_id = $1 AND team_id IS NULL AND period_key = $2`,
-    [ctx.user_id, periodKey],
+  const userKey = creditCounterKey({
+    kind: "user",
+    userId: ctx.userId,
+    periodKey,
+  });
+  const counter = await readCounterOrFallback(
+    userKey,
+    () =>
+      db
+        .collection(COLLECTIONS.creditLedger)
+        .where("user_id", "==", ctx.userId)
+        .where("team_id", "==", null)
+        .where("period_key", "==", periodKey),
+    tx,
   );
-  const used = Number.parseInt(res.rows[0]?.used ?? "0", 10) || 0;
-  return { poolUsed: used, memberUsed: used };
+  return {
+    poolUsed: counter.used,
+    memberUsed: counter.used,
+    poolRef: counter.ref,
+    memberRef: null,
+  };
 }
 
 /**
@@ -125,12 +234,12 @@ export async function checkProjectCreditBalanceBeforeAnalysis(
   durationSecOverride?: number,
 ): Promise<{ requiredCredits: number; alreadyCharged: boolean }> {
   const ctx = await loadProjectCreditContext(projectId);
-  if (ctx.analysis_charged_at) {
+  if (ctx.analysisChargedAt) {
     return { requiredCredits: 0, alreadyCharged: true };
   }
 
   const durationSec = requirePositiveDurationSec(
-    durationSecOverride ?? ctx.duration_sec,
+    durationSecOverride ?? ctx.durationSec,
     `project ${projectId}`,
   );
   const requiredCredits = calculateVideoCredits(durationSec);
@@ -139,14 +248,14 @@ export async function checkProjectCreditBalanceBeforeAnalysis(
 
   const check = evaluateCreditCheck({
     planTier: resolveEffectivePlanTier(
-      ctx.billing_plan_tier,
-      ctx.billing_owner_email,
+      ctx.billingPlanTier,
+      ctx.billingOwnerEmail,
     ),
-    extraSeats: ctx.billing_extra_seats,
+    extraSeats: ctx.billingExtraSeats,
     usedCreditsInPeriod: usage.poolUsed,
     requiredCredits,
     alreadyCharged: false,
-    memberMonthlyCap: ctx.member_monthly_cap,
+    memberMonthlyCap: ctx.memberMonthlyCap,
     memberUsedInPeriod: usage.memberUsed,
   });
 
@@ -161,157 +270,97 @@ export async function checkProjectCreditBalanceBeforeAnalysis(
 
 /**
  * Atomically checks balance and charges credits once per project before AI analysis.
- * Subsequent re-runs, re-edits, or re-exports charge 0 credits.
+ * Uses Firestore transaction + per-period counter docs to prevent concurrent overspend.
  */
 export async function checkAndChargeProjectAnalysisCredits(
   projectId: string,
   durationSecOverride?: number,
 ): Promise<{ charged: number; alreadyCharged: boolean }> {
-  await ensureWorkerSchema();
   const periodKey = getCurrentPeriodKey();
-  const client = await pool.connect();
 
-  try {
-    await client.query("BEGIN");
-
-    const projRes = await client.query<{
-      id: string;
-      user_id: string;
-      team_id: string | null;
-      duration_sec: string | null;
-      analysis_charged_at: string | null;
-    }>(
-      `SELECT id, user_id, team_id, duration_sec, analysis_charged_at
-       FROM projects
-       WHERE id = $1
-       FOR UPDATE`,
-      [projectId],
-    );
-
-    const proj = projRes.rows[0];
-    if (!proj) {
-      throw new Error(`Project not found: ${projectId}`);
-    }
-
-    if (proj.analysis_charged_at) {
-      await client.query("COMMIT");
+  return db.runTransaction(async (tx) => {
+    const ctx = await loadProjectCreditContext(projectId, tx);
+    if (ctx.analysisChargedAt) {
       return { charged: 0, alreadyCharged: true };
     }
 
-    // Serialize balance checks and charges per billing account (team or user)
-    // so concurrent uploads/retries cannot overspend the monthly credit pool.
-    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
-      proj.team_id ?? proj.user_id,
-    ]);
-
     const durationSec = requirePositiveDurationSec(
-      durationSecOverride ?? proj.duration_sec,
+      durationSecOverride ?? ctx.durationSec,
       `project ${projectId}`,
     );
     const requiredCredits = calculateVideoCredits(durationSec);
-
-    const billingRes = await client.query<{
-      billing_plan_tier: string;
-      billing_extra_seats: number;
-      billing_owner_email: string;
-      member_monthly_cap: number | null;
-    }>(
-      `SELECT COALESCE(t_owner.plan_tier, p_owner.plan_tier) AS billing_plan_tier,
-              COALESCE(t_owner.extra_seats, p_owner.extra_seats) AS billing_extra_seats,
-              COALESCE(t_owner.email, p_owner.email) AS billing_owner_email,
-              tm.monthly_credit_cap AS member_monthly_cap
-       FROM users p_owner
-       LEFT JOIN teams t ON t.id = $2
-       LEFT JOIN users t_owner ON t_owner.id = t.owner_user_id
-       LEFT JOIN team_members tm ON tm.team_id = $2 AND tm.user_id = $1
-       WHERE p_owner.id = $1
-       LIMIT 1`,
-      [proj.user_id, proj.team_id],
-    );
-
-    const bRow = billingRes.rows[0];
-    if (!bRow) {
-      throw new Error(`Billing owner not found for project ${projectId}`);
-    }
-
-    let poolUsed = 0;
-    let memberUsed = 0;
-    if (proj.team_id) {
-      const [pUsage, mUsage] = await Promise.all([
-        client.query<{ used: string }>(
-          `SELECT ${NET_CREDITS_USED_SQL}
-           FROM credit_ledger
-           WHERE team_id = $1 AND period_key = $2`,
-          [proj.team_id, periodKey],
-        ),
-        client.query<{ used: string }>(
-          `SELECT ${NET_CREDITS_USED_SQL}
-           FROM credit_ledger
-           WHERE team_id = $1 AND user_id = $2 AND period_key = $3`,
-          [proj.team_id, proj.user_id, periodKey],
-        ),
-      ]);
-      poolUsed = Number.parseInt(pUsage.rows[0]?.used ?? "0", 10) || 0;
-      memberUsed = Number.parseInt(mUsage.rows[0]?.used ?? "0", 10) || 0;
-    } else {
-      const uRes = await client.query<{ used: string }>(
-        `SELECT ${NET_CREDITS_USED_SQL}
-         FROM credit_ledger
-         WHERE user_id = $1 AND team_id IS NULL AND period_key = $2`,
-        [proj.user_id, periodKey],
-      );
-      poolUsed = Number.parseInt(uRes.rows[0]?.used ?? "0", 10) || 0;
-      memberUsed = poolUsed;
-    }
+    const usage = await queryPeriodUsage(ctx, periodKey, tx);
 
     const check = evaluateCreditCheck({
       planTier: resolveEffectivePlanTier(
-        bRow.billing_plan_tier,
-        bRow.billing_owner_email,
+        ctx.billingPlanTier,
+        ctx.billingOwnerEmail,
       ),
-      extraSeats: bRow.billing_extra_seats,
-      usedCreditsInPeriod: poolUsed,
+      extraSeats: ctx.billingExtraSeats,
+      usedCreditsInPeriod: usage.poolUsed,
       requiredCredits,
       alreadyCharged: false,
-      memberMonthlyCap: bRow.member_monthly_cap,
-      memberUsedInPeriod: memberUsed,
+      memberMonthlyCap: ctx.memberMonthlyCap,
+      memberUsedInPeriod: usage.memberUsed,
     });
 
     if (!check.allowed) {
-      await client.query("ROLLBACK");
       throw new InsufficientCreditsError(
         check.reason || "Insufficient credits to analyze this video.",
       );
     }
 
-    await client.query(
-      `UPDATE projects
-       SET analysis_credits_charged = $1,
-           analysis_charged_at = NOW()
-       WHERE id = $2`,
-      [check.chargeAmount, projectId],
-    );
-
-    await client.query(
-      `INSERT INTO credit_ledger (user_id, team_id, project_id, amount, reason, period_key)
-       VALUES ($1, $2, $3, $4, 'project_analysis', $5)`,
-      [proj.user_id, proj.team_id, projectId, -check.chargeAmount, periodKey],
-    );
-
+    const ts = nowIso();
+    const userRef = db.collection(COLLECTIONS.users).doc(ctx.userId);
+    const userSnap = await tx.get(userRef);
+    const prevSecUsed = Number(userSnap.data()?.monthly_sec_used ?? 0) || 0;
     const usedSeconds = Math.max(1, Math.round(durationSec));
-    await client.query(
-      "UPDATE users SET monthly_sec_used = monthly_sec_used + $1 WHERE id = $2",
-      [usedSeconds, proj.user_id],
-    );
 
-    await client.query("COMMIT");
+    tx.update(db.collection(COLLECTIONS.projects).doc(projectId), {
+      analysis_credits_charged: check.chargeAmount,
+      analysis_charged_at: ts,
+      updated_at: ts,
+    });
+
+    const ledgerId = newId();
+    tx.set(db.collection(COLLECTIONS.creditLedger).doc(ledgerId), {
+      id: ledgerId,
+      user_id: ctx.userId,
+      team_id: ctx.teamId,
+      project_id: projectId,
+      amount: -check.chargeAmount,
+      reason: "project_analysis",
+      period_key: periodKey,
+      created_at: ts,
+    });
+
+    tx.set(
+      usage.poolRef,
+      {
+        used: usage.poolUsed + check.chargeAmount,
+        period_key: periodKey,
+        updated_at: ts,
+      },
+      { merge: true },
+    );
+    if (usage.memberRef) {
+      tx.set(
+        usage.memberRef,
+        {
+          used: usage.memberUsed + check.chargeAmount,
+          period_key: periodKey,
+          updated_at: ts,
+        },
+        { merge: true },
+      );
+    }
+
+    tx.update(userRef, {
+      monthly_sec_used: prevSecUsed + usedSeconds,
+    });
+
     return { charged: check.chargeAmount, alreadyCharged: false };
-  } catch (err) {
-    await client.query("ROLLBACK").catch(() => {});
-    throw err;
-  } finally {
-    client.release();
-  }
+  });
 }
 
 export interface RefundResult {
@@ -322,117 +371,138 @@ export interface RefundResult {
 
 /**
  * Idempotently refunds an analysis charge for a project that ended with no clips
- * after a final failure. Runs inside a single transaction with the project locked.
- * Reverses `monthly_sec_used` only when the refund is in the same billing period.
+ * after a final failure. Runs inside a single Firestore transaction.
  */
 export async function refundProjectAnalysisCredits(
   projectId: string,
   options?: { currentPeriodKey?: string },
 ): Promise<RefundResult> {
-  await ensureWorkerSchema();
   const currentPeriodKey = options?.currentPeriodKey ?? getCurrentPeriodKey();
-  const client = await pool.connect();
 
-  try {
-    await client.query("BEGIN");
-
-    const projRes = await client.query<{
-      id: string;
-      user_id: string;
-      team_id: string | null;
-      duration_sec: string | null;
-      analysis_credits_charged: number;
-      analysis_charged_at: string | null;
-    }>(
-      `SELECT id, user_id, team_id, duration_sec, analysis_credits_charged, analysis_charged_at
-       FROM projects
-       WHERE id = $1
-       FOR UPDATE`,
-      [projectId],
-    );
-
-    const proj = projRes.rows[0];
-    if (!proj) {
-      await client.query("COMMIT");
+  return db.runTransaction(async (tx) => {
+    const projRef = db.collection(COLLECTIONS.projects).doc(projectId);
+    const projSnap = await tx.get(projRef);
+    if (!projSnap.exists) {
       return { refunded: 0, alreadyRefunded: false, reason: "not_found" };
     }
-
-    const chargedAmount = Number(proj.analysis_credits_charged ?? 0);
+    const proj = projSnap.data() as Record<string, unknown>;
+    const chargedAmount = Number(proj.analysis_credits_charged ?? 0) || 0;
     if (!proj.analysis_charged_at || chargedAmount <= 0) {
-      await client.query("COMMIT");
       return { refunded: 0, alreadyRefunded: true, reason: "not_charged" };
     }
 
-    const clipCheck = await client.query<{ exists: number }>(
-      "SELECT 1 AS exists FROM clips WHERE project_id = $1 LIMIT 1",
-      [projectId],
+    const clipSnap = await tx.get(
+      db
+        .collection(COLLECTIONS.clips)
+        .where("project_id", "==", projectId)
+        .limit(1),
     );
-    if (clipCheck.rows.length > 0) {
-      await client.query("COMMIT");
+    if (!clipSnap.empty) {
       return { refunded: 0, alreadyRefunded: false, reason: "has_clips" };
     }
 
-    const chargeRes = await client.query<{
-      user_id: string;
-      team_id: string | null;
-      period_key: string;
-      amount: number;
-    }>(
-      `SELECT user_id, team_id, period_key, amount
-       FROM credit_ledger
-       WHERE project_id = $1
-         AND reason = 'project_analysis'
-         AND amount < 0
-       ORDER BY created_at DESC
-       LIMIT 1`,
-      [projectId],
+    const chargeSnap = await tx.get(
+      db
+        .collection(COLLECTIONS.creditLedger)
+        .where("project_id", "==", projectId)
+        .where("reason", "==", "project_analysis"),
     );
+    const chargeDocs = chargeSnap.docs
+      .map((d) => d.data() as Record<string, unknown>)
+      .filter((d) => Number(d.amount ?? 0) < 0)
+      .sort((a, b) =>
+        String(b.created_at ?? "").localeCompare(String(a.created_at ?? "")),
+      );
+    const chargeRow = chargeDocs[0];
 
-    const chargeRow = chargeRes.rows[0];
-    const refundUserId = chargeRow?.user_id ?? proj.user_id;
-    const refundTeamId = chargeRow ? chargeRow.team_id : proj.team_id;
-    const refundPeriodKey = chargeRow?.period_key ?? currentPeriodKey;
+    const refundUserId = String(chargeRow?.user_id ?? proj.user_id ?? "");
+    const refundTeamId = chargeRow
+      ? (typeof chargeRow.team_id === "string" && chargeRow.team_id
+          ? chargeRow.team_id
+          : null)
+      : (typeof proj.team_id === "string" && proj.team_id ? proj.team_id : null);
+    const refundPeriodKey = String(chargeRow?.period_key ?? currentPeriodKey);
     const refundAmount = chargeRow
-      ? Math.max(0, Math.abs(Number(chargeRow.amount)))
+      ? Math.max(0, Math.abs(Number(chargeRow.amount ?? 0)))
       : Math.max(0, chargedAmount);
 
-    if (refundAmount > 0) {
-      await client.query(
-        `INSERT INTO credit_ledger (user_id, team_id, project_id, amount, reason, period_key)
-         VALUES ($1, $2, $3, $4, 'analysis_refund', $5)`,
-        [refundUserId, refundTeamId, projectId, refundAmount, refundPeriodKey],
-      );
-    }
+    const ctxForUsage: BillingContext = {
+      projectId,
+      userId: refundUserId,
+      teamId: refundTeamId,
+      durationSec: null,
+      analysisCreditsCharged: chargedAmount,
+      analysisChargedAt: String(proj.analysis_charged_at),
+      billingPlanTier: "free",
+      billingExtraSeats: 0,
+      billingOwnerEmail: "",
+      memberMonthlyCap: null,
+    };
+    const usage = await queryPeriodUsage(ctxForUsage, refundPeriodKey, tx);
 
-    await client.query(
-      `UPDATE projects
-       SET analysis_credits_charged = 0,
-           analysis_charged_at = NULL
-       WHERE id = $1`,
-      [projectId],
-    );
-
-    const durationSec = Number.parseFloat(proj.duration_sec ?? "0");
+    let userRef: FirebaseFirestore.DocumentReference | null = null;
+    let prevSecUsed = 0;
+    const durationSec = Number.parseFloat(String(proj.duration_sec ?? "0"));
     if (
       refundPeriodKey === currentPeriodKey &&
       Number.isFinite(durationSec) &&
-      durationSec > 0
+      durationSec > 0 &&
+      refundUserId
     ) {
-      const usedSeconds = Math.max(1, Math.round(durationSec));
-      await client.query(
-        `UPDATE users
-         SET monthly_sec_used = GREATEST(0, monthly_sec_used - $1)
-         WHERE id = $2`,
-        [usedSeconds, refundUserId],
-      );
+      userRef = db.collection(COLLECTIONS.users).doc(refundUserId);
+      const userSnap = await tx.get(userRef);
+      prevSecUsed = Number(userSnap.data()?.monthly_sec_used ?? 0) || 0;
     }
 
-    await client.query("COMMIT");
+    const ts = nowIso();
+    if (refundAmount > 0) {
+      const ledgerId = newId();
+      tx.set(db.collection(COLLECTIONS.creditLedger).doc(ledgerId), {
+        id: ledgerId,
+        user_id: refundUserId,
+        team_id: refundTeamId,
+        project_id: projectId,
+        amount: refundAmount,
+        reason: "analysis_refund",
+        period_key: refundPeriodKey,
+        created_at: ts,
+      });
+
+      tx.set(
+        usage.poolRef,
+        {
+          used: Math.max(0, usage.poolUsed - refundAmount),
+          period_key: refundPeriodKey,
+          updated_at: ts,
+        },
+        { merge: true },
+      );
+      if (usage.memberRef) {
+        tx.set(
+          usage.memberRef,
+          {
+            used: Math.max(0, usage.memberUsed - refundAmount),
+            period_key: refundPeriodKey,
+            updated_at: ts,
+          },
+          { merge: true },
+        );
+      }
+    }
+
+    tx.update(projRef, {
+      analysis_credits_charged: 0,
+      analysis_charged_at: null,
+      updated_at: ts,
+    });
+
+    if (userRef) {
+      const usedSeconds = Math.max(1, Math.round(durationSec));
+      tx.update(userRef, {
+        monthly_sec_used: Math.max(0, prevSecUsed - usedSeconds),
+      });
+    }
+
     return { refunded: refundAmount, alreadyRefunded: false };
-  } catch (err) {
-    await client.query("ROLLBACK").catch(() => {});
-    throw err;
-  } finally {
-    client.release();
-  }
+  });
 }

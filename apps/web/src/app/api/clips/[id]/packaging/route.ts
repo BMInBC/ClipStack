@@ -17,8 +17,9 @@ import {
   type TargetPlatform,
   type WordToken,
 } from "@clipstack/shared";
+import { getJsonFromS3 } from "@clipstack/shared/storage";
 import { requireAuthenticatedUser } from "@/lib/auth";
-import { pool } from "@/lib/db";
+import { COLLECTIONS, db } from "@/lib/db";
 import { syncWebProjectEditTimeline } from "@/lib/timeline-sync";
 import {
   requireProjectRole,
@@ -137,40 +138,43 @@ export async function POST(
     }
 
     const { id } = await context.params;
-    const clipRes = await pool.query<{
-      id: string;
-      project_id: string;
-      title: string;
-      hook_reason: string;
-      start_sec: string;
-      end_sec: string;
-      segments: ClipSegment[] | null;
-      layout_mode: LayoutMode;
-      crop_config: { xOffsetRatio?: number; autoTrack?: boolean } | null;
-      caption_preset: string;
-      edit_data: Partial<ClipEditData> | null;
-      words: WordToken[] | null;
-    }>(
-      `SELECT c.id, c.project_id, c.title, c.hook_reason, c.start_sec, c.end_sec,
-              c.segments, c.layout_mode, c.crop_config, c.caption_preset, c.edit_data,
-              t.words
-       FROM clips c
-       LEFT JOIN transcripts t ON t.project_id = c.project_id
-       WHERE c.id = $1`,
-      [id],
-    );
-
-    const clip = clipRes.rows[0];
-    if (!clip) {
+    const clipSnap = await db.collection(COLLECTIONS.clips).doc(id).get();
+    if (!clipSnap.exists) {
       return NextResponse.json({ error: "Clip not found" }, { status: 404 });
     }
+    const cData = clipSnap.data() as Record<string, unknown>;
+    const projectId = String(cData.project_id ?? "");
 
-    const access = await resolveProjectAccess(auth.user.id, clip.project_id);
+    const access = await resolveProjectAccess(auth.user.id, projectId);
     if (!access) {
       return NextResponse.json({ error: "Clip not found" }, { status: 404 });
     }
     const roleErr = requireProjectRole(access.role, ["owner", "editor"]);
     if (roleErr) return roleErr;
+
+    const transcriptSnap = await db
+      .collection(COLLECTIONS.transcripts)
+      .doc(projectId)
+      .get();
+    const wordsKey = transcriptSnap.exists
+      ? (transcriptSnap.data()?.words_r2_key as string | undefined)
+      : undefined;
+    const transcriptBlob = await getJsonFromS3<{ words?: WordToken[] }>(wordsKey);
+
+    const clip = {
+      id: clipSnap.id,
+      project_id: projectId,
+      title: String(cData.title ?? ""),
+      hook_reason: String(cData.hook_reason ?? ""),
+      start_sec: String(cData.start_sec ?? "0"),
+      end_sec: String(cData.end_sec ?? "0"),
+      segments: (Array.isArray(cData.segments) ? cData.segments : null) as ClipSegment[] | null,
+      layout_mode: (cData.layout_mode as LayoutMode) || "crop_9_16",
+      crop_config: (cData.crop_config as { xOffsetRatio?: number; autoTrack?: boolean } | null) ?? null,
+      caption_preset: String(cData.caption_preset ?? "karaoke_lime"),
+      edit_data: (cData.edit_data as Partial<ClipEditData> | null) ?? null,
+      words: Array.isArray(transcriptBlob?.words) ? transcriptBlob.words : null,
+    };
 
     if (!hasPlanFeature(access.effectivePlanTier, "packaging_tool")) {
       return NextResponse.json(
@@ -323,10 +327,9 @@ export async function POST(
       packaging: nextPackaging,
     };
 
-    await pool.query("UPDATE clips SET edit_data = $1::jsonb WHERE id = $2", [
-      JSON.stringify(nextEditData),
-      id,
-    ]);
+    await db.collection(COLLECTIONS.clips).doc(id).update({
+      edit_data: nextEditData,
+    });
 
     await syncWebProjectEditTimeline(clip.project_id);
 

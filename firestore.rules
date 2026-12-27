@@ -1,0 +1,11 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // ClipStack accesses Firestore exclusively from Next.js API routes and the
+    // background worker using the Firebase Admin SDK (which bypasses rules).
+    // Denying all direct client access prevents accidental data exposure.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -11,8 +11,9 @@ import {
   matchesDomainList,
   resolveAndValidateHost,
 } from "@clipstack/shared";
+import { COLLECTIONS, nowIso } from "@clipstack/shared/firestore";
 import { uploadFileMultipartToS3 } from "@clipstack/shared/storage";
-import { pool } from "../db.js";
+import { db } from "../db.js";
 import { runFfprobe } from "../ffmpeg.js";
 import { mediaFastQueue, publishProjectEvent } from "../redis.js";
 
@@ -383,19 +384,17 @@ export async function processLinkImportJob(
   const workDir = path.join(os.tmpdir(), "jobs", `link-${projectId}`);
 
   try {
-    const projectRes = await pool.query<{ id: string; title: string }>(
-      "SELECT id, title FROM projects WHERE id = $1",
-      [projectId],
-    );
-    const project = projectRes.rows[0];
-    if (!project) {
+    const projectSnap = await db.collection(COLLECTIONS.projects).doc(projectId).get();
+    if (!projectSnap.exists) {
       throw new Error(`Project not found: ${projectId}`);
     }
+    const project = projectSnap.data() as { title?: string };
 
-    await pool.query(
-      "UPDATE projects SET status = 'ingesting', error_message = NULL WHERE id = $1",
-      [projectId],
-    );
+    await db.collection(COLLECTIONS.projects).doc(projectId).update({
+      status: "ingesting",
+      error_message: null,
+      updated_at: nowIso(),
+    });
     await publishProjectEvent({
       type: "project.status",
       projectId,
@@ -438,10 +437,10 @@ export async function processLinkImportJob(
           .trim()
           .slice(0, 160);
         if (cleanTitle) {
-          await pool.query("UPDATE projects SET title = $1 WHERE id = $2", [
-            cleanTitle,
-            projectId,
-          ]);
+          await db.collection(COLLECTIONS.projects).doc(projectId).update({
+            title: cleanTitle,
+            updated_at: nowIso(),
+          });
         }
       }
     }
@@ -456,18 +455,23 @@ export async function processLinkImportJob(
     // Stream into S3 using the existing 10 MiB multipart chunked flow
     await uploadFileMultipartToS3(sourceKey, tempPath, mimeType);
 
-    await pool.query(
-      "UPDATE projects SET source_r2_key = $1 WHERE id = $2",
-      [sourceKey, projectId],
-    );
+    await db.collection(COLLECTIONS.projects).doc(projectId).update({
+      source_r2_key: sourceKey,
+      updated_at: nowIso(),
+    });
 
     await mediaFastQueue.add("ingest", { projectId });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    await pool.query(
-      "UPDATE projects SET status = 'failed', error_message = $1 WHERE id = $2",
-      [message.slice(0, 1000), projectId],
-    );
+    await db
+      .collection(COLLECTIONS.projects)
+      .doc(projectId)
+      .update({
+        status: "failed",
+        error_message: message.slice(0, 1000),
+        updated_at: nowIso(),
+      })
+      .catch(() => {});
     await publishProjectEvent({
       type: "project.status",
       projectId,

@@ -14,7 +14,8 @@ import {
   type TranscribeJobPayload,
   type YoutubeImportJobPayload,
 } from "@clipstack/shared";
-import { pool } from "./db.js";
+import { COLLECTIONS } from "@clipstack/shared/firestore";
+import { db } from "./db.js";
 import { processAnalyzeJob } from "./processors/analyze.js";
 import {
   ensureRetentionSchema,
@@ -158,11 +159,8 @@ async function reconcileFailedJob(
     if (!(await isActivePipelineRun(projectId, runId))) {
       return;
     }
-    const res = await pool.query<{ status: string }>(
-      "SELECT status FROM projects WHERE id = $1",
-      [projectId],
-    );
-    if (res.rows[0]?.status === expectedStatus) {
+    const snap = await db.collection(COLLECTIONS.projects).doc(projectId).get();
+    if (snap.data()?.status === expectedStatus) {
       await markProjectFailed(projectId, err.message, { runId });
     }
     if (jobName === "analyze") {
@@ -209,13 +207,16 @@ renderWorker.on("failed", (job, err) => {
   if (typeof projectId !== "string" || typeof clipId !== "string") return;
   void (async () => {
     try {
-      const res = await pool.query<{ id: string }>(
-        `UPDATE clips SET status = 'failed'
-         WHERE id = $1 AND status IN ('queued', 'rendering')
-         RETURNING id`,
-        [clipId],
-      );
-      if (res.rowCount) {
+      const clipRef = db.collection(COLLECTIONS.clips).doc(clipId);
+      const updated = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(clipRef);
+        if (!snap.exists) return false;
+        const st = snap.data()?.status;
+        if (st !== "queued" && st !== "rendering") return false;
+        tx.update(clipRef, { status: "failed" });
+        return true;
+      });
+      if (updated) {
         await publishProjectEvent({
           type: "clip.progress",
           projectId,
@@ -289,7 +290,6 @@ async function shutdown(signal: string): Promise<void> {
     mediaFastQueue.close(),
     mediaRenderQueue.close(),
     pubRedis.quit(),
-    pool.end(),
   ]);
   console.log("[clipstack-worker] graceful shutdown complete");
   process.exit(0);
