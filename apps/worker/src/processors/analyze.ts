@@ -1141,7 +1141,10 @@ export function buildClipViralityScore(
   };
 }
 
-export async function syncProjectEditTimeline(projectId: string): Promise<void> {
+export async function syncProjectEditTimeline(
+  projectId: string,
+  wordsOverride?: WordToken[],
+): Promise<void> {
   const projRes = await pool.query<{
     source_r2_key: string | null;
     proxy_r2_key: string | null;
@@ -1158,11 +1161,15 @@ export async function syncProjectEditTimeline(projectId: string): Promise<void> 
   const proj = projRes.rows[0];
   if (!proj) return;
 
-  const [transcriptRes, clipsRes] = await Promise.all([
-    pool.query<{ words: WordToken[] }>(
-      "SELECT words FROM transcripts WHERE project_id = $1",
-      [projectId],
-    ),
+  const [transcriptWords, clipsRes] = await Promise.all([
+    wordsOverride
+      ? Promise.resolve(wordsOverride)
+      : pool
+          .query<{ words: WordToken[] }>(
+            "SELECT words FROM transcripts WHERE project_id = $1",
+            [projectId],
+          )
+          .then((r) => (Array.isArray(r.rows[0]?.words) ? r.rows[0]!.words : [])),
     pool.query<{
       id: string;
       title: string;
@@ -1191,9 +1198,7 @@ export async function syncProjectEditTimeline(projectId: string): Promise<void> 
       width: proj.width ?? 1920,
       height: proj.height ?? 1080,
     },
-    words: Array.isArray(transcriptRes.rows[0]?.words)
-      ? transcriptRes.rows[0]!.words
-      : [],
+    words: transcriptWords,
     clips: clipsRes.rows.map((c) => ({
       id: c.id,
       title: c.title,
@@ -1419,9 +1424,8 @@ export async function processAnalyzeJob(
     }
 
     const transcriptRes = await pool.query<{
-      full_text: string;
       words: WordToken[];
-    }>("SELECT full_text, words FROM transcripts WHERE project_id = $1", [
+    }>("SELECT words FROM transcripts WHERE project_id = $1", [
       projectId,
     ]);
     const transcript = transcriptRes.rows[0];
@@ -1753,7 +1757,7 @@ export async function processAnalyzeJob(
       progress.stop();
       return;
     }
-    await syncProjectEditTimeline(projectId);
+    await syncProjectEditTimeline(projectId, words);
 
     progress.stop();
     await recordStageTiming({

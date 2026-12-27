@@ -35,7 +35,9 @@ export async function GET(
 
     const { id } = await context.params;
 
-    const access = await resolveProjectAccess(auth.user.id, id);
+    const access = await resolveProjectAccess(auth.user.id, id, {
+      includeFaceTrack: true,
+    });
     if (!access) {
       return NextResponse.json({ error: "Project not found" }, { status: 404 });
     }
@@ -43,7 +45,7 @@ export async function GET(
 
     const [transcriptRes, clipsRes, kitRes] = await Promise.all([
       pool.query(
-        "SELECT id, language, full_text, words, timing_granularity FROM transcripts WHERE project_id = $1",
+        "SELECT id, language, words, timing_granularity FROM transcripts WHERE project_id = $1",
         [id],
       ),
       pool.query(
@@ -237,7 +239,6 @@ export async function GET(
         ? {
             id: transcriptRow.id,
             language: transcriptRow.language,
-            full_text: transcriptRow.full_text,
             words: Array.isArray(transcriptRow.words) ? transcriptRow.words : [],
             timing_granularity:
               transcriptRow.timing_granularity === "segment" ||

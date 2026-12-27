@@ -152,7 +152,9 @@ export default function DashboardPage() {
 
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [loadingProjects, setLoadingProjects] = useState(true);
+  const [projectsError, setProjectsError] = useState<string | null>(null);
   const [deletingProjectId, setDeletingProjectId] = useState<string | null>(null);
+  const fetchProjectsInFlightRef = useRef<boolean>(false);
 
   const [sourceMode, setSourceMode] = useState<"upload" | "link">("upload");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -183,13 +185,22 @@ export default function DashboardPage() {
   const isAccountSuspended = Boolean(profile?.suspended_at);
 
   const fetchProjects = useCallback(async () => {
+    if (fetchProjectsInFlightRef.current) return;
+    fetchProjectsInFlightRef.current = true;
     try {
       const res = await fetch("/api/projects", { cache: "no-store" });
-      if (!res.ok) return;
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        setProjectsError(
+          errData.error || "Unable to load your projects right now. Please try again.",
+        );
+        return;
+      }
       const data = (await res.json()) as {
         projects: ProjectSummary[];
         planSummary?: DashboardPlanSummary;
       };
+      setProjectsError(null);
       setProjects(data.projects || []);
       if (data.planSummary) {
         setPlanSummary(data.planSummary);
@@ -199,7 +210,12 @@ export default function DashboardPage() {
             : prev,
         );
       }
+    } catch {
+      setProjectsError(
+        "Unable to load your projects right now. Check your connection and try again.",
+      );
     } finally {
+      fetchProjectsInFlightRef.current = false;
       setLoadingProjects(false);
     }
   }, []);
@@ -309,10 +325,46 @@ export default function DashboardPage() {
 
   useEffect(() => {
     if (!hasInFlightProjects) return;
-    const timer = setInterval(() => {
-      void fetchProjects();
-    }, 4000);
-    return () => clearInterval(timer);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleNext = () => {
+      if (cancelled || document.visibilityState === "hidden") return;
+      timer = setTimeout(() => {
+        if (cancelled || document.visibilityState === "hidden") return;
+        void fetchProjects().finally(() => {
+          scheduleNext();
+        });
+      }, 12_000);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        return;
+      }
+      if (!cancelled) {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        void fetchProjects().finally(() => {
+          scheduleNext();
+        });
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    scheduleNext();
+
+    return () => {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
   }, [hasInFlightProjects, fetchProjects]);
 
   const handleDeleteProject = async (proj: ProjectSummary) => {
@@ -1251,6 +1303,27 @@ export default function DashboardPage() {
                     className="glass-card-subtle h-16 animate-pulse rounded-2xl px-5"
                   />
                 ))}
+              </div>
+            ) : projectsError && projects.length === 0 ? (
+              <div className="glass-card mt-5 flex flex-col items-center justify-center rounded-[28px] border border-red-200/80 p-12 text-center">
+                <Icon
+                  icon="solar:danger-triangle-linear"
+                  className="h-10 w-10 text-red-500"
+                />
+                <p className="mt-3 text-base font-medium text-[#111111]">
+                  Could not load your projects
+                </p>
+                <p className="mt-1 max-w-md text-xs text-[#6f6f6d]">
+                  {projectsError} Your projects have not been deleted.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void fetchProjects()}
+                  className="mt-4 inline-flex items-center gap-1.5 rounded-full bg-[#111111] px-4 py-2 text-xs font-medium text-white hover:bg-[#222222]"
+                >
+                  <Icon icon="solar:refresh-linear" className="h-3.5 w-3.5" />
+                  Try again
+                </button>
               </div>
             ) : projects.length === 0 ? (
               <div className="glass-card mt-5 flex flex-col items-center justify-center rounded-[28px] p-12 text-center">

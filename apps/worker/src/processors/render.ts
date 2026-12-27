@@ -396,7 +396,8 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
       width: number | null;
       height: number | null;
       team_id: string | null;
-      edit_timeline: EditTimeline | null;
+      timeline_clip: EditTimeline["clips"][number] | null;
+      timeline_duration_ms: number | null;
       user_brand_kit: Partial<BrandKit> | null;
       team_brand_kit: Partial<BrandKit> | null;
       billing_plan_tier: string;
@@ -415,7 +416,17 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
               p.width,
               p.height,
               p.team_id,
-              p.edit_timeline,
+              (
+                SELECT elem
+                FROM jsonb_array_elements(COALESCE(p.edit_timeline->'clips', '[]'::jsonb)) AS elem
+                WHERE elem->>'id' = c.id::text
+                LIMIT 1
+              ) AS timeline_clip,
+              CASE
+                WHEN (p.edit_timeline->'source'->>'duration_ms') ~ '^[0-9]+(\\.[0-9]+)?$'
+                  THEN (p.edit_timeline->'source'->>'duration_ms')::numeric
+                ELSE NULL
+              END AS timeline_duration_ms,
               u.brand_kit AS user_brand_kit,
               t_team.brand_kit AS team_brand_kit,
               COALESCE(t_owner.plan_tier, u.plan_tier) AS billing_plan_tier,
@@ -448,9 +459,7 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
     const planCfg = getPlanConfig(effectivePlan);
 
     // Prefer unified EditTimeline instruction clip when present, then clips.edit_data, then legacy columns
-    const timelineClip =
-      payload.timelineClip ??
-      row.edit_timeline?.clips?.find((tc) => tc.id === clipId);
+    const timelineClip = payload.timelineClip ?? row.timeline_clip ?? undefined;
 
     const editData = normalizeClipEditData({
       raw: (timelineClip ?? row.edit_data ?? {}) as Partial<ClipEditData>,
@@ -504,8 +513,8 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
           );
 
     const words = Array.isArray(row.words) ? row.words : [];
-    const timelineDurationSec = row.edit_timeline?.source?.duration_ms
-      ? row.edit_timeline.source.duration_ms / 1000
+    const timelineDurationSec = row.timeline_duration_ms
+      ? Number(row.timeline_duration_ms) / 1000
       : null;
 
     const brandKitsAllowed = hasPlanFeature(effectivePlan, "brand_kits");

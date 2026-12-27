@@ -97,17 +97,23 @@ export async function POST(
     const durationSec = Number.parseFloat(row.duration_sec ?? "0") || 0;
     let hasUsableTranscript = row.has_transcript;
     if (hasUsableTranscript && durationSec > 120) {
-      const tr = await pool.query<{ words: unknown }>(
-        "SELECT words FROM transcripts WHERE project_id = $1",
+      const tr = await pool.query<{ word_count: number; last_end: string | null }>(
+        `SELECT CASE WHEN jsonb_typeof(words) = 'array' THEN jsonb_array_length(words) ELSE 0 END::int AS word_count,
+                CASE
+                  WHEN jsonb_typeof(words) = 'array' THEN (
+                    SELECT MAX((elem->>'e')::numeric)
+                    FROM jsonb_array_elements(words) AS elem
+                    WHERE elem ? 'e' AND (elem->>'e') ~ '^-?[0-9]+(\\.[0-9]+)?$'
+                  )
+                  ELSE NULL
+                END::text AS last_end
+         FROM transcripts
+         WHERE project_id = $1`,
         [id],
       );
-      const rawWords = tr.rows[0]?.words;
-      const words = Array.isArray(rawWords) ? rawWords : [];
-      const lastEnd = words.reduce((max, w) => {
-        const end = Number((w as { e?: unknown } | null)?.e);
-        return Number.isFinite(end) ? Math.max(max, end) : max;
-      }, 0);
-      if (words.length === 0 || lastEnd < durationSec * 0.6) {
+      const wordCount = Number(tr.rows[0]?.word_count ?? 0);
+      const lastEnd = Number.parseFloat(tr.rows[0]?.last_end ?? "0") || 0;
+      if (wordCount === 0 || lastEnd < durationSec * 0.6) {
         hasUsableTranscript = false;
       }
     }

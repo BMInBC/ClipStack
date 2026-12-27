@@ -371,6 +371,10 @@ export default function ProjectStudioPage() {
   const [stuckClock, setStuckClock] = useState(() => Date.now());
   const lastProgressSignalKeyRef = useRef("");
   const activeRunIdRef = useRef<string | null>(null);
+  const prevProjectStatusRef = useRef<ProjectStatus | null>(null);
+  const fullLoadInFlightRef = useRef<boolean>(false);
+  const statusPollInFlightRef = useRef<boolean>(false);
+  const stageEnteredAtRef = useRef<number>(Date.now());
   const [retrying, setRetrying] = useState(false);
   const [retryError, setRetryError] = useState<string | null>(null);
   const [reprocessBusy, setReprocessBusy] = useState<
@@ -470,7 +474,107 @@ export default function ProjectStudioPage() {
 
   const { refreshSession, signOut } = useAuth();
 
+  const applyProjectStatusSnapshot = useCallback(
+    (incoming: {
+      status: ProjectStatus;
+      progress_percent?: number | null;
+      progress_label?: string | null;
+      error_message?: string | null;
+      pipeline_run_id?: string | null;
+      duration_sec?: number | null;
+      queue_state?: "active" | "waiting" | "delayed" | "none";
+      eta?: ProcessingTimeEstimate | null;
+      stage_started_at?: string | null;
+      updated_at?: string | null;
+    }) => {
+      const incomingRunId = incoming.pipeline_run_id ?? null;
+      const runChanged = Boolean(
+        incomingRunId &&
+          activeRunIdRef.current &&
+          incomingRunId !== activeRunIdRef.current,
+      );
+      if (incomingRunId) {
+        activeRunIdRef.current = incomingRunId;
+      }
+
+      const prevStatus = prevProjectStatusRef.current;
+      if (prevStatus !== incoming.status || runChanged) {
+        prevProjectStatusRef.current = incoming.status;
+        stageEnteredAtRef.current = Date.now();
+      }
+
+      const signalKey = `${incomingRunId ?? ""}:${incoming.status}:${incoming.progress_percent ?? ""}:${incoming.progress_label ?? ""}:${incoming.queue_state ?? ""}`;
+      if (signalKey !== lastProgressSignalKeyRef.current) {
+        const isFirstSignal = lastProgressSignalKeyRef.current === "";
+        lastProgressSignalKeyRef.current = signalKey;
+        const updatedMs = incoming.updated_at
+          ? Date.parse(incoming.updated_at)
+          : NaN;
+        setLastProgressSignalAt(
+          isFirstSignal && Number.isFinite(updatedMs)
+            ? Math.min(Date.now(), updatedMs)
+            : Date.now(),
+        );
+      }
+
+      if (
+        (incoming.status === "ingesting" ||
+          incoming.status === "transcribing" ||
+          incoming.status === "analyzing") &&
+        typeof incoming.progress_percent === "number"
+      ) {
+        const incomingPct = Math.min(
+          100,
+          Math.max(0, Math.round(incoming.progress_percent)),
+        );
+        const incomingStatus = incoming.status;
+        const isRetryingLabel = Boolean(
+          incoming.progress_label?.toLowerCase().startsWith("retrying"),
+        );
+        setStageProgress((prev) => {
+          const existing = runChanged ? undefined : prev[incomingStatus];
+          const incomingLabel = incoming.progress_label ?? existing?.label;
+          if (
+            !runChanged &&
+            !isRetryingLabel &&
+            existing &&
+            existing.real === incomingPct &&
+            (!incoming.progress_label ||
+              existing.label === incoming.progress_label)
+          ) {
+            return prev;
+          }
+          const shouldReset =
+            runChanged ||
+            isRetryingLabel ||
+            (existing !== undefined &&
+              typeof existing.real === "number" &&
+              incomingPct < existing.real &&
+              Boolean(incoming.progress_label) &&
+              existing.label !== incoming.progress_label);
+          return {
+            ...(runChanged ? {} : prev),
+            [incomingStatus]: {
+              percent: shouldReset
+                ? incomingPct
+                : Math.max(existing?.percent ?? 0, incomingPct),
+              label: incomingLabel,
+              real: shouldReset
+                ? incomingPct
+                : Math.max(existing?.real ?? 0, incomingPct),
+            },
+          };
+        });
+      }
+
+      return { prevStatus, runChanged };
+    },
+    [],
+  );
+
   const loadProject = useCallback(async () => {
+    if (fullLoadInFlightRef.current) return;
+    fullLoadInFlightRef.current = true;
     try {
       let res = await fetch(`/api/projects/${projectId}`, {
         cache: "no-store",
@@ -508,79 +612,7 @@ export default function ProjectStudioPage() {
         access?: StudioAccessInfo;
       };
 
-      const incomingProject = data.project;
-      const incomingRunId = incomingProject.pipeline_run_id ?? null;
-      const runChanged = Boolean(
-        incomingRunId &&
-          activeRunIdRef.current &&
-          incomingRunId !== activeRunIdRef.current,
-      );
-      if (incomingRunId) {
-        activeRunIdRef.current = incomingRunId;
-      }
-      const signalKey = `${incomingRunId ?? ""}:${incomingProject.status}:${incomingProject.progress_percent ?? ""}:${incomingProject.progress_label ?? ""}:${incomingProject.queue_state ?? ""}`;
-      if (signalKey !== lastProgressSignalKeyRef.current) {
-        const isFirstSignal = lastProgressSignalKeyRef.current === "";
-        lastProgressSignalKeyRef.current = signalKey;
-        const updatedMs = incomingProject.updated_at
-          ? Date.parse(incomingProject.updated_at)
-          : NaN;
-        setLastProgressSignalAt(
-          isFirstSignal && Number.isFinite(updatedMs)
-            ? Math.min(Date.now(), updatedMs)
-            : Date.now(),
-        );
-      }
-      if (
-        (incomingProject.status === "ingesting" ||
-          incomingProject.status === "transcribing" ||
-          incomingProject.status === "analyzing") &&
-        typeof incomingProject.progress_percent === "number"
-      ) {
-        const incomingPct = Math.min(
-          100,
-          Math.max(0, Math.round(incomingProject.progress_percent)),
-        );
-        const incomingStatus = incomingProject.status;
-        const isRetryingLabel = Boolean(
-          incomingProject.progress_label?.toLowerCase().startsWith("retrying"),
-        );
-        setStageProgress((prev) => {
-          const existing = runChanged ? undefined : prev[incomingStatus];
-          const incomingLabel =
-            incomingProject.progress_label ?? existing?.label;
-          if (
-            !runChanged &&
-            !isRetryingLabel &&
-            existing &&
-            existing.real === incomingPct &&
-            (!incomingProject.progress_label ||
-              existing.label === incomingProject.progress_label)
-          ) {
-            return prev;
-          }
-          const shouldReset =
-            runChanged ||
-            isRetryingLabel ||
-            (existing !== undefined &&
-              typeof existing.real === "number" &&
-              incomingPct < existing.real &&
-              Boolean(incomingProject.progress_label) &&
-              existing.label !== incomingProject.progress_label);
-          return {
-            ...(runChanged ? {} : prev),
-            [incomingStatus]: {
-              percent: shouldReset
-                ? incomingPct
-                : Math.max(existing?.percent ?? 0, incomingPct),
-              label: incomingLabel,
-              real: shouldReset
-                ? incomingPct
-                : Math.max(existing?.real ?? 0, incomingPct),
-            },
-          };
-        });
-      }
+      applyProjectStatusSnapshot(data.project);
       setProject((prev) => ({
         ...data.project,
         proxy_url:
@@ -639,9 +671,84 @@ export default function ProjectStudioPage() {
     } catch (err) {
       setFetchError(err instanceof Error ? err.message : "Failed to load project");
     } finally {
+      fullLoadInFlightRef.current = false;
       setLoading(false);
     }
-  }, [projectId, refreshSession, signOut]);
+  }, [applyProjectStatusSnapshot, projectId, refreshSession, signOut]);
+
+  // Lightweight status-only poll: never fetches transcript, words, timeline, or clips.
+  const loadProjectStatus = useCallback(async () => {
+    if (statusPollInFlightRef.current) return;
+    statusPollInFlightRef.current = true;
+    try {
+      let res = await fetch(`/api/projects/${projectId}/status`, {
+        cache: "no-store",
+      });
+      if (res.status === 401) {
+        const refreshed = await refreshSession();
+        if (!refreshed) return;
+        res = await fetch(`/api/projects/${projectId}/status`, {
+          cache: "no-store",
+        });
+        if (res.status === 401) {
+          const returnTo =
+            typeof window !== "undefined"
+              ? `${window.location.pathname}${window.location.search}`
+              : `/projects/${projectId}`;
+          await signOut({ redirectNext: returnTo });
+          return;
+        }
+      }
+      if (!res.ok) return;
+      const snap = (await res.json()) as {
+        status: ProjectStatus;
+        progress_percent: number | null;
+        progress_label: string | null;
+        error_message: string | null;
+        pipeline_run_id: string | null;
+        duration_sec: number | null;
+        queue_state: "active" | "waiting" | "delayed" | "none";
+        eta: ProcessingTimeEstimate | null;
+        stage_started_at: string | null;
+        updated_at: string | null;
+      };
+
+      const { prevStatus } = applyProjectStatusSnapshot(snap);
+      setProject((prev) =>
+        prev
+          ? {
+              ...prev,
+              status: snap.status,
+              progress_percent: snap.progress_percent,
+              progress_label: snap.progress_label,
+              error_message: snap.error_message,
+              pipeline_run_id: snap.pipeline_run_id,
+              duration_sec: snap.duration_sec ?? prev.duration_sec,
+              queue_state: snap.queue_state,
+              eta: snap.eta,
+              stage_started_at: snap.stage_started_at,
+              updated_at: snap.updated_at,
+            }
+          : prev,
+      );
+
+      // Reload the full project ONLY when something material finished/changed
+      // (ready/failed, or ingest finished so proxy_url/duration_sec become available).
+      const statusChanged = prevStatus !== null && prevStatus !== snap.status;
+      if (
+        statusChanged &&
+        (snap.status === "ready" ||
+          snap.status === "failed" ||
+          (prevStatus === "ingesting" && snap.status === "transcribing"))
+      ) {
+        void loadProject();
+      }
+    } catch {
+      // Transient poll failure; next scheduled status poll will retry.
+    } finally {
+      statusPollInFlightRef.current = false;
+    }
+  }, [applyProjectStatusSnapshot, loadProject, projectId, refreshSession, signOut]);
 
   useEffect(() => {
     void loadProject();
@@ -716,6 +823,11 @@ export default function ProjectStudioPage() {
               };
             });
           }
+          const prevStatus = prevProjectStatusRef.current;
+          prevProjectStatusRef.current = nextStatus;
+          if (prevStatus !== nextStatus) {
+            stageEnteredAtRef.current = Date.now();
+          }
           setProject((prev) =>
             prev
               ? {
@@ -725,11 +837,13 @@ export default function ProjectStudioPage() {
                 }
               : prev,
           );
+          // Only reload full project data when a stage transition produces new heavy data
+          // (ingest -> transcribing gives proxy_url/duration; ready/failed gives clips/final state).
           if (
-            nextStatus === "transcribing" ||
-            nextStatus === "analyzing" ||
-            nextStatus === "ready" ||
-            nextStatus === "failed"
+            prevStatus !== nextStatus &&
+            (nextStatus === "ready" ||
+              nextStatus === "failed" ||
+              (prevStatus === "ingesting" && nextStatus === "transcribing"))
           ) {
             void loadProject();
           }
@@ -810,11 +924,58 @@ export default function ProjectStudioPage() {
 
   useEffect(() => {
     if (!hasActiveWork) return;
-    const timer = setInterval(() => {
-      void loadProject();
-    }, isRemixing ? 2500 : 3000);
-    return () => clearInterval(timer);
-  }, [hasActiveWork, isRemixing, loadProject]);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const getPollDelayMs = () => {
+      if (isRemixing) return 6_000;
+      if (isProcessingProject) {
+        const elapsedInStageMs = Math.max(0, Date.now() - stageEnteredAtRef.current);
+        if (elapsedInStageMs > 120_000) return 25_000;
+        if (elapsedInStageMs > 30_000) return 15_000;
+        return 8_000;
+      }
+      return 10_000;
+    };
+
+    const scheduleNext = () => {
+      if (cancelled || document.visibilityState === "hidden") return;
+      timer = setTimeout(() => {
+        if (cancelled || document.visibilityState === "hidden") return;
+        void loadProjectStatus().finally(() => {
+          scheduleNext();
+        });
+      }, getPollDelayMs());
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        return;
+      }
+      if (!cancelled) {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        void loadProjectStatus().finally(() => {
+          scheduleNext();
+        });
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    scheduleNext();
+
+    return () => {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [hasActiveWork, isProcessingProject, isRemixing, loadProjectStatus]);
 
   const singleClips = useMemo(
     () =>

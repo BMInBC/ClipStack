@@ -12,7 +12,9 @@ export async function GET(
     if (auth.response) return auth.response;
 
     const { id } = await context.params;
-    const access = await resolveProjectAccess(auth.user.id, id);
+    const access = await resolveProjectAccess(auth.user.id, id, {
+      includeEditTimeline: true,
+    });
     if (!access) {
       return NextResponse.json({ error: "Project not found" }, { status: 404 });
     }

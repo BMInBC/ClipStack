@@ -236,11 +236,20 @@ export interface ProjectAccessContext {
   teamId: string | null;
 }
 
+export interface ResolveProjectAccessOptions {
+  includeFaceTrack?: boolean;
+  includeEditTimeline?: boolean;
+}
+
 export async function resolveProjectAccess(
   userId: string,
   projectId: string,
+  options?: ResolveProjectAccessOptions,
 ): Promise<ProjectAccessContext | null> {
   await ensureAppSchema();
+
+  const includeFaceTrack = options?.includeFaceTrack === true;
+  const includeEditTimeline = options?.includeEditTimeline === true;
 
   const res = await pool.query<{
     id: string;
@@ -276,7 +285,32 @@ export async function resolveProjectAccess(
     billing_owner_email: string;
     actor_email: string;
   }>(
-    `SELECT p.*,
+    `SELECT p.id,
+            p.user_id,
+            p.team_id,
+            p.title,
+            p.lens,
+            p.custom_prompt,
+            p.status,
+            p.source_r2_key,
+            p.proxy_r2_key,
+            p.audio_r2_key,
+            p.duration_sec,
+            p.fps,
+            p.width,
+            p.height,
+            p.error_message,
+            ${includeFaceTrack ? "p.face_track" : "NULL::jsonb AS face_track"},
+            p.analysis_credits_charged,
+            p.analysis_charged_at,
+            ${includeEditTimeline ? "p.edit_timeline" : "NULL::jsonb AS edit_timeline"},
+            p.media_purged_at,
+            p.progress_percent,
+            p.progress_label,
+            p.pipeline_run_id,
+            p.stage_started_at,
+            p.updated_at,
+            p.created_at,
             tm.role AS member_role,
             COALESCE(t_owner.plan_tier, p_owner.plan_tier) AS billing_plan_tier,
             COALESCE(t_owner.extra_seats, p_owner.extra_seats) AS billing_extra_seats,
