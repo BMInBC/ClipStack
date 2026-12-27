@@ -25,7 +25,6 @@ export async function isActivePipelineRun(
   runId?: string,
   deps?: ProgressDeps,
 ): Promise<boolean> {
-  if (!runId) return true;
   const query = deps?.query ?? ((sql, values) => pool.query(sql, values));
   const res = await query(
     "SELECT pipeline_run_id FROM projects WHERE id = $1",
@@ -33,6 +32,10 @@ export async function isActivePipelineRun(
   );
   if (!res.rows[0]) return false;
   const current = res.rows[0].pipeline_run_id;
+  if (typeof current === "string" && current.startsWith("watchdog-failed-")) {
+    return false;
+  }
+  if (!runId) return true;
   return current === null || current === undefined || current === runId;
 }
 
