@@ -48,6 +48,63 @@ export const brandKitSchema = z.object({
   customStyles: z.array(brandCaptionStyleSchema).max(12).optional(),
 });
 
+/**
+ * Partial update schema for PATCH /api/brand-kit.
+ * Fields use `.optional()` WITHOUT `.default()` so omitted fields are never
+ * filled with defaults or wiped out when merged into existing settings.
+ */
+export const brandKitPatchSchema = z.object({
+  fontName: z.string().trim().min(1).max(64).optional(),
+  fontSize: z.number().int().min(28).max(120).optional(),
+  primaryHex: z.string().regex(hexColorRegex, "Must be a 6-digit hex color").optional(),
+  secondaryHex: z.string().regex(hexColorRegex, "Must be a 6-digit hex color").optional(),
+  outlineHex: z.string().regex(hexColorRegex, "Must be a 6-digit hex color").optional(),
+  marginV: z.number().int().min(80).max(900).optional(),
+  wordsPerLine: z.number().int().min(1).max(10).optional(),
+  voiceSamples: z.array(z.string().max(4000)).max(3).optional(),
+  logoR2Key: z.string().max(500).nullable().optional(),
+  logoPosition: z
+    .enum(["top_left", "top_right", "bottom_left", "bottom_right"])
+    .optional(),
+  logoScale: z.number().min(0.05).max(0.35).optional(),
+  logoOpacity: z.number().min(0.1).max(1).optional(),
+  customStyles: z.array(brandCaptionStyleSchema).max(12).optional(),
+});
+
+export type BrandKitPatch = z.infer<typeof brandKitPatchSchema>;
+
+/**
+ * Merges a partial Brand Kit update into the existing stored record without
+ * overwriting omitted fields (such as voiceSamples or future/custom fields).
+ */
+export function mergeBrandKitUpdate(
+  existingRaw: Record<string, unknown> | null | undefined,
+  patch: BrandKitPatch,
+): Record<string, unknown> {
+  const existing: Record<string, unknown> =
+    existingRaw && typeof existingRaw === "object" && !Array.isArray(existingRaw)
+      ? { ...existingRaw }
+      : {};
+
+  const definedPatch: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(patch)) {
+    if (value !== undefined) {
+      definedPatch[key] = value;
+    }
+  }
+
+  const combined: Record<string, unknown> = {
+    ...existing,
+    ...definedPatch,
+  };
+  const validatedKnown = brandKitSchema.parse(combined);
+  // Preserve any extra/unknown fields that already existed in the stored JSONB
+  return {
+    ...existing,
+    ...validatedKnown,
+  };
+}
+
 export const projectLensSchema = z.enum([
   "auto",
   "actionable_tip",

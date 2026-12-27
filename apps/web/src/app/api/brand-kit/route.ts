@@ -1,9 +1,11 @@
 import { NextResponse } from "next/server";
 import {
   type BrandKit,
+  brandKitPatchSchema,
   brandKitSchema,
   DEFAULT_BRAND_KIT,
   hasPlanFeature,
+  mergeBrandKitUpdate,
 } from "@clipstack/shared";
 import { getPresignedGetUrl } from "@clipstack/shared/storage";
 import { requireAuthenticatedUser } from "@/lib/auth";
@@ -93,7 +95,7 @@ export async function PATCH(request: Request) {
     }
 
     const body = (await request.json()) as unknown;
-    const parsed = brandKitSchema.safeParse(body);
+    const parsed = brandKitPatchSchema.safeParse(body);
 
     if (!parsed.success) {
       return NextResponse.json(
@@ -103,6 +105,7 @@ export async function PATCH(request: Request) {
     }
 
     const isTeamScope = Boolean(summary.team) && scopeParam !== "personal";
+    let merged: Record<string, unknown>;
     if (isTeamScope && summary.team) {
       if (summary.team.role === "viewer") {
         return NextResponse.json(
@@ -110,22 +113,38 @@ export async function PATCH(request: Request) {
           { status: 403 },
         );
       }
+      const existingRes = await pool.query<{
+        brand_kit: Record<string, unknown> | null;
+      }>("SELECT brand_kit FROM teams WHERE id = $1", [summary.team.id]);
+      merged = mergeBrandKitUpdate(
+        existingRes.rows[0]?.brand_kit ?? null,
+        parsed.data,
+      );
       await pool.query(
         "UPDATE teams SET brand_kit = $1::jsonb WHERE id = $2",
-        [JSON.stringify(parsed.data), summary.team.id],
+        [JSON.stringify(merged), summary.team.id],
       );
     } else {
+      const existingRes = await pool.query<{
+        brand_kit: Record<string, unknown> | null;
+      }>("SELECT brand_kit FROM users WHERE id = $1", [auth.user.id]);
+      merged = mergeBrandKitUpdate(
+        existingRes.rows[0]?.brand_kit ?? null,
+        parsed.data,
+      );
       await pool.query(
         "UPDATE users SET brand_kit = $1::jsonb WHERE id = $2",
-        [JSON.stringify(parsed.data), auth.user.id],
+        [JSON.stringify(merged), auth.user.id],
       );
     }
 
-    const logoUrl = parsed.data.logoR2Key
-      ? await getPresignedGetUrl(parsed.data.logoR2Key, 3600).catch(() => null)
+    const logoR2Key =
+      typeof merged.logoR2Key === "string" ? merged.logoR2Key : null;
+    const logoUrl = logoR2Key
+      ? await getPresignedGetUrl(logoR2Key, 3600).catch(() => null)
       : null;
 
-    return NextResponse.json({ brandKit: parsed.data, logoUrl });
+    return NextResponse.json({ brandKit: merged, logoUrl });
   } catch (err) {
     console.error("[PATCH /api/brand-kit]", err);
     return NextResponse.json(

@@ -10,6 +10,10 @@ import {
   type PlanTier,
 } from "@clipstack/shared";
 import { StudioNav } from "@/components/StudioNav";
+import {
+  buildBrandKitSavePayload,
+  canSaveBrandKitSettings,
+} from "@/lib/settings-form";
 
 const FONT_OPTIONS = ["Inter", "Geist", "DejaVu Sans", "Liberation Sans"];
 
@@ -25,25 +29,38 @@ export default function SettingsPage() {
 
   const [newPresetLabel, setNewPresetLabel] = useState("");
   const [loading, setLoading] = useState(true);
+  const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [savedBanner, setSavedBanner] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const loadBrandKit = useCallback(async (requestedScope: "personal" | "team") => {
     setLoading(true);
+    setLoaded(false);
+    setLoadError(null);
+    setSavedBanner(false);
     try {
       const res = await fetch(`/api/brand-kit?scope=${requestedScope}`, {
         cache: "no-store",
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        setLoadError(err.error || "Failed to load brand kit settings.");
+        return;
+      }
       const data = (await res.json()) as {
-        brandKit: BrandKit;
+        brandKit?: BrandKit;
         logoUrl?: string | null;
         planTier?: PlanTier;
         locked?: boolean;
         scope?: "personal" | "team";
         team?: { id: string; name: string } | null;
       };
+      if (!data.brandKit) {
+        setLoadError("Brand kit settings could not be loaded.");
+        return;
+      }
       setKit({
         ...DEFAULT_BRAND_KIT,
         ...data.brandKit,
@@ -56,6 +73,11 @@ export default function SettingsPage() {
       setHasTeam(Boolean(data.team));
       setTeamName(data.team?.name ?? null);
       if (data.scope) setScope(data.scope);
+      setLoaded(true);
+    } catch (err) {
+      setLoadError(
+        err instanceof Error ? err.message : "Failed to load brand kit settings.",
+      );
     } finally {
       setLoading(false);
     }
@@ -66,9 +88,11 @@ export default function SettingsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const canSave = canSaveBrandKitSettings({ loading, loaded, locked, saving });
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (locked) return;
+    if (!canSave) return;
     setSaving(true);
     setSavedBanner(false);
     setErrorMsg(null);
@@ -77,11 +101,7 @@ export default function SettingsPage() {
       const res = await fetch(`/api/brand-kit?scope=${scope}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ...kit,
-          voiceSamples: [],
-          customStyles: kit.customStyles ?? [],
-        }),
+        body: JSON.stringify(buildBrandKitSavePayload(kit)),
       });
 
       const data = (await res.json()) as {
@@ -232,6 +252,25 @@ export default function SettingsPage() {
 
           {loading ? (
             <div className="glass-card-subtle h-96 animate-pulse rounded-[28px]" />
+          ) : !loaded ? (
+            <div className="glass-card flex flex-wrap items-center justify-between gap-4 rounded-[28px] p-6">
+              <div>
+                <p className="text-sm font-semibold text-[#111111]">
+                  Couldn&apos;t load your Brand Kit settings
+                </p>
+                <p className="mt-1 text-xs text-[#6f6f6d]">
+                  {loadError ||
+                    "Please retry loading your existing settings before making changes."}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void loadBrandKit(scope)}
+                className="btn-dark rounded-full px-5 py-2 text-xs font-medium"
+              >
+                Retry
+              </button>
+            </div>
           ) : (
             <form onSubmit={handleSave} className="grid gap-8 lg:grid-cols-12">
               {/* Form Controls */}
@@ -574,7 +613,7 @@ export default function SettingsPage() {
                 <div className="flex justify-end">
                   <button
                     type="submit"
-                    disabled={saving || locked}
+                    disabled={!canSave}
                     className="btn-dark inline-flex items-center gap-2 rounded-full px-6 py-2.5 text-sm font-medium disabled:opacity-50"
                   >
                     <Icon icon="solar:diskette-linear" className="h-4 w-4" />
