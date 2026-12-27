@@ -6,21 +6,37 @@ function getRedisUrl(): string {
   return process.env.REDIS_URL || "redis://localhost:6379";
 }
 
-export function createRedisClient(): Redis {
-  return new Redis(getRedisUrl(), {
+export function createRedisClient(label = "web:redis"): Redis {
+  const client = new Redis(getRedisUrl(), {
     maxRetriesPerRequest: null,
   });
+  client.on("error", (err) => {
+    console.error(`[${label}] connection error:`, err.message);
+  });
+  return client;
 }
 
 const globalForQueues = globalThis as unknown as {
+  sharedQueueRedis?: Redis;
   mediaFastQueue?: Queue;
   mediaRenderQueue?: Queue;
 };
 
+/**
+ * BullMQ Queue producers only issue non-blocking commands and can safely share
+ * a single Redis connection across queues instead of opening one per queue.
+ */
+export function getSharedQueueRedisConnection(): Redis {
+  if (!globalForQueues.sharedQueueRedis) {
+    globalForQueues.sharedQueueRedis = createRedisClient("web:redis:queue");
+  }
+  return globalForQueues.sharedQueueRedis;
+}
+
 export function getMediaFastQueue(): Queue {
   if (!globalForQueues.mediaFastQueue) {
     globalForQueues.mediaFastQueue = new Queue(QUEUE_MEDIA_FAST, {
-      connection: createRedisClient(),
+      connection: getSharedQueueRedisConnection(),
       defaultJobOptions: {
         attempts: 2,
         backoff: { type: "exponential", delay: 3000 },
@@ -35,7 +51,7 @@ export function getMediaFastQueue(): Queue {
 export function getMediaRenderQueue(): Queue {
   if (!globalForQueues.mediaRenderQueue) {
     globalForQueues.mediaRenderQueue = new Queue(QUEUE_MEDIA_RENDER, {
-      connection: createRedisClient(),
+      connection: getSharedQueueRedisConnection(),
       defaultJobOptions: {
         attempts: 1,
         removeOnComplete: 100,

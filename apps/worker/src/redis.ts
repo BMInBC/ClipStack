@@ -31,8 +31,12 @@ pubRedis.on("error", (err) => {
   console.error("[worker:redis] pub error:", err.message);
 });
 
+// BullMQ Queue producers only issue non-blocking commands and can safely share
+// one Redis connection (Worker instances still get dedicated connections via createBullConnection).
+const sharedQueueConnection = createBullConnection();
+
 export const mediaFastQueue = new Queue(QUEUE_MEDIA_FAST, {
-  connection: createBullConnection(),
+  connection: sharedQueueConnection,
   defaultJobOptions: {
     attempts: 2,
     backoff: { type: "exponential", delay: 3000 },
@@ -42,7 +46,7 @@ export const mediaFastQueue = new Queue(QUEUE_MEDIA_FAST, {
 });
 
 export const mediaRenderQueue = new Queue(QUEUE_MEDIA_RENDER, {
-  connection: createBullConnection(),
+  connection: sharedQueueConnection,
   defaultJobOptions: {
     attempts: 1,
     removeOnComplete: 100,
