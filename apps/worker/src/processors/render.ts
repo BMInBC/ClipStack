@@ -780,9 +780,9 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
     });
 
     const configuredFadeOutMs = editData.audio?.fade_out_ms ?? null;
-    for (let idx = 0; idx < diagnostics.length; idx++) {
-      const d = diagnostics[idx]!;
+    for (let idx = 0; idx < segments.length; idx++) {
       const seg = segments[idx]!;
+      const d = diagnostics[idx];
       const isLast = idx === segments.length - 1;
       const segDur = Math.max(0, seg.end_sec - seg.start_sec);
       const nextTrans = !isLast
@@ -799,14 +799,16 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
         desiredFadeOutSec,
         actualSpeechEndSec: speechEndSecs[idx] ?? null,
       });
-      console.log(
-        `[worker:render] clip=${clipId} cut=${idx + 1}/${segments.length} strategy=${d.strategy} ` +
-          `savedEnd=${d.savedEndSec.toFixed(3)} finalEnd=${d.finalRenderEndSec.toFixed(3)} ` +
-          `lastWord=${d.lastWord ?? "-"}@${d.lastWordEndSec?.toFixed(3) ?? "-"} ` +
-          `audioEnd=${d.audioSpeechEndSec?.toFixed(3) ?? "-"} ` +
-          `nextWord=${d.nextWord ?? "-"}@${d.nextWordStartSec?.toFixed(3) ?? "-"} ` +
-          `fadeOut=${fade.applyFade ? `${fade.fadeOutStartSec.toFixed(3)}s/${fade.fadeOutDurSec.toFixed(3)}s` : "none"}`,
-      );
+      if (d) {
+        console.log(
+          `[worker:render] clip=${clipId} cut=${idx + 1}/${segments.length} strategy=${d.strategy} ` +
+            `savedEnd=${d.savedEndSec.toFixed(3)} finalEnd=${d.finalRenderEndSec.toFixed(3)} ` +
+            `lastWord=${d.lastWord ?? "-"}@${d.lastWordEndSec?.toFixed(3) ?? "-"} ` +
+            `audioEnd=${d.audioSpeechEndSec?.toFixed(3) ?? "-"} ` +
+            `nextWord=${d.nextWord ?? "-"}@${d.nextWordStartSec?.toFixed(3) ?? "-"} ` +
+            `fadeOut=${fade.applyFade ? `${fade.fadeOutStartSec.toFixed(3)}s/${fade.fadeOutDurSec.toFixed(3)}s` : "none"}`,
+        );
+      }
     }
 
     const startSec = segments[0]!.start_sec;
