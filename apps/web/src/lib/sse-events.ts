@@ -23,6 +23,7 @@ export interface CreateProjectEventsStreamOptions {
   createSubscriber: () => RedisSubscriberLike;
   loadInitialSnapshot: (projectId: string) => Promise<ProjectStatusSnapshot | null>;
   heartbeatMs?: number;
+  maxDurationMs?: number;
 }
 
 /**
@@ -40,6 +41,7 @@ export function createProjectEventsStream(
     createSubscriber,
     loadInitialSnapshot,
     heartbeatMs = 15_000,
+    maxDurationMs = 240_000,
   } = opts;
   const encoder = new TextEncoder();
 
@@ -63,6 +65,7 @@ export function createProjectEventsStream(
         if (closed) return;
         closed = true;
         clearInterval(heartbeat);
+        if (maxDurationTimer) clearTimeout(maxDurationTimer);
         signal.removeEventListener("abort", cleanup);
         sub.removeAllListeners("message");
         sub.removeAllListeners("error");
@@ -109,6 +112,15 @@ export function createProjectEventsStream(
         send(`: keepalive ${Date.now()}\n\n`);
       }, heartbeatMs);
       heartbeat.unref?.();
+
+      const maxDurationTimer =
+        maxDurationMs > 0
+          ? setTimeout(() => {
+              send(`: reconnect\n\n`);
+              cleanup();
+            }, maxDurationMs)
+          : null;
+      maxDurationTimer?.unref?.();
 
       sub
         .subscribe(channel)

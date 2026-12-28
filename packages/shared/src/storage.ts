@@ -465,7 +465,7 @@ export async function uploadFileMultipartToS3(
   key: string,
   filePath: string,
   contentType: string,
-  partSizeBytes = 6 * 1024 * 1024,
+  partSizeBytes = 5 * 1024 * 1024,
   onProgress?: (loadedBytes: number, totalBytes: number) => void,
 ): Promise<void> {
   const fileInfo = await stat(filePath);
@@ -492,7 +492,14 @@ export async function uploadFileMultipartToS3(
   try {
     let nextIdx = 0;
     let uploadedBytes = 0;
-    const concurrency = Math.min(4, partPlan.length);
+    const configuredConcurrency = Math.max(
+      1,
+      Math.min(
+        4,
+        Number.parseInt(process.env.S3_UPLOAD_CONCURRENCY || "2", 10) || 2,
+      ),
+    );
+    const concurrency = Math.min(configuredConcurrency, partPlan.length);
 
     const runWorker = async () => {
       while (nextIdx < partPlan.length) {
@@ -529,7 +536,7 @@ export async function uploadFileMultipartToS3(
                 PartNumber: plan.partNumber,
                 Body: payload,
               }),
-              90_000,
+              180_000,
             ),
           5,
           1000,

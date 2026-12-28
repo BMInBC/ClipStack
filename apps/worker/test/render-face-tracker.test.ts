@@ -395,7 +395,33 @@ describe("Renderer & Face Tracker Fixes", () => {
       0.5,
     );
     // Step hold from 2.999s to 3.000s (no linear ramp across cut)
-    assert.ok(xExpr.includes("if(lt(t,3.000),0.2500,"), `Expected step hold in ${xExpr}`);
+    assert.ok(
+      xExpr.includes("if(lt(t,3.000),") &&
+        xExpr.includes("0.2500") &&
+        !xExpr.includes("t-2.999"),
+      `Expected step hold without linear ramp in ${xExpr}`,
+    );
+
+    // Regression: 120 keyframes must stay well below FFmpeg's ~100 expression recursion depth limit
+    const dense = Array.from({ length: 120 }, (_, i) => ({
+      t: i * 0.5,
+      v: (i % 10) / 10,
+    }));
+    const denseExpr = buildDynamicCropAxisExpr(dense, "x", 0.5);
+    let depth = 0;
+    let maxDepth = 0;
+    for (const ch of denseExpr) {
+      if (ch === "(") {
+        depth += 1;
+        if (depth > maxDepth) maxDepth = depth;
+      } else if (ch === ")") {
+        depth -= 1;
+      }
+    }
+    assert.ok(
+      maxDepth <= 15,
+      `Expected balanced expression depth <= 15 for 120 keyframes, got ${maxDepth}`,
+    );
   });
 
   it("honors aspectRatio in trackSpeakerInVideo (1:1 skips 1280x1280, 9:16 tracks it)", async () => {

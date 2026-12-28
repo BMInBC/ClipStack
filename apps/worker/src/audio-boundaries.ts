@@ -354,17 +354,20 @@ export async function resolveAudioAwareSegments(params: {
 
     // Snap start_sec safely out of any preceding word so neighbors never bleed in
     // (strictly >= prevWord.e, never crossing back across a resolved word boundary).
-    const firstWord = startIdx >= 0 ? words[startIdx]! : null;
-    const prevWord = startIdx > 0 ? words[startIdx - 1]! : null;
-    if (firstWord && prevWord) {
-      const minSafeStart = Math.min(firstWord.s, Math.max(0, prevWord.e));
-      if (pinnedBase.start_sec < minSafeStart) {
-        pinnedBase.start_sec = Number(
-          Math.max(
-            minSafeStart,
-            Math.min(firstWord.s, (prevWord.e + firstWord.s) * 0.5),
-          ).toFixed(3),
-        );
+    // NEVER override a start timestamp that the user set manually.
+    if (seg.manual_start !== true) {
+      const firstWord = startIdx >= 0 ? words[startIdx]! : null;
+      const prevWord = startIdx > 0 ? words[startIdx - 1]! : null;
+      if (firstWord && prevWord) {
+        const minSafeStart = Math.min(firstWord.s, Math.max(0, prevWord.e));
+        if (pinnedBase.start_sec < minSafeStart) {
+          pinnedBase.start_sec = Number(
+            Math.max(
+              minSafeStart,
+              Math.min(firstWord.s, (prevWord.e + firstWord.s) * 0.5),
+            ).toFixed(3),
+          );
+        }
       }
     }
 

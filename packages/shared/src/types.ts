@@ -273,6 +273,8 @@ export interface ClipSegment {
   end_sec: number;
   start_word_idx?: number;
   end_word_idx?: number;
+  /** True when the user explicitly set this segment's start (blocks auto snapping/repair). */
+  manual_start?: boolean;
 }
 
 export type RemixMode = "mix" | "single" | "both";
@@ -297,6 +299,7 @@ export function normalizeClipSegments(
         s.end_word_idx >= 0
           ? { end_word_idx: s.end_word_idx }
           : {}),
+        ...(s.manual_start === true ? { manual_start: true } : {}),
       }))
       .filter(
         (s) =>
@@ -411,6 +414,14 @@ export type ProjectSseEvent =
       percent: number;
       errorMessage?: string;
       timestamp: string;
+    }
+  | {
+      type: "clip.split_screen_plan";
+      projectId: string;
+      clipId: string;
+      status: "computing" | "ready" | "failed";
+      errorMessage?: string;
+      timestamp: string;
     };
 
 export interface IngestJobPayload {
@@ -420,6 +431,13 @@ export interface IngestJobPayload {
 
 export interface TrackFacesJobPayload {
   projectId: string;
+}
+
+export interface ComputeSplitScreenJobPayload {
+  projectId: string;
+  clipId: string;
+  aspectRatio?: AspectRatio;
+  force?: boolean;
 }
 
 export interface YoutubeImportJobPayload {

@@ -144,6 +144,35 @@ export async function GET(
       }
     }
 
+    const includeClips =
+      new URL(request.url).searchParams.get("include_clips") === "1" ||
+      status === "ready";
+    let clipStatuses:
+      | Array<{
+          id: string;
+          status: string;
+          error_message: string | null;
+          has_output: boolean;
+        }>
+      | undefined;
+    if (includeClips) {
+      const clipsSnap = await db
+        .collection(COLLECTIONS.clips)
+        .where("project_id", "==", id)
+        .select("status", "error_message", "output_r2_key", "exported_r2_key")
+        .get();
+      clipStatuses = clipsSnap.docs.map((doc) => {
+        const d = doc.data() as Record<string, unknown>;
+        return {
+          id: doc.id,
+          status: String(d.status ?? "draft"),
+          error_message:
+            typeof d.error_message === "string" ? d.error_message : null,
+          has_output: Boolean(d.output_r2_key || d.exported_r2_key),
+        };
+      });
+    }
+
     return NextResponse.json({
       id: snap.id,
       status,
@@ -161,6 +190,7 @@ export async function GET(
       stage_started_at:
         typeof row.stage_started_at === "string" ? row.stage_started_at : null,
       updated_at: typeof row.updated_at === "string" ? row.updated_at : null,
+      ...(clipStatuses ? { clips: clipStatuses } : {}),
     });
   } catch (err) {
     console.error("[GET /api/projects/[id]/status]", err);

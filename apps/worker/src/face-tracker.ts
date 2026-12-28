@@ -3,7 +3,18 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as ort from "onnxruntime-node";
-import type { AspectRatio, ClipSegment, CropKeyframe, ReframeKeyframe } from "@clipstack/shared";
+import {
+  type AspectRatio,
+  type ClipSegment,
+  type CropKeyframe,
+  getSegmentsTotalDuration,
+  getSplitScreenSegmentsKey,
+  planSplitScreenShots,
+  type ReframeKeyframe,
+  type SplitScreenFaceNorm,
+  type SplitScreenPlan,
+  type SplitScreenSample,
+} from "@clipstack/shared";
 
 const FRAME_W = 320;
 const FRAME_H = 240;
@@ -690,6 +701,26 @@ export async function trackSpeakerInVideo(options: {
 }
 
 /**
+ * Builds a balanced binary decision tree of FFmpeg `if(lt(t,...), left, right)`
+ * expressions so nesting depth stays O(log N) (~7 for 120 keyframes) instead of
+ * O(N), avoiding FFmpeg libavutil/eval.c's recursion depth limit (~100).
+ */
+function buildBalancedTimeExpr(
+  entries: Array<{ endT: number; expr: string }>,
+  lo = 0,
+  hi = entries.length - 1,
+): string {
+  if (lo >= hi) {
+    return entries[lo]!.expr;
+  }
+  const mid = Math.floor((lo + hi) / 2);
+  const splitT = entries[mid]!.endT;
+  const left = buildBalancedTimeExpr(entries, lo, mid);
+  const right = buildBalancedTimeExpr(entries, mid + 1, hi);
+  return `if(lt(t,${splitT.toFixed(3)}),${left},${right})`;
+}
+
+/**
  * Builds an FFmpeg dynamic `crop` x-offset expression from tracked keyframes.
  */
 export function buildDynamicCropXExpr(
@@ -707,8 +738,8 @@ export function buildDynamicCropXExpr(
   // Keep expression bounded while preserving endpoints, cut boundaries, largest jumps, and even time coverage
   const sampled = sampleKeyframesForExpr(keyframes, (k) => k.x, 120);
 
-  let expr = clamp01(sampled[sampled.length - 1]!.x).toFixed(4);
-  for (let i = sampled.length - 2; i >= 0; i--) {
+  const entries: Array<{ endT: number; expr: string }> = [];
+  for (let i = 0; i < sampled.length - 1; i++) {
     const a = sampled[i]!;
     const b = sampled[i + 1]!;
     const t0 = a.t;
@@ -725,10 +756,14 @@ export function buildDynamicCropXExpr(
       const dxTerm = dx >= 0 ? `+${dx.toFixed(4)}` : `${dx.toFixed(4)}`;
       segExpr = `${x0.toFixed(4)}${dxTerm}*(t-${t0.toFixed(3)})/${dt.toFixed(3)}`;
     }
-
-    expr = `if(lt(t,${t1.toFixed(3)}),${segExpr},${expr})`;
+    entries.push({ endT: t1, expr: segExpr });
   }
+  entries.push({
+    endT: Number.POSITIVE_INFINITY,
+    expr: clamp01(sampled[sampled.length - 1]!.x).toFixed(4),
+  });
 
+  const expr = buildBalancedTimeExpr(entries);
   return `(iw-ow)*(${expr})`;
 }
 
@@ -899,6 +934,124 @@ export async function trackMovingSubjectInVideo(options: {
   return all;
 }
 
+function computeFrameSceneDiff(
+  prevRgb: Uint8Array | null,
+  currRgb: Uint8Array,
+): number {
+  if (!prevRgb) return 0;
+  let diffSum = 0;
+  let samples = 0;
+  // Subsample every 4th pixel for <0.1ms scene-cut detection per frame
+  for (let y = 4; y < FRAME_H - 4; y += 4) {
+    const rowOffset = y * FRAME_W * 3;
+    for (let x = 4; x < FRAME_W - 4; x += 4) {
+      const idx = rowOffset + x * 3;
+      diffSum +=
+        (Math.abs(currRgb[idx]! - prevRgb[idx]!) +
+          Math.abs(currRgb[idx + 1]! - prevRgb[idx + 1]!) +
+          Math.abs(currRgb[idx + 2]! - prevRgb[idx + 2]!)) /
+        3;
+      samples += 1;
+    }
+  }
+  return samples > 0 ? diffSum / samples : 0;
+}
+
+/**
+ * Samples faces and hard scene cuts across a clip's ordered segments on the
+ * concatenated 0-based timeline, returning a steady Split Screen shot plan.
+ * Reuses the local CPU UltraFace ONNX model (zero cloud/API cost).
+ */
+export async function computeSplitScreenPlanForClip(options: {
+  videoPath: string;
+  sourceWidth: number;
+  sourceHeight: number;
+  aspectRatio: AspectRatio;
+  segments: ClipSegment[];
+  fps?: number;
+  holdSec?: number;
+}): Promise<SplitScreenPlan> {
+  const {
+    videoPath,
+    sourceWidth,
+    sourceHeight,
+    aspectRatio,
+    segments,
+    fps = 2,
+    holdSec = 1.5,
+  } = options;
+
+  const safeFps = Math.max(0.5, Math.min(4, fps));
+  const dt = 1 / safeFps;
+  const session = await getUltraFaceSession();
+  const samples: SplitScreenSample[] = [];
+  let offsetSec = 0;
+
+  for (let segIdx = 0; segIdx < segments.length; segIdx++) {
+    const seg = segments[segIdx]!;
+    const segDur = Math.max(0.2, seg.end_sec - seg.start_sec);
+    let prevRgb: Uint8Array | null = null;
+    const recentDiffs: number[] = [];
+
+    await streamRawRgbFrames(
+      videoPath,
+      safeFps,
+      { startSec: seg.start_sec, durationSec: segDur },
+      async (frameIdx, rgbFrame) => {
+        const t = Number((offsetSec + frameIdx * dt).toFixed(3));
+        const detected = await detectFacesInFrame(session, rgbFrame);
+        const faces: SplitScreenFaceNorm[] = detected.map((f) => ({
+          x1: f.x1,
+          y1: f.y1,
+          x2: f.x2,
+          y2: f.y2,
+          prob: f.prob,
+          cx: f.cx,
+          cy: clamp01((f.y1 + f.y2) / 2),
+          area: f.area,
+        }));
+
+        const diff = computeFrameSceneDiff(prevRgb, rgbFrame);
+        const baseline =
+          recentDiffs.length > 0
+            ? recentDiffs.reduce((a, b) => a + b, 0) / recentDiffs.length
+            : diff;
+        const isCutInStream =
+          prevRgb !== null &&
+          diff >= 26 &&
+          (recentDiffs.length < 2 || diff > baseline * 2.4 + 8);
+        const isSegmentBoundary = segIdx > 0 && frameIdx === 0;
+
+        samples.push({
+          t,
+          faces,
+          ...(isCutInStream || isSegmentBoundary ? { sceneCut: true } : {}),
+        });
+
+        if (prevRgb !== null) {
+          recentDiffs.push(diff);
+          if (recentDiffs.length > 6) recentDiffs.shift();
+        }
+        prevRgb = rgbFrame;
+      },
+    );
+
+    offsetSec = Number((offsetSec + segDur).toFixed(3));
+  }
+
+  const totalDur = Math.max(0.2, getSegmentsTotalDuration(segments));
+  return planSplitScreenShots({
+    samples,
+    durationSec: totalDur,
+    sourceWidth,
+    sourceHeight,
+    aspectRatio,
+    segmentsKey: getSplitScreenSegmentsKey(segments),
+    holdSec,
+    sampleDtSec: dt,
+  });
+}
+
 export function buildDynamicCropAxisExpr(
   keyframes: Array<{ t: number; v: number }>,
   axis: "x" | "y",
@@ -916,8 +1069,8 @@ export function buildDynamicCropAxisExpr(
   // Keep expression bounded while preserving endpoints, cut boundaries, largest jumps, and even time coverage
   const sampled = sampleKeyframesForExpr(keyframes, (k) => k.v, 120);
 
-  let expr = clamp01(sampled[sampled.length - 1]!.v).toFixed(4);
-  for (let i = sampled.length - 2; i >= 0; i--) {
+  const entries: Array<{ endT: number; expr: string }> = [];
+  for (let i = 0; i < sampled.length - 1; i++) {
     const a = sampled[i]!;
     const b = sampled[i + 1]!;
     const dt = b.t - a.t;
@@ -932,8 +1085,13 @@ export function buildDynamicCropAxisExpr(
       const dvTerm = dv >= 0 ? `+${dv.toFixed(4)}` : `${dv.toFixed(4)}`;
       segExpr = `${v0.toFixed(4)}${dvTerm}*(t-${a.t.toFixed(3)})/${dt.toFixed(3)}`;
     }
-    expr = `if(lt(t,${b.t.toFixed(3)}),${segExpr},${expr})`;
+    entries.push({ endT: b.t, expr: segExpr });
   }
+  entries.push({
+    endT: Number.POSITIVE_INFINITY,
+    expr: clamp01(sampled[sampled.length - 1]!.v).toFixed(4),
+  });
 
+  const expr = buildBalancedTimeExpr(entries);
   return `${maxSpan}*(${expr})`;
 }
