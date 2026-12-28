@@ -3081,18 +3081,29 @@ export default function ProjectStudioPage() {
                       : activeStage && activeStage.key !== "ready"
                         ? stageProgress[activeStage.key]?.percent ?? 12
                         : 100;
-                    const completedStages = Math.max(
-                      0,
-                      Math.min(3, activeStageIndex),
-                    );
+                    const STAGE_WEIGHTS: Record<string, { start: number; span: number }> = {
+                      ingesting: { start: 0, span: 25 },
+                      transcribing: { start: 25, span: 40 },
+                      analyzing: { start: 65, span: 34 },
+                    };
+                    const range = activeStage
+                      ? STAGE_WEIGHTS[activeStage.key]
+                      : undefined;
                     const overallPercent = isPreIngest
                       ? 0
-                      : Math.min(
-                          99,
-                          Math.round(
-                            ((completedStages + activePct / 100) / 3) * 100,
-                          ),
-                        );
+                      : range
+                        ? Math.min(
+                            99,
+                            Math.round(
+                              range.start +
+                                (Math.min(100, Math.max(0, activePct)) / 100) *
+                                  range.span,
+                            ),
+                          )
+                        : 100;
+                    const stepNumber = !isPreIngest && activeStageIndex < 3
+                      ? activeStageIndex + 1
+                      : null;
                     const activeLabel = isPreIngest
                       ? "Uploading source video..."
                       : (activeStage && stageProgress[activeStage.key]?.label) ||
@@ -3104,14 +3115,14 @@ export default function ProjectStudioPage() {
                         : null;
 
                     return (
-                      <>
-                        <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-2 text-xs">
-                            <span className="h-2 w-2 animate-pulse rounded-full bg-[#f2503f]" />
-                            <span className="font-semibold text-[#111111]">
-                              {activeStage?.label ?? "Processing"}
+                      <div>
+                        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
+                            <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-[#f2503f]" />
+                            <span className="font-geist font-semibold text-[#111111]">
+                              {activeStage?.label ?? "Preparing"}
                             </span>
-                            <span className="text-[#6f6f6d]">
+                            <span className="truncate text-[#6f6f6d]">
                               — {activeLabel}
                             </span>
                             {processingEtaLabel && (
@@ -3120,92 +3131,29 @@ export default function ProjectStudioPage() {
                               </span>
                             )}
                           </div>
-                          <span className="font-mono-tech text-xs font-bold text-[#f2503f]">
-                            {overallPercent}% overall
-                          </span>
+                          <div className="flex shrink-0 items-center gap-2.5">
+                            {stepNumber !== null && (
+                              <span className="font-mono-tech text-[11px] text-[#6f6f6d]">
+                                Step {stepNumber} of 3
+                              </span>
+                            )}
+                            <span className="font-mono-tech text-sm font-bold text-[#f2503f]">
+                              {overallPercent}%
+                            </span>
+                          </div>
                         </div>
 
-                        <div className="grid gap-3 sm:grid-cols-4">
-                          {PIPELINE_STAGES.map((stage, idx) => {
-                            const isDone = activeStageIndex > idx;
-                            const isCurrent = activeStageIndex === idx;
-                            const stagePct = isDone
-                              ? 100
-                              : isCurrent
-                                ? stageProgress[stage.key]?.percent ?? 12
-                                : 0;
-                            const stageSubtext = isDone
-                              ? "Completed"
-                              : isCurrent
-                                ? stageProgress[stage.key]?.label ||
-                                  stage.defaultHint
-                                : "Waiting";
-
-                            return (
-                              <div
-                                key={stage.key}
-                                className={`flex flex-col gap-2 rounded-xl border px-3.5 py-3 transition-colors ${
-                                  isCurrent
-                                    ? "border-[#f2503f]/60 bg-[#ececea] text-[#111111]"
-                                    : isDone
-                                      ? "border-black/10 bg-[#ececea]/60 text-[#111111]"
-                                      : "border-black/10 bg-[#ececea]/40 text-[#9a9a98]"
-                                }`}
-                              >
-                                <div className="flex items-center justify-between gap-2">
-                                  <div className="flex items-center gap-2">
-                                    <Icon
-                                      icon={
-                                        isDone
-                                          ? "solar:check-circle-bold"
-                                          : stage.icon
-                                      }
-                                      className={`h-4 w-4 shrink-0 ${
-                                        isDone
-                                          ? "text-emerald-600"
-                                          : isCurrent
-                                            ? "animate-pulse text-[#f2503f]"
-                                            : ""
-                                      }`}
-                                    />
-                                    <span className="font-geist text-xs font-semibold">
-                                      {stage.label}
-                                    </span>
-                                  </div>
-                                  <span
-                                    className={`font-mono-tech text-[10px] font-bold ${
-                                      isDone
-                                        ? "text-emerald-600"
-                                        : isCurrent
-                                          ? "text-[#f2503f]"
-                                          : "text-[#9a9a98]"
-                                    }`}
-                                  >
-                                    {isDone || isCurrent ? `${stagePct}%` : "—"}
-                                  </span>
-                                </div>
-
-                                <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/10">
-                                  <div
-                                    className={`h-full rounded-full transition-all duration-500 ${
-                                      isDone
-                                        ? "bg-emerald-500"
-                                        : isCurrent
-                                          ? "bg-[#f2503f]"
-                                          : "bg-transparent"
-                                    }`}
-                                    style={{ width: `${stagePct}%` }}
-                                  />
-                                </div>
-
-                                <p className="truncate text-[10px] text-[#6f6f6d]">
-                                  {stageSubtext}
-                                </p>
-                              </div>
-                            );
-                          })}
+                        <div className="h-2.5 w-full overflow-hidden rounded-full bg-black/10">
+                          <div
+                            className={`h-full rounded-full bg-[#f2503f] transition-all duration-500 ${
+                              isPreIngest ? "animate-pulse opacity-65" : ""
+                            }`}
+                            style={{
+                              width: `${isPreIngest ? 12 : Math.max(overallPercent, 3)}%`,
+                            }}
+                          />
                         </div>
-                      </>
+                      </div>
                     );
                   })()}
                 </div>
