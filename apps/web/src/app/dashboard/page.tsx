@@ -178,7 +178,7 @@ const STATUS_BADGE: Record<
     pulse: true,
   },
   analyzing: {
-    label: "Analyzing",
+    label: "Finding Clips",
     className: "border-[#f2503f]/30 bg-[#f2503f]/10 text-[#f2503f]",
     pulse: true,
   },
@@ -1144,32 +1144,6 @@ export default function DashboardPage() {
                   </div>
                 )}
               </div>
-
-              {planSummary && (
-                <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-black/10 bg-[#ececea]/60 px-3.5 py-2 text-xs text-[#6f6f6d]">
-                  <span>
-                    Plan:{" "}
-                    <strong className="text-[#f2503f]">
-                      {planSummary.planConfig.label}
-                    </strong>{" "}
-                    (max {planSummary.planConfig.maxExportResolution.toUpperCase()}
-                    {planSummary.planConfig.maxImportFileSizeBytes
-                      ? ` • ${Math.round(
-                          planSummary.planConfig.maxImportFileSizeBytes /
-                            (1024 * 1024 * 1024),
-                        )} GiB file cap`
-                      : ""}
-                    )
-                  </span>
-                  <span className="font-mono-tech text-[11px]">
-                    <strong className="text-[#111111]">
-                      {planSummary.remainingCredits}
-                    </strong>
-                    /{planSummary.monthlyCreditsTotal} credits left (1 cr = 1 min,
-                    charged once)
-                  </span>
-                </div>
-              )}
 
               {/* Required Rights Confirmation */}
               {(sourceMode === "upload" || linkImportAllowed) && (
