@@ -3,6 +3,7 @@ import { Worker } from "bullmq";
 import {
   type AnalyzeJobPayload,
   type CleanupExpiredMediaJobPayload,
+  type ComputeSplitScreenJobPayload,
   type IngestJobPayload,
   isLegacyYoutubeImportEnabled,
   type LinkImportJobPayload,
@@ -25,6 +26,7 @@ import { processIngestJob } from "./processors/ingest.js";
 import { processLinkImportJob } from "./processors/link-import.js";
 import { processRemixJob } from "./processors/remix.js";
 import { processRenderJob } from "./processors/render.js";
+import { processComputeSplitScreenJob } from "./processors/split-screen.js";
 import { processTrackFacesJob } from "./processors/track-faces.js";
 import { processTranscribeJob } from "./processors/transcribe.js";
 import { processYoutubeImportJob } from "./processors/youtube.js";
@@ -64,6 +66,11 @@ const fastWorker = new Worker(
         break;
       case "track_faces":
         await processTrackFacesJob(job.data as TrackFacesJobPayload);
+        break;
+      case "compute_split_screen":
+        await processComputeSplitScreenJob(
+          job.data as ComputeSplitScreenJobPayload,
+        );
         break;
       case "transcribe":
         await processTranscribeJob(job.data as TranscribeJobPayload, {
@@ -213,7 +220,10 @@ renderWorker.on("failed", (job, err) => {
         if (!snap.exists) return false;
         const st = snap.data()?.status;
         if (st !== "queued" && st !== "rendering") return false;
-        tx.update(clipRef, { status: "failed" });
+        tx.update(clipRef, {
+          status: "failed",
+          error_message: err.message.slice(0, 500),
+        });
         return true;
       });
       if (updated) {

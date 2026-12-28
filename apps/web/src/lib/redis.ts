@@ -98,9 +98,48 @@ export async function addMediaFastJob(
 export async function addMediaRenderJob(
   name: string,
   data: Record<string, unknown>,
+  opts?: { jobId?: string },
 ) {
   const queue = getMediaRenderQueue();
-  return withQueueTimeout(queue.add(name, data), `Queueing ${name}`);
+  return withQueueTimeout(queue.add(name, data, opts), `Queueing ${name}`);
+}
+
+export interface ClipRenderQueueState {
+  state: "active" | "waiting" | "delayed" | "none";
+  jobId?: string;
+}
+
+/**
+ * Inspects live (active, waiting, delayed) render jobs for a clip so repeated
+ * Export clicks or "stuck" warnings never enqueue a duplicate render.
+ * Ignores completed and failed jobs so retrying a finished/failed export works.
+ */
+export async function getClipRenderQueueState(
+  clipId: string,
+): Promise<ClipRenderQueueState> {
+  const queue = getMediaRenderQueue();
+  const [activeJobs, waitingJobs, delayedJobs] = await withQueueTimeout(
+    Promise.all([
+      queue.getJobs(["active"], 0, 100),
+      queue.getJobs(["waiting", "prioritized"], 0, 200),
+      queue.getJobs(["delayed"], 0, 200),
+    ]),
+    "Inspecting render queue state",
+  );
+
+  const matchClip = (job: { name?: string; data?: unknown }) => {
+    if (job.name !== "render") return false;
+    const data = job.data as { clipId?: unknown } | undefined;
+    return data?.clipId === clipId;
+  };
+
+  const active = activeJobs.find(matchClip);
+  if (active) return { state: "active", jobId: active.id };
+  const waiting = waitingJobs.find(matchClip);
+  if (waiting) return { state: "waiting", jobId: waiting.id };
+  const delayed = delayedJobs.find(matchClip);
+  if (delayed) return { state: "delayed", jobId: delayed.id };
+  return { state: "none" };
 }
 
 export const PIPELINE_JOB_NAMES = ["ingest", "transcribe", "analyze"] as const;

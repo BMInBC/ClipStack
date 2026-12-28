@@ -21,12 +21,16 @@ import {
   getSegmentsTotalDuration,
   getTransitionSettingForJoin,
   hasPlanFeature,
+  isSplitScreenPlanFresh,
   type LayoutMode,
   type LogoOverlayPosition,
   normalizeClipEditData,
   normalizeClipSegments,
+  rectNormToPixelCrop,
   type RenderJobPayload,
   resolveEffectivePlanTier,
+  type SplitScreenPlan,
+  type SplitScreenShotPlan,
   type WordToken,
 } from "@clipstack/shared";
 import { COLLECTIONS } from "@clipstack/shared/firestore";
@@ -43,11 +47,12 @@ import { db } from "../db.js";
 import {
   buildDynamicCropAxisExpr,
   buildDynamicCropXExpr,
+  computeSplitScreenPlanForClip,
   trackMovingSubjectInVideo,
   trackSpeakerInVideo,
 } from "../face-tracker.js";
 import { escapeFilterPath, runFfmpeg, runFfprobe } from "../ffmpeg.js";
-import { publishProjectEvent } from "../redis.js";
+import { publishProjectEventBestEffort } from "../redis.js";
 
 function computeLogoOverlayCoords(
   position: LogoOverlayPosition,
@@ -90,6 +95,126 @@ export interface BuildRenderFfmpegArgsOptions {
   fadeOutMs?: number | null;
   transitions?: ClipEditData["transitions"];
   segmentSpeechEndSecs?: Array<number | null>;
+  splitScreenPlan?: SplitScreenPlan | null;
+  sourceWidth?: number;
+  sourceHeight?: number;
+}
+
+function buildSplitScreenShotFilterParts(opts: {
+  inputLabel: string;
+  outputLabel: string;
+  shot: SplitScreenShotPlan;
+  outW: number;
+  outH: number;
+  sourceWidth: number;
+  sourceHeight: number;
+  prefix: string;
+}): string[] {
+  const {
+    inputLabel,
+    outputLabel,
+    shot,
+    outW,
+    outH,
+    sourceWidth,
+    sourceHeight,
+    prefix,
+  } = opts;
+  const halfH = Math.max(2, Math.floor(outH / 2) - (Math.floor(outH / 2) % 2));
+  const bottomH = outH - halfH;
+
+  if (shot.layout === "split" && shot.top && shot.bottom) {
+    const topCrop = rectNormToPixelCrop(shot.top, sourceWidth, sourceHeight);
+    const botCrop = rectNormToPixelCrop(shot.bottom, sourceWidth, sourceHeight);
+    return [
+      `[${inputLabel}]split=2[${prefix}ts][${prefix}bs]`,
+      `[${prefix}ts]crop=w=${topCrop.w}:h=${topCrop.h}:x=${topCrop.x}:y=${topCrop.y},scale=${outW}:${halfH}:flags=lanczos,setsar=1[${prefix}th]`,
+      `[${prefix}bs]crop=w=${botCrop.w}:h=${botCrop.h}:x=${botCrop.x}:y=${botCrop.y},scale=${outW}:${bottomH}:flags=lanczos,setsar=1[${prefix}bh]`,
+      `[${prefix}th][${prefix}bh]vstack=inputs=2,format=yuv420p[${outputLabel}]`,
+    ];
+  }
+
+  if (shot.layout === "single" && shot.single) {
+    const crop = rectNormToPixelCrop(shot.single, sourceWidth, sourceHeight);
+    return [
+      `[${inputLabel}]crop=w=${crop.w}:h=${crop.h}:x=${crop.x}:y=${crop.y},scale=${outW}:${outH}:flags=lanczos,setsar=1,format=yuv420p[${outputLabel}]`,
+    ];
+  }
+
+  return [
+    `[${inputLabel}]split=2[${prefix}bg][${prefix}fg]`,
+    `[${prefix}bg]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},boxblur=20:5[${prefix}bl]`,
+    `[${prefix}fg]scale=${outW}:${outH}:force_original_aspect_ratio=decrease[${prefix}sh]`,
+    `[${prefix}bl][${prefix}sh]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[${outputLabel}]`,
+  ];
+}
+
+function buildSplitScreenFilterGraph(opts: {
+  sourceLabel: string;
+  outW: number;
+  outH: number;
+  splitScreenPlan?: SplitScreenPlan | null;
+  sourceWidth?: number;
+  sourceHeight?: number;
+}): string[] {
+  const { sourceLabel, outW, outH, splitScreenPlan, sourceWidth, sourceHeight } = opts;
+  const shots = splitScreenPlan?.shots;
+  const srcW = sourceWidth && sourceWidth > 0 ? sourceWidth : splitScreenPlan?.source_width ?? 1920;
+  const srcH = sourceHeight && sourceHeight > 0 ? sourceHeight : splitScreenPlan?.source_height ?? 1080;
+
+  if (!shots || shots.length === 0) {
+    const halfH = Math.max(2, Math.floor(outH / 2) - (Math.floor(outH / 2) % 2));
+    const bottomH = outH - halfH;
+    return [
+      `[${sourceLabel}]split=2[leftsrc][rightsrc]`,
+      `[leftsrc]crop=w='floor(iw/2)':h=ih:x=0:y=0,scale=${outW}:${halfH}:force_original_aspect_ratio=increase,crop=${outW}:${halfH}[tophalf]`,
+      `[rightsrc]crop=w='floor(iw/2)':h=ih:x='floor(iw/2)':y=0,scale=${outW}:${bottomH}:force_original_aspect_ratio=increase,crop=${outW}:${bottomH}[bothalf]`,
+      `[tophalf][bothalf]vstack=inputs=2[framed]`,
+    ];
+  }
+
+  if (shots.length === 1) {
+    return buildSplitScreenShotFilterParts({
+      inputLabel: sourceLabel,
+      outputLabel: "framed",
+      shot: shots[0]!,
+      outW,
+      outH,
+      sourceWidth: srcW,
+      sourceHeight: srcH,
+      prefix: "sh0_",
+    });
+  }
+
+  const parts: string[] = [];
+  const splitLabels = shots.map((_, idx) => `[shs${idx}]`).join("");
+  parts.push(`[${sourceLabel}]split=${shots.length}${splitLabels}`);
+
+  const concatInputs: string[] = [];
+  for (let i = 0; i < shots.length; i++) {
+    const shot = shots[i]!;
+    const isLast = i === shots.length - 1;
+    const trimExpr = isLast
+      ? `trim=start=${shot.start_sec.toFixed(3)},setpts=PTS-STARTPTS`
+      : `trim=start=${shot.start_sec.toFixed(3)}:end=${shot.end_sec.toFixed(3)},setpts=PTS-STARTPTS`;
+    parts.push(`[shs${i}]${trimExpr}[sht${i}]`);
+    parts.push(
+      ...buildSplitScreenShotFilterParts({
+        inputLabel: `sht${i}`,
+        outputLabel: `shf${i}`,
+        shot,
+        outW,
+        outH,
+        sourceWidth: srcW,
+        sourceHeight: srcH,
+        prefix: `sh${i}_`,
+      }),
+    );
+    concatInputs.push(`[shf${i}]`);
+  }
+
+  parts.push(`${concatInputs.join("")}concat=n=${shots.length}:v=1:a=0[framed]`);
+  return parts;
 }
 
 export function buildRenderFfmpegArgs(
@@ -115,6 +240,9 @@ export function buildRenderFfmpegArgs(
     fadeOutMs,
     transitions,
     segmentSpeechEndSecs,
+    splitScreenPlan,
+    sourceWidth,
+    sourceHeight,
   } = opts;
 
   const hasLogoOverlay = Boolean(logoPath && logoOverlay);
@@ -152,13 +280,16 @@ export function buildRenderFfmpegArgs(
         `[blurred][sharp]overlay=(W-w)/2:(H-h)/2[framed]`,
       );
     } else if (layoutMode === "split_screen") {
-      const halfH = Math.max(2, Math.floor(outH / 2) - (Math.floor(outH / 2) % 2));
-      const bottomH = outH - halfH;
       filterParts.push(
-        `[0:v]setpts=PTS-STARTPTS,split=2[leftsrc][rightsrc]`,
-        `[leftsrc]crop=w='floor(iw/2)':h=ih:x=0:y=0,scale=${outW}:${halfH}:force_original_aspect_ratio=increase,crop=${outW}:${halfH}[tophalf]`,
-        `[rightsrc]crop=w='floor(iw/2)':h=ih:x='floor(iw/2)':y=0,scale=${outW}:${bottomH}:force_original_aspect_ratio=increase,crop=${outW}:${bottomH}[bothalf]`,
-        `[tophalf][bothalf]vstack=inputs=2[framed]`,
+        `[0:v]setpts=PTS-STARTPTS[vsrc]`,
+        ...buildSplitScreenFilterGraph({
+          sourceLabel: "vsrc",
+          outW,
+          outH,
+          splitScreenPlan,
+          sourceWidth,
+          sourceHeight,
+        }),
       );
     } else {
       filterParts.push(
@@ -320,13 +451,15 @@ export function buildRenderFfmpegArgs(
         `[blurred][sharp]overlay=(W-w)/2:(H-h)/2[framed]`,
       );
     } else if (layoutMode === "split_screen") {
-      const halfH = Math.max(2, Math.floor(outH / 2) - (Math.floor(outH / 2) % 2));
-      const bottomH = outH - halfH;
       filterParts.push(
-        `[vcat]split=2[leftsrc][rightsrc]`,
-        `[leftsrc]crop=w='floor(iw/2)':h=ih:x=0:y=0,scale=${outW}:${halfH}:force_original_aspect_ratio=increase,crop=${outW}:${halfH}[tophalf]`,
-        `[rightsrc]crop=w='floor(iw/2)':h=ih:x='floor(iw/2)':y=0,scale=${outW}:${bottomH}:force_original_aspect_ratio=increase,crop=${outW}:${bottomH}[bothalf]`,
-        `[tophalf][bothalf]vstack=inputs=2[framed]`,
+        ...buildSplitScreenFilterGraph({
+          sourceLabel: "vcat",
+          outW,
+          outH,
+          splitScreenPlan,
+          sourceWidth,
+          sourceHeight,
+        }),
       );
     } else {
       filterParts.push(
@@ -394,6 +527,7 @@ export interface BuildRenderCaptionsOptions {
   playResX: number;
   playResY: number;
   timingOffsetSec?: number;
+  splitScreenShots?: SplitScreenShotPlan[];
 }
 
 /**
@@ -419,6 +553,7 @@ export function buildRenderCaptions(opts: BuildRenderCaptionsOptions): {
     playResX: opts.playResX,
     playResY: opts.playResY,
     timingOffsetSec,
+    splitScreenShots: opts.splitScreenShots,
   });
 
   const srt = generateSrtCaptions({
@@ -557,6 +692,7 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
             ...(typeof s.end_word_idx === "number"
               ? { end_word_idx: s.end_word_idx }
               : {}),
+            ...(s.manual_start === true ? { manual_start: true } : {}),
           }))
         : normalizeClipSegments(
             Number.parseFloat(row.start_sec),
@@ -581,8 +717,9 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
 
     await db.collection(COLLECTIONS.clips).doc(clipId).update({
       status: "rendering",
+      error_message: null,
     });
-    await publishProjectEvent({
+    await publishProjectEventBestEffort({
       type: "clip.progress",
       projectId,
       clipId,
@@ -705,6 +842,83 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
       }
     }
 
+    const sourceWidth =
+      sourceProbe.width > 0 ? sourceProbe.width : row.width ?? 1920;
+    const sourceHeight =
+      sourceProbe.height > 0 ? sourceProbe.height : row.height ?? 1080;
+
+    let activeSplitScreenPlan: SplitScreenPlan | null = null;
+    if (
+      editData.output.layout_mode === "split_screen" &&
+      process.env.DISABLE_SMART_SPLIT_SCREEN !== "true"
+    ) {
+      if (
+        isSplitScreenPlanFresh(
+          editData.reframe.split_screen_plan,
+          aspectRatio,
+          segments,
+        )
+      ) {
+        activeSplitScreenPlan = editData.reframe.split_screen_plan;
+      } else {
+        try {
+          const splitStartedAt = Date.now();
+          activeSplitScreenPlan = await computeSplitScreenPlanForClip({
+            videoPath: sourcePath,
+            sourceWidth,
+            sourceHeight,
+            aspectRatio,
+            segments,
+            fps: 2,
+            holdSec: 1.5,
+          });
+          console.log(
+            `[worker:render] clip=${clipId} computed split_screen_plan shots=${activeSplitScreenPlan.shots.length} in ${Date.now() - splitStartedAt}ms`,
+          );
+          const clipRef = db.collection(COLLECTIONS.clips).doc(clipId);
+          await db.runTransaction(async (tx) => {
+            const latest = await tx.get(clipRef);
+            if (!latest.exists) return;
+            const latestData = latest.data() as Record<string, unknown>;
+            const latestEdit = (latestData.edit_data as Partial<ClipEditData> | null) ?? {};
+            const latestReframe = latestEdit.reframe ?? editData.reframe;
+            tx.update(clipRef, {
+              edit_data: {
+                ...latestEdit,
+                reframe: {
+                  ...latestReframe,
+                  split_screen_plan: activeSplitScreenPlan,
+                },
+              },
+            });
+          });
+        } catch (splitErr) {
+          console.warn(
+            `[worker:render] Smart Split Screen detection failed for clip ${clipId}, falling back to Fit + Blur:`,
+            splitErr instanceof Error ? splitErr.message : String(splitErr),
+          );
+          activeSplitScreenPlan = {
+            version: 1,
+            aspect_ratio: aspectRatio,
+            source_width: sourceWidth,
+            source_height: sourceHeight,
+            duration_sec: totalDurationSec,
+            segments_key: "",
+            shots: [
+              {
+                start_sec: 0,
+                end_sec: totalDurationSec,
+                layout: "fit_blur",
+                caption_placement: "bottom",
+                reason: "detection_failed",
+              },
+            ],
+            computed_at: new Date().toISOString(),
+          };
+        }
+      }
+    }
+
     const { ass: finalAss, srt: finalSrt } = buildRenderCaptions({
       words: cleanWords,
       segments,
@@ -712,6 +926,7 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
       captionPreset: editData.captions.style_id || row.caption_preset,
       playResX: outW,
       playResY: outH,
+      splitScreenShots: activeSplitScreenPlan?.shots,
     });
 
     await Promise.all([
@@ -726,9 +941,6 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
 
     let cropXExpr = `(iw-ow)*${xOffsetRatio.toFixed(4)}`;
     let cropYExpr = `(ih-oh)*${yOffsetRatio.toFixed(4)}`;
-
-    const sourceWidth = row.width ?? 1920;
-    const sourceHeight = row.height ?? 1080;
 
     if (editData.output.layout_mode === "crop_9_16") {
       if (editData.reframe.moving_subject_track) {
@@ -808,6 +1020,9 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
       fadeOutMs: editData.audio?.fade_out_ms ?? null,
       transitions: editData.transitions,
       segmentSpeechEndSecs: speechEndSecs,
+      splitScreenPlan: activeSplitScreenPlan,
+      sourceWidth,
+      sourceHeight,
     });
 
     const totalUs = totalDurationSec * 1_000_000;
@@ -824,7 +1039,7 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
           98,
           Math.max(1, Math.round((outTimeUs / totalUs) * 100)),
         );
-        void publishProjectEvent({
+        void publishProjectEventBestEffort({
           type: "clip.progress",
           projectId,
           clipId,
@@ -845,11 +1060,12 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
 
     await db.collection(COLLECTIONS.clips).doc(clipId).update({
       status: "completed",
+      error_message: null,
       output_r2_key: outputKey,
       srt_r2_key: srtKey,
     });
 
-    await publishProjectEvent({
+    await publishProjectEventBestEffort({
       type: "clip.progress",
       projectId,
       clipId,
@@ -862,15 +1078,15 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
     await db
       .collection(COLLECTIONS.clips)
       .doc(clipId)
-      .update({ status: "failed" })
+      .update({ status: "failed", error_message: message.slice(0, 500) })
       .catch(() => {});
-    await publishProjectEvent({
+    await publishProjectEventBestEffort({
       type: "clip.progress",
       projectId,
       clipId,
       status: "failed",
       percent: 0,
-      errorMessage: message,
+      errorMessage: message.slice(0, 500),
       timestamp: new Date().toISOString(),
     });
     throw err;

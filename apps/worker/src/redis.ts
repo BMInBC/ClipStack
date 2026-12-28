@@ -26,6 +26,7 @@ export const pubRedis = new Redis(getRedisUrl(), {
   maxRetriesPerRequest: 1,
   enableOfflineQueue: false,
   connectTimeout: 10_000,
+  keepAlive: 30_000,
 });
 pubRedis.on("error", (err) => {
   console.error("[worker:redis] pub error:", err.message);
@@ -64,13 +65,33 @@ export async function publishProjectEvent(event: ProjectSseEvent): Promise<void>
       ),
       new Promise<never>((_, reject) => {
         timer = setTimeout(
-          () => reject(new Error("Redis publish timed out after 2s")),
-          2000,
+          () => reject(new Error("Redis publish timed out after 5s")),
+          5000,
         );
       }),
     ]);
   } finally {
     if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Best-effort SSE publish that never throws, so a transient Redis pub/sub
+ * latency spike or disconnect can never abort a render or pipeline job.
+ */
+export async function publishProjectEventBestEffort(
+  event: ProjectSseEvent,
+  publishFn: (evt: ProjectSseEvent) => Promise<void> = publishProjectEvent,
+): Promise<boolean> {
+  try {
+    await publishFn(event);
+    return true;
+  } catch (err) {
+    console.warn(
+      `[worker:redis] Best-effort publish failed for ${event.type} (${event.projectId}):`,
+      err instanceof Error ? err.message : String(err),
+    );
+    return false;
   }
 }
 

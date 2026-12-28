@@ -25,6 +25,7 @@ import {
   evaluateWholeClipContextReview,
   expandToCompleteSentenceBounds,
   type ExportResolution,
+  findShotAtClipTime,
   cleanClipSilencesAndFillers,
   findTranscriptMatches,
   formatUserFriendlyError,
@@ -37,6 +38,7 @@ import {
   inspectTranscriptTiming,
   interpolateTrackX,
   isFillerWord,
+  isSplitScreenPlanFresh,
   type LayoutMode,
   normalizeClipSegments,
   normalizeCutTransitions,
@@ -47,6 +49,7 @@ import {
   type ProjectStatus,
   resolveAudibleSegmentEndSec,
   snapManualBoundaryEdit,
+  type SplitScreenCaptionPlacement,
   TARGET_PLATFORMS,
   type TargetPlatform,
   type TeamRole,
@@ -60,6 +63,7 @@ import {
   type ClipsViewMode,
 } from "@/components/ClipShowcaseViews";
 import { StudioNav } from "@/components/StudioNav";
+import { SplitScreenPreviewCanvas } from "@/components/SplitScreenPreviewCanvas";
 import { formatTimecode } from "@/lib/format";
 
 const CAPTION_PREVIEW_LEAD_SEC = 0.12;
@@ -130,6 +134,7 @@ interface ClipItem {
   score_locked?: boolean;
   packaging_locked?: boolean;
   status: ClipStatus;
+  error_message?: string | null;
   output_url: string | null;
   preview_url: string | null;
   srt_url: string | null;
@@ -452,7 +457,15 @@ export default function ProjectStudioPage() {
   const [renderProgress, setRenderProgress] = useState<Record<string, number>>(
     {},
   );
+  const [renderQueuedSince, setRenderQueuedSince] = useState<
+    Record<string, number>
+  >({});
+  const [renderStuckClock, setRenderStuckClock] = useState(() => Date.now());
   const [savingClipId, setSavingClipId] = useState<string | null>(null);
+  const [splitScreenPlanStatus, setSplitScreenPlanStatus] = useState<
+    Record<string, "computing" | "ready" | "failed">
+  >({});
+  const splitPlanAutoRequestedRef = useRef<Set<string>>(new Set());
 
   const [remixPrompt, setRemixPrompt] = useState("");
   const [isRemixing, setIsRemixing] = useState(false);
@@ -856,10 +869,47 @@ export default function ProjectStudioPage() {
           if (typeof msg.percent === "number") {
             setRenderProgress((prev) => ({ ...prev, [clipId]: msg.percent! }));
           }
+          if (status === "failed" && msg.errorMessage) {
+            setClipActionError((prev) => ({
+              ...prev,
+              [clipId]: msg.errorMessage!,
+            }));
+          }
+          if (status !== "queued") {
+            setRenderQueuedSince((prev) => {
+              if (!(clipId in prev)) return prev;
+              const next = { ...prev };
+              delete next[clipId];
+              return next;
+            });
+          }
           setClips((prev) =>
-            prev.map((c) => (c.id === clipId ? { ...c, status } : c)),
+            prev.map((c) =>
+              c.id === clipId
+                ? {
+                    ...c,
+                    status,
+                    error_message:
+                      status === "failed"
+                        ? (msg.errorMessage ?? c.error_message ?? null)
+                        : null,
+                  }
+                : c,
+            ),
           );
           if (status === "completed" || status === "failed") {
+            void loadProject();
+          }
+        }
+
+        if (msg.type === "clip.split_screen_plan" && msg.clipId) {
+          const clipId = msg.clipId;
+          const planSt =
+            msg.status === "computing" || msg.status === "failed"
+              ? msg.status
+              : "ready";
+          setSplitScreenPlanStatus((prev) => ({ ...prev, [clipId]: planSt }));
+          if (planSt === "ready") {
             void loadProject();
           }
         }
@@ -1724,10 +1774,19 @@ export default function ProjectStudioPage() {
       });
       if (patchVersionsRef.current[clipId] !== version) return;
       if (res.ok) {
-        const data = (await res.json()) as { clip: ClipItem };
+        const data = (await res.json()) as {
+          clip: ClipItem;
+          split_screen_plan_queued?: boolean;
+        };
         setClips((prev) =>
           prev.map((c) => (c.id === clipId ? { ...c, ...data.clip } : c)),
         );
+        if (data.split_screen_plan_queued) {
+          setSplitScreenPlanStatus((prev) => ({
+            ...prev,
+            [clipId]: "computing",
+          }));
+        }
         if (isBoundaryPatch) {
           setBoundarySaveState("saved");
         }
@@ -2178,14 +2237,15 @@ export default function ProjectStudioPage() {
           granularityHint: transcriptGranularity,
           startIdx: idx,
         });
-        if (snapped && snapped.endSec > snapped.startSec + 0.25) {
+        if (snapped && targetSeg.end_sec > snapped.startSec + 0.25) {
           const nextSegs = activeSegments.map((s, sIdx) =>
             sIdx === targetCutIdx
               ? {
                   ...s,
                   start_sec: snapped.startSec,
-                  end_sec: snapped.endSec,
+                  end_sec: targetSeg.end_sec,
                   start_word_idx: idx,
+                  manual_start: true,
                 }
               : s,
           );
@@ -2201,12 +2261,12 @@ export default function ProjectStudioPage() {
           granularityHint: transcriptGranularity,
           endIdx: idx,
         });
-        if (snapped && snapped.endSec > snapped.startSec + 0.25) {
+        if (snapped && snapped.endSec > targetSeg.start_sec + 0.25) {
           const nextSegs = activeSegments.map((s, sIdx) =>
             sIdx === targetCutIdx
               ? {
                   ...s,
-                  start_sec: snapped.startSec,
+                  start_sec: targetSeg.start_sec,
                   end_sec: snapped.endSec,
                   end_word_idx: idx,
                 }
@@ -2235,14 +2295,15 @@ export default function ProjectStudioPage() {
         granularityHint: transcriptGranularity,
         startIdx: idx,
       });
-      if (snapped) {
+      if (snapped && targetSeg.end_sec > snapped.startSec + 0.25) {
         const nextSegs = activeSegments.map((s, sIdx) =>
           sIdx === targetCutIdx
             ? {
                 ...s,
                 start_sec: snapped.startSec,
-                end_sec: snapped.endSec,
+                end_sec: targetSeg.end_sec,
                 start_word_idx: idx,
+                manual_start: true,
               }
             : s,
         );
@@ -2255,12 +2316,12 @@ export default function ProjectStudioPage() {
         granularityHint: transcriptGranularity,
         endIdx: idx,
       });
-      if (snapped) {
+      if (snapped && snapped.endSec > targetSeg.start_sec + 0.25) {
         const nextSegs = activeSegments.map((s, sIdx) =>
           sIdx === targetCutIdx
             ? {
                 ...s,
-                start_sec: snapped.startSec,
+                start_sec: targetSeg.start_sec,
                 end_sec: snapped.endSec,
                 end_word_idx: idx,
               }
@@ -2297,11 +2358,22 @@ export default function ProjectStudioPage() {
       if (Math.abs(nextEnd - targetSeg.end_sec) < 0.001) return;
     }
 
-    const nextSegs = activeSegments.map((s, sIdx) =>
-      sIdx === targetCutIdx
-        ? { ...s, start_sec: nextStart, end_sec: nextEnd }
-        : s,
-    );
+    const nextSegs = activeSegments.map((s, sIdx) => {
+      if (sIdx !== targetCutIdx) return s;
+      if (side === "start") {
+        // Explicit hand-nudged start: clear stale start_word_idx and lock manual_start
+        // so automatic snapping or word-index pinning never overrides the exact time.
+        const { start_word_idx: _omit, ...rest } = s;
+        void _omit;
+        return {
+          ...rest,
+          start_sec: nextStart,
+          end_sec: nextEnd,
+          manual_start: true,
+        };
+      }
+      return { ...s, start_sec: nextStart, end_sec: nextEnd };
+    });
     void patchClip(activeClip.id, { segments: nextSegs });
     if (side === "start") {
       seekProxyToSegment(targetCutIdx, nextStart, false);
@@ -2503,6 +2575,27 @@ export default function ProjectStudioPage() {
     }
   };
 
+  useEffect(() => {
+    const queuedIds = clips
+      .filter((c) => c.status === "queued")
+      .map((c) => c.id);
+    if (queuedIds.length === 0) return;
+    setRenderQueuedSince((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      const now = Date.now();
+      for (const cid of queuedIds) {
+        if (!next[cid]) {
+          next[cid] = now;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    const timer = setInterval(() => setRenderStuckClock(Date.now()), 15_000);
+    return () => clearInterval(timer);
+  }, [clips]);
+
   const handleTriggerRender = async (
     clipId: string,
     options?: { resolution?: ExportResolution; aspectRatio?: AspectRatio },
@@ -2513,25 +2606,62 @@ export default function ProjectStudioPage() {
       return next;
     });
     setRenderProgress((prev) => ({ ...prev, [clipId]: 1 }));
+    setRenderQueuedSince((prev) => ({ ...prev, [clipId]: Date.now() }));
     setClips((prev) =>
-      prev.map((c) => (c.id === clipId ? { ...c, status: "queued" } : c)),
+      prev.map((c) =>
+        c.id === clipId ? { ...c, status: "queued", error_message: null } : c,
+      ),
     );
-    const res = await fetch(`/api/clips/${clipId}/render`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        resolution: options?.resolution,
-        aspect_ratio: options?.aspectRatio,
-      }),
-    });
-    if (!res.ok) {
-      const err = (await res.json().catch(() => ({}))) as { error?: string };
-      setClips((prev) =>
-        prev.map((c) => (c.id === clipId ? { ...c, status: "failed" } : c)),
-      );
-      if (err.error) {
-        setClipActionError((prev) => ({ ...prev, [clipId]: err.error! }));
+    try {
+      const res = await fetch(`/api/clips/${clipId}/render`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          resolution: options?.resolution,
+          aspect_ratio: options?.aspectRatio,
+        }),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          queueState?: string;
+        };
+        if (res.status === 409 && err.queueState) {
+          // Already queued or rendering — keep queued state and show notice without duplicating.
+          setClipActionError((prev) => ({
+            ...prev,
+            [clipId]:
+              err.error || "This clip is already queued or rendering.",
+          }));
+          return;
+        }
+        setClips((prev) =>
+          prev.map((c) =>
+            c.id === clipId
+              ? {
+                  ...c,
+                  status: "failed",
+                  error_message: err.error || "Failed to queue export.",
+                }
+              : c,
+          ),
+        );
+        setClipActionError((prev) => ({
+          ...prev,
+          [clipId]: err.error || "Failed to queue export.",
+        }));
       }
+    } catch (networkErr) {
+      const msg =
+        networkErr instanceof Error
+          ? networkErr.message
+          : "Network error while starting export. Please check your connection and try again.";
+      setClips((prev) =>
+        prev.map((c) =>
+          c.id === clipId ? { ...c, status: "failed", error_message: msg } : c,
+        ),
+      );
+      setClipActionError((prev) => ({ ...prev, [clipId]: msg }));
     }
   };
 
@@ -2831,13 +2961,82 @@ export default function ProjectStudioPage() {
     Math.max(0, (previewElapsedSec / Math.max(0.1, previewSpanSec)) * 100),
   );
 
-  const renderCaptionPreview = () => {
+  const requestSplitScreenPlan = useCallback(
+    async (clipId: string, force = false) => {
+      setSplitScreenPlanStatus((prev) => ({ ...prev, [clipId]: "computing" }));
+      try {
+        const res = await fetch(`/api/clips/${clipId}/split-screen-plan`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ force }),
+        });
+        if (!res.ok) {
+          setSplitScreenPlanStatus((prev) => ({ ...prev, [clipId]: "failed" }));
+          return;
+        }
+        const data = (await res.json()) as {
+          queued?: boolean;
+          plan?: unknown;
+        };
+        if (data.queued) {
+          setSplitScreenPlanStatus((prev) => ({ ...prev, [clipId]: "computing" }));
+        } else if (data.plan) {
+          setSplitScreenPlanStatus((prev) => ({ ...prev, [clipId]: "ready" }));
+          void loadProject();
+        }
+      } catch {
+        setSplitScreenPlanStatus((prev) => ({ ...prev, [clipId]: "failed" }));
+      }
+    },
+    [loadProject],
+  );
+
+  // Auto-request Split Screen face detection when viewing a Split Screen clip whose plan is missing or stale
+  useEffect(() => {
+    if (!activeClip || activeClip.layout_mode !== "split_screen") return;
+    const plan = activeClip.edit_data?.reframe?.split_screen_plan ?? null;
+    if (isSplitScreenPlanFresh(plan, activeAspect, activeSegments)) return;
+    const status = splitScreenPlanStatus[activeClip.id];
+    if (status === "computing" || status === "failed") return;
+    const reqKey = `${activeClip.id}:${activeAspect}:${activeSegments.map((s) => `${s.start_sec.toFixed(2)}-${s.end_sec.toFixed(2)}`).join("|")}`;
+    if (splitPlanAutoRequestedRef.current.has(reqKey)) return;
+    splitPlanAutoRequestedRef.current.add(reqKey);
+    void requestSplitScreenPlan(activeClip.id, false);
+  }, [
+    activeClip,
+    activeAspect,
+    activeSegments,
+    splitScreenPlanStatus,
+    requestSplitScreenPlan,
+  ]);
+
+  const activeSplitScreenShot = useMemo(() => {
+    if (!activeClip || activeClip.layout_mode !== "split_screen") return null;
+    const plan = activeClip.edit_data?.reframe?.split_screen_plan ?? null;
+    if (!isSplitScreenPlanFresh(plan, activeAspect, activeSegments)) return null;
+    const safeIdx = Math.min(Math.max(0, activeCutIndex), Math.max(0, activeSegments.length - 1));
+    let elapsed = 0;
+    for (let i = 0; i < safeIdx; i++) {
+      elapsed += Math.max(0, activeSegments[i]!.end_sec - activeSegments[i]!.start_sec);
+    }
+    const seg = activeSegments[safeIdx];
+    const within = seg ? Math.max(0, Math.min(seg.end_sec - seg.start_sec, currentTime - seg.start_sec)) : 0;
+    return findShotAtClipTime(plan, elapsed + within);
+  }, [activeClip, activeAspect, activeSegments, activeCutIndex, currentTime]);
+
+  const renderCaptionPreview = (placement?: SplitScreenCaptionPlacement) => {
     if (activeCaptionLine.length === 0) return null;
     const captionTime = currentTime + CAPTION_PREVIEW_LEAD_SEC;
     const isUppercase = "uppercase" in activePreset && Boolean(activePreset.uppercase);
     const hasPop = "popAnimation" in activePreset && Boolean(activePreset.popAnimation);
+    const positionClass =
+      placement === "seam"
+        ? "top-1/2 -translate-y-1/2"
+        : placement === "top"
+          ? "top-8"
+          : "bottom-12";
     return (
-      <div className="absolute inset-x-2 bottom-12 text-center font-bold leading-snug">
+      <div className={`absolute inset-x-2 ${positionClass} text-center font-bold leading-snug`}>
         <span
           className={`inline-block rounded-lg px-2.5 py-1 text-xs sm:text-sm ${
             activePreset.borderStyle === 3 ? "bg-[#0a0a0a]/90" : ""
@@ -3280,6 +3479,7 @@ export default function ProjectStudioPage() {
                           }
                           ref={primaryVideoRef}
                           src={videoSrc}
+                          crossOrigin="anonymous"
                           preload="auto"
                           playsInline
                           muted={
@@ -3376,6 +3576,7 @@ export default function ProjectStudioPage() {
                             key={`proxy-b-${project?.id ?? "none"}`}
                             ref={standbyVideoRef}
                             src={videoSrc}
+                            crossOrigin="anonymous"
                             preload="auto"
                             playsInline
                             muted={activeDeck === 1 ? isMuted : true}
@@ -3484,29 +3685,29 @@ export default function ProjectStudioPage() {
                           {effectivePlayerMode === "proxy" &&
                             activeClip &&
                             activeClip.layout_mode === "split_screen" && (
-                              <div className="pointer-events-none absolute inset-0 z-[5] flex items-center justify-center">
-                                <div
-                                  className={`relative flex h-full flex-col justify-between border-2 border-[#f2503f] bg-black/25 ${
-                                    activeAspect === "1:1"
-                                      ? "aspect-square"
-                                      : activeAspect === "16:9"
-                                        ? "aspect-video"
-                                        : "aspect-[9/16]"
-                                  }`}
-                                >
-                                  <div className="flex flex-1 items-start justify-center border-b border-dashed border-[#f2503f]/80 pt-2">
-                                    <span className="font-mono-tech rounded bg-[#f2503f]/90 px-2 py-0.5 text-[9px] font-bold text-white">
-                                      TOP · LEFT SPEAKER
-                                    </span>
-                                  </div>
-                                  <div className="flex flex-1 items-start justify-center pt-2">
-                                    <span className="font-mono-tech rounded bg-[#111111]/85 px-2 py-0.5 text-[9px] font-bold text-white">
-                                      BOTTOM · RIGHT SPEAKER
-                                    </span>
-                                  </div>
-                                  {renderCaptionPreview()}
-                                </div>
-                              </div>
+                              <SplitScreenPreviewCanvas
+                                getActiveVideo={getActiveVideo}
+                                aspectRatio={activeAspect}
+                                segments={activeSegments}
+                                activeCutIndex={activeCutIndex}
+                                splitScreenPlan={
+                                  activeClip.edit_data?.reframe?.split_screen_plan ?? null
+                                }
+                                planStatus={splitScreenPlanStatus[activeClip.id] ?? null}
+                                onRetryDetect={() =>
+                                  void requestSplitScreenPlan(activeClip.id, true)
+                                }
+                                isPlaying={isPlaying}
+                                activeDeck={activeDeck}
+                                currentTime={currentTime}
+                                onTogglePlay={
+                                  clipBoundedMode ? handleTogglePlayClip : undefined
+                                }
+                              >
+                                {renderCaptionPreview(
+                                  activeSplitScreenShot?.caption_placement,
+                                )}
+                              </SplitScreenPreviewCanvas>
                             )}
 
                           {effectivePlayerMode === "proxy" &&
@@ -3525,34 +3726,6 @@ export default function ProjectStudioPage() {
                                   <span className="font-mono-tech rounded bg-[#f2503f]/90 px-2 py-0.5 text-[10px] font-bold text-white">
                                     {activeAspect} FIT + BLUR
                                   </span>
-                                  {renderCaptionPreview()}
-                                </div>
-                              </div>
-                            )}
-
-                          {effectivePlayerMode === "proxy" &&
-                            activeClip &&
-                            activeClip.layout_mode === "split_screen" && (
-                              <div className="pointer-events-none absolute inset-0 z-[5] flex items-center justify-center">
-                                <div
-                                  className={`relative flex h-full flex-col justify-between border-2 border-[#f2503f] bg-black/25 ${
-                                    activeAspect === "1:1"
-                                      ? "aspect-square"
-                                      : activeAspect === "16:9"
-                                        ? "aspect-video"
-                                        : "aspect-[9/16]"
-                                  }`}
-                                >
-                                  <div className="flex flex-1 items-start justify-center border-b border-dashed border-[#f2503f]/80 pt-2">
-                                    <span className="font-mono-tech rounded bg-[#f2503f]/90 px-2 py-0.5 text-[9px] font-bold text-white">
-                                      TOP · LEFT SPEAKER
-                                    </span>
-                                  </div>
-                                  <div className="flex flex-1 items-start justify-center pt-2">
-                                    <span className="font-mono-tech rounded bg-[#111111]/85 px-2 py-0.5 text-[9px] font-bold text-white">
-                                      BOTTOM · RIGHT SPEAKER
-                                    </span>
-                                  </div>
                                   {renderCaptionPreview()}
                                 </div>
                               </div>
@@ -4247,19 +4420,31 @@ export default function ProjectStudioPage() {
                     <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#deded9] bg-[#f8f8f6] px-3 py-2">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <div className="inline-flex items-center gap-1 rounded-full border border-[#deded9] bg-white px-2 py-0.5 text-[11px]">
-                          <span className="font-medium text-[#6f6f6d]">Start</span>
+                          <span className="font-medium text-[#6f6f6d]">
+                            {activeSegments.length > 1
+                              ? `Cut ${activeCutIndex + 1} Start`
+                              : "Start"}
+                          </span>
                           <button
                             type="button"
-                            onClick={() => handleNudgeBoundary("start", -0.05)}
-                            title="Nudge start 0.05s earlier"
+                            onClick={() => handleNudgeBoundary("start", -0.1)}
+                            title="Nudge start 0.1s earlier"
                             className="rounded-full px-1.5 py-0.5 font-semibold text-[#111111] hover:bg-[#ececea]"
                           >
                             −
                           </button>
+                          <span className="font-mono-tech min-w-[44px] text-center text-[10px] font-semibold text-[#111111]">
+                            {activeCutSegment
+                              ? (() => {
+                                  const tenths = Math.round(activeCutSegment.start_sec * 10);
+                                  return `${formatTimecode(Math.floor(tenths / 10))}.${tenths % 10}`;
+                                })()
+                              : "--:--.-"}
+                          </span>
                           <button
                             type="button"
-                            onClick={() => handleNudgeBoundary("start", 0.05)}
-                            title="Nudge start 0.05s later"
+                            onClick={() => handleNudgeBoundary("start", 0.1)}
+                            title="Nudge start 0.1s later"
                             className="rounded-full px-1.5 py-0.5 font-semibold text-[#111111] hover:bg-[#ececea]"
                           >
                             +
@@ -6238,10 +6423,20 @@ export default function ProjectStudioPage() {
                                   )}
                                 </div>
 
-                                {clipActionError[clip.id] && (
-                                  <p className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] text-red-700">
-                                    {clipActionError[clip.id]}
-                                  </p>
+                                {(clipActionError[clip.id] ||
+                                  clip.status === "failed") && (
+                                  <div className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-2 text-[11px] text-red-700">
+                                    <p className="font-semibold">
+                                      {clip.status === "failed"
+                                        ? "Export failed (0 credits charged)"
+                                        : "Export notice"}
+                                    </p>
+                                    <p className="mt-0.5">
+                                      {clipActionError[clip.id] ||
+                                        clip.error_message ||
+                                        "Export stopped before finishing. Click Export Clip to try again."}
+                                    </p>
+                                  </div>
                                 )}
 
                                 {(clip.status === "queued" ||
@@ -6261,6 +6456,26 @@ export default function ProjectStudioPage() {
                                         style={{ width: `${Math.max(4, progress)}%` }}
                                       />
                                     </div>
+                                    {clip.status === "queued" &&
+                                      renderQueuedSince[clip.id] &&
+                                      renderStuckClock -
+                                        renderQueuedSince[clip.id]! >
+                                        90_000 && (
+                                        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[10px] text-amber-900">
+                                          <span>
+                                            Waiting longer than expected —
+                                            check status below instead of
+                                            queueing a duplicate export.
+                                          </span>
+                                          <button
+                                            type="button"
+                                            onClick={() => void loadProject()}
+                                            className="rounded-full bg-amber-700 px-2.5 py-0.5 font-semibold text-white hover:bg-amber-800"
+                                          >
+                                            Refresh status
+                                          </button>
+                                        </div>
+                                      )}
                                   </div>
                                 )}
 

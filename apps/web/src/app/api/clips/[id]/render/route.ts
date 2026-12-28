@@ -20,7 +20,7 @@ import { newId, nowIso } from "@clipstack/shared/firestore";
 import { getJsonFromS3 } from "@clipstack/shared/storage";
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { COLLECTIONS, db } from "@/lib/db";
-import { addMediaRenderJob } from "@/lib/redis";
+import { addMediaRenderJob, getClipRenderQueueState } from "@/lib/redis";
 import {
   getUserDailyExportCounts,
   requireProjectRole,
@@ -225,10 +225,27 @@ export async function POST(
       ],
     });
 
+    // Prevent duplicate render jobs while this clip is already queued or rendering.
+    // Completed and failed jobs are ignored so retrying a failed export works cleanly.
+    const existingRender = await getClipRenderQueueState(id);
+    if (existingRender.state !== "none") {
+      return NextResponse.json(
+        {
+          error:
+            existingRender.state === "active"
+              ? "This clip is already rendering. Please wait for the current export to finish."
+              : "This clip is already queued for export. It will start as soon as the render worker is free.",
+          queueState: existingRender.state,
+        },
+        { status: 409 },
+      );
+    }
+
     const exportEventId = newId();
     await Promise.all([
       db.collection(COLLECTIONS.clips).doc(id).update({
         status: "queued",
+        error_message: null,
         edit_data: updatedEditData,
       }),
       db.collection(COLLECTIONS.exportEvents).doc(exportEventId).set({
@@ -244,19 +261,32 @@ export async function POST(
     ]);
 
     try {
-      await addMediaRenderJob("render", {
-        projectId: row.project_id,
-        clipId: row.clip_id,
-        resolution: requestedResolution,
-        aspectRatio: requestedAspect,
-        timelineClip: timeline.clips[0],
-      });
+      await addMediaRenderJob(
+        "render",
+        {
+          projectId: row.project_id,
+          clipId: row.clip_id,
+          resolution: requestedResolution,
+          aspectRatio: requestedAspect,
+          timelineClip: timeline.clips[0],
+        },
+        { jobId: `render-${row.clip_id}-${exportEventId}` },
+      );
     } catch (queueErr) {
-      await db
-        .collection(COLLECTIONS.clips)
-        .doc(row.clip_id)
-        .update({ status: "failed" })
-        .catch(() => {});
+      const errMsg =
+        queueErr instanceof Error ? queueErr.message : "Failed to queue render";
+      await Promise.all([
+        db
+          .collection(COLLECTIONS.clips)
+          .doc(row.clip_id)
+          .update({ status: "failed", error_message: errMsg.slice(0, 500) })
+          .catch(() => {}),
+        db
+          .collection(COLLECTIONS.exportEvents)
+          .doc(exportEventId)
+          .delete()
+          .catch(() => {}),
+      ]);
       throw queueErr;
     }
 
