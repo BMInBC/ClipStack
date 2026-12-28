@@ -60,6 +60,16 @@ export async function GET(request: Request) {
         width: row.width !== null && row.width !== undefined ? Number(row.width) : null,
         height: row.height !== null && row.height !== undefined ? Number(row.height) : null,
         error_message: typeof row.error_message === "string" ? row.error_message : null,
+        progress_percent:
+          row.progress_percent !== null &&
+          row.progress_percent !== undefined &&
+          Number.isFinite(Number(row.progress_percent))
+            ? Math.min(100, Math.max(0, Math.round(Number(row.progress_percent))))
+            : null,
+        progress_label:
+          typeof row.progress_label === "string" && row.progress_label.trim()
+            ? row.progress_label
+            : null,
         analysis_credits_charged: Number(row.analysis_credits_charged ?? 0) || 0,
         created_at: String(row.created_at ?? ""),
         clip_count: Number(row.clip_count ?? 0) || 0,

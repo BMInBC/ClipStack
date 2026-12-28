@@ -1,4 +1,8 @@
-import type { ProjectSseEvent, ProjectStatus } from "@clipstack/shared";
+import {
+  formatUserFriendlyError,
+  type ProjectSseEvent,
+  type ProjectStatus,
+} from "@clipstack/shared";
 import { COLLECTIONS, nowIso } from "@clipstack/shared/firestore";
 import { db } from "./db.js";
 import { publishProjectEvent } from "./redis.js";
@@ -222,7 +226,13 @@ export async function markProjectFailed(
   opts?: { runId?: string },
   deps?: ProgressDeps,
 ): Promise<boolean> {
-  const message = rawMessage.slice(0, 1000);
+  const sanitizedRaw = rawMessage.slice(0, 1000);
+  console.error(
+    `[worker:progress] Project ${projectId} failed${opts?.runId ? ` (run=${opts.runId})` : ""}: ${sanitizedRaw}`,
+  );
+  const message = formatUserFriendlyError(sanitizedRaw, {
+    context: "processing",
+  }).slice(0, 1000);
   const runId = opts?.runId ?? null;
   const update = deps?.updateProjectIfActive ?? defaultUpdateProjectIfActive;
   const publish = deps?.publish ?? publishProjectEvent;

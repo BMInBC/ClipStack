@@ -7,6 +7,8 @@ import { Icon } from "@iconify/react";
 import {
   classifyAndNormalizeImportUrl,
   formatUploadMb,
+  formatUserFriendlyError,
+  isInternalNetworkError,
   type ProjectLens,
   type ProjectStatus,
   RIGHTS_CONFIRMATION_TEXT,
@@ -34,6 +36,8 @@ interface ProjectSummary {
   width: number | null;
   height: number | null;
   error_message: string | null;
+  progress_percent?: number | null;
+  progress_label?: string | null;
   analysis_credits_charged?: number;
   team_id?: string | null;
   created_at: string;
@@ -54,6 +58,66 @@ interface DashboardPlanSummary {
   usedCreditsThisMonth: number;
   remainingCredits: number;
   team: { id: string; name: string; role: string } | null;
+}
+
+const ACTIVE_UPLOAD_PROGRESS_KEY = "clipstack.activeUploadProgress";
+
+interface StoredUploadProgress {
+  projectId: string;
+  percent: number;
+  label: string;
+  updatedAt: number;
+}
+
+function readStoredUploadProgress(): Record<string, StoredUploadProgress> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.sessionStorage.getItem(ACTIVE_UPLOAD_PROGRESS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object") return {};
+    return parsed as Record<string, StoredUploadProgress>;
+  } catch {
+    return {};
+  }
+}
+
+function writeStoredUploadProgress(
+  projectId: string,
+  percent: number,
+  label: string,
+): void {
+  if (typeof window === "undefined") return;
+  try {
+    const map = readStoredUploadProgress();
+    map[projectId] = {
+      projectId,
+      percent: Math.min(100, Math.max(0, Math.round(percent))),
+      label: label.slice(0, 120),
+      updatedAt: Date.now(),
+    };
+    window.sessionStorage.setItem(
+      ACTIVE_UPLOAD_PROGRESS_KEY,
+      JSON.stringify(map),
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function clearStoredUploadProgress(projectId: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    const map = readStoredUploadProgress();
+    if (!(projectId in map)) return;
+    delete map[projectId];
+    window.sessionStorage.setItem(
+      ACTIVE_UPLOAD_PROGRESS_KEY,
+      JSON.stringify(map),
+    );
+  } catch {
+    // ignore storage errors
+  }
 }
 
 const LENS_OPTIONS: Array<{
@@ -200,8 +264,27 @@ export default function DashboardPage() {
         projects: ProjectSummary[];
         planSummary?: DashboardPlanSummary;
       };
+      const storedUploads = readStoredUploadProgress();
+      const mergedProjects = (data.projects || []).map((proj) => {
+        if (proj.status === "uploading") {
+          const saved = storedUploads[proj.id];
+          if (saved && Date.now() - saved.updatedAt < 6 * 3600 * 1000) {
+            return {
+              ...proj,
+              progress_percent: Math.max(
+                proj.progress_percent ?? 0,
+                saved.percent,
+              ),
+              progress_label: saved.label || proj.progress_label || null,
+            };
+          }
+        } else if (storedUploads[proj.id]) {
+          clearStoredUploadProgress(proj.id);
+        }
+        return proj;
+      });
       setProjectsError(null);
-      setProjects(data.projects || []);
+      setProjects(mergedProjects);
       if (data.planSummary) {
         setPlanSummary(data.planSummary);
         setSelectedTeamId((prev) =>
@@ -282,6 +365,8 @@ export default function DashboardPage() {
             type: string;
             projectId: string;
             status?: ProjectStatus;
+            percent?: number | null;
+            stageLabel?: string | null;
             errorMessage?: string | null;
           };
           if (payload.type === "project.status" && payload.status) {
@@ -291,12 +376,31 @@ export default function DashboardPage() {
                   ? {
                       ...item,
                       status: payload.status!,
+                      progress_percent:
+                        payload.status === "ready"
+                          ? 100
+                          : payload.status === "failed"
+                            ? null
+                            : typeof payload.percent === "number" &&
+                                Number.isFinite(payload.percent)
+                              ? Math.min(100, Math.max(0, Math.round(payload.percent)))
+                              : item.progress_percent ?? null,
+                      progress_label:
+                        payload.status === "ready" || payload.status === "failed"
+                          ? null
+                          : typeof payload.stageLabel === "string" &&
+                              payload.stageLabel.trim()
+                            ? payload.stageLabel
+                            : item.progress_label ?? null,
                       error_message:
                         payload.errorMessage ?? item.error_message,
                     }
                   : item,
               ),
             );
+            if (payload.status !== "uploading") {
+              clearStoredUploadProgress(payload.projectId);
+            }
             if (payload.status === "ready" || payload.status === "failed") {
               void fetchProjects();
             }
@@ -391,6 +495,7 @@ export default function DashboardPage() {
         activeSseRef.current.delete(proj.id);
       }
 
+      clearStoredUploadProgress(proj.id);
       setProjects((prev) => prev.filter((item) => item.id !== proj.id));
     } catch (err) {
       setErrorMsg(
@@ -538,6 +643,7 @@ export default function DashboardPage() {
           highestPercent: 0,
         };
         setUploadSession(activeSession);
+        void fetchProjects();
       }
 
       const refreshPartUrl = async (partNumber: number) => {
@@ -584,6 +690,23 @@ export default function DashboardPage() {
           setUploadEtaState(etaState);
           setUploadEtaLabel(etaLabel);
           setUploadStatusText(statusText);
+          const rowLabel = etaLabel || statusText;
+          writeStoredUploadProgress(activeSession.projectId, percent, rowLabel);
+          setProjects((prev) =>
+            prev.map((item) =>
+              item.id === activeSession.projectId
+                ? {
+                    ...item,
+                    status: "uploading",
+                    progress_percent: Math.min(
+                      100,
+                      Math.max(0, Math.round(percent)),
+                    ),
+                    progress_label: rowLabel,
+                  }
+                : item,
+            ),
+          );
         },
         onSessionUpdate: (snapshot) => {
           setUploadSession(snapshot);
@@ -598,11 +721,16 @@ export default function DashboardPage() {
 
       if (!runResult.completedAll) {
         const reason = runResult.lastErrorMessage || "Network error during chunk upload";
+        const friendlyReason = formatUserFriendlyError(reason, {
+          context: "upload",
+        });
         setUploadStatusText(
           `${runResult.uploadedParts}/${runResult.totalParts} parts uploaded`,
         );
         setErrorMsg(
-          `${runResult.uploadedParts} of ${runResult.totalParts} parts uploaded — ${runResult.failedPartNumbers.length} failed (${reason}). Click Retry to upload only the remaining parts.`,
+          isInternalNetworkError(reason)
+            ? `${runResult.uploadedParts} of ${runResult.totalParts} parts uploaded. ${friendlyReason}`
+            : `${runResult.uploadedParts} of ${runResult.totalParts} parts uploaded — ${runResult.failedPartNumbers.length} failed (${friendlyReason}). Click Retry to upload only the remaining parts.`,
         );
         return;
       }
@@ -635,6 +763,7 @@ export default function DashboardPage() {
       setUploadTotalBytes(selectedFile.size);
       setUploadEtaState("finishing");
       setUploadEtaLabel("Finishing upload...");
+      clearStoredUploadProgress(runResult.session.projectId);
       setUploadSession(null);
       setSelectedFile(null);
       setTitle("");
@@ -642,7 +771,12 @@ export default function DashboardPage() {
       await fetchProjects();
       router.push(`/projects/${runResult.session.projectId}`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Upload failed");
+      setErrorMsg(
+        formatUserFriendlyError(
+          err instanceof Error ? err.message : "Upload failed",
+          { context: "upload" },
+        ),
+      );
     } finally {
       setUploading(false);
     }
@@ -1342,7 +1476,7 @@ export default function DashboardPage() {
             ) : (
               <div className="glass-card mt-5 overflow-hidden rounded-[24px]">
                 {/* Column Headers (Desktop) */}
-                <div className="hairline-b hidden grid-cols-[minmax(0,2.4fr)_120px_92px_96px_84px_112px_108px] items-center gap-4 bg-[#ececea]/45 px-5 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] text-[#6f6f6d] md:grid">
+                <div className="hairline-b hidden grid-cols-[minmax(0,2.2fr)_184px_92px_96px_84px_112px_108px] items-center gap-4 bg-[#ececea]/45 px-5 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] text-[#6f6f6d] md:grid">
                   <span>Project</span>
                   <span>Status</span>
                   <span>Duration</span>
@@ -1376,7 +1510,7 @@ export default function DashboardPage() {
                     return (
                       <div
                         key={proj.id}
-                        className={`group relative grid grid-cols-1 items-center gap-3 px-5 py-4 transition hover:bg-white/75 md:grid-cols-[minmax(0,2.4fr)_120px_92px_96px_84px_112px_108px] md:gap-4 ${
+                        className={`group relative grid grid-cols-1 items-center gap-3 px-5 py-4 transition hover:bg-white/75 md:grid-cols-[minmax(0,2.2fr)_184px_92px_96px_84px_112px_108px] md:gap-4 ${
                           isDeleting ? "opacity-60" : ""
                         }`}
                       >
@@ -1409,23 +1543,71 @@ export default function DashboardPage() {
                           </div>
                           {proj.error_message && (
                             <p className="mt-1 line-clamp-1 text-xs text-red-600">
-                              {proj.error_message}
+                              {formatUserFriendlyError(proj.error_message, {
+                                context: "processing",
+                              })}
                             </p>
                           )}
                         </div>
 
                         {/* Status */}
                         <div className="flex items-center justify-between gap-3 md:contents">
-                          <div>
-                            <span
-                              className={`font-mono-tech inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10px] font-bold uppercase ${badge.className}`}
-                            >
-                              {badge.pulse && (
-                                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" />
-                              )}
-                              {badge.label}
-                            </span>
-                          </div>
+                          {(() => {
+                            const isInProgress =
+                              proj.status === "uploading" ||
+                              proj.status === "ingesting" ||
+                              proj.status === "transcribing" ||
+                              proj.status === "analyzing";
+                            const pct =
+                              typeof proj.progress_percent === "number" &&
+                              Number.isFinite(proj.progress_percent)
+                                ? Math.min(
+                                    100,
+                                    Math.max(0, Math.round(proj.progress_percent)),
+                                  )
+                                : null;
+                            const stageLabel =
+                              proj.progress_label?.trim() || null;
+
+                            return (
+                              <div className="min-w-[140px] md:min-w-0">
+                                <div className="flex items-center gap-2">
+                                  <span
+                                    className={`font-mono-tech inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10px] font-bold uppercase ${badge.className}`}
+                                  >
+                                    {badge.pulse && (
+                                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" />
+                                    )}
+                                    {badge.label}
+                                  </span>
+                                  {isInProgress && pct !== null && (
+                                    <span className="font-mono-tech text-[10px] font-semibold text-[#111111]">
+                                      {pct}%
+                                    </span>
+                                  )}
+                                </div>
+                                {isInProgress && (
+                                  <div className="mt-1.5">
+                                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/10">
+                                      <div
+                                        className={`h-full rounded-full bg-[#f2503f] transition-all duration-300 ${
+                                          pct === null ? "animate-pulse opacity-65" : ""
+                                        }`}
+                                        style={{
+                                          width: `${pct !== null ? Math.max(pct, 4) : 35}%`,
+                                        }}
+                                      />
+                                    </div>
+                                    {stageLabel && (
+                                      <p className="mt-1 truncate text-[10px] text-[#6f6f6d]">
+                                        {stageLabel}
+                                      </p>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
 
                           {/* Duration */}
                           <span className="inline-flex items-center gap-1.5 text-xs text-[#6f6f6d] md:text-[#111111]">
