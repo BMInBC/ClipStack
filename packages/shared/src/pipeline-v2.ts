@@ -1,4 +1,9 @@
-import type { TargetPlatform } from "./platforms.js";
+import { expandToCompleteSentenceBounds } from "./boundary-scorer.js";
+import {
+  type ContextReviewWarning,
+  evaluateClipContextReview,
+} from "./context-review.js";
+import { type TargetPlatform, UNIFIED_MAX_CLIP_SEC } from "./platforms.js";
 import type { ClipCategory, ClipSegment, WordToken } from "./types.js";
 
 export interface SentenceUnit {
@@ -65,6 +70,8 @@ export interface ExtractedCandidate {
   openingQuote: string;
   text: string;
   sourceChunkIdx: number;
+  /** Advisory flag set when Step 3 opening repair could not resolve an unclear opening. */
+  openingFlag?: string;
 }
 
 export type JudgeVerdict = "keep" | "fix" | "reject";
@@ -123,6 +130,188 @@ export function computeMaxClipsForDuration(
  */
 export function formatSentenceId(index: number): string {
   return `S${String(index + 1).padStart(4, "0")}`;
+}
+
+export interface UnpunctuatedWindow {
+  startWordIdx: number;
+  endWordIdx: number;
+  terminalPunctCount: number;
+  wordCount: number;
+}
+
+const PUNCT_ABBREVIATIONS = new Set([
+  "mr.",
+  "mrs.",
+  "ms.",
+  "dr.",
+  "prof.",
+  "sr.",
+  "jr.",
+  "st.",
+  "vs.",
+  "etc.",
+  "e.g.",
+  "i.e.",
+  "u.s.",
+  "u.k.",
+  "inc.",
+  "ltd.",
+  "no.",
+]);
+
+function isRealTerminalWord(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!/[.!?]["')\]]*$/.test(trimmed)) return false;
+  const cleaned = trimmed.replace(/["')\]]+$/g, "").toLowerCase();
+  return !PUNCT_ABBREVIATIONS.has(cleaned);
+}
+
+/**
+ * Slides a window across word-level tokens to detect local unpunctuated stretches
+ * (even when the overall transcript or chunk average looks punctuated).
+ * Merges overlapping flagged windows into contiguous spans.
+ */
+export function findUnpunctuatedWindows(
+  words: WordToken[],
+  opts?: {
+    windowWords?: number;
+    strideWords?: number;
+    minTerminalMarks?: number;
+    minWords?: number;
+  },
+): UnpunctuatedWindow[] {
+  if (!Array.isArray(words) || words.length === 0) return [];
+  if (words.some((w) => w.granularity === "segment")) return [];
+
+  const windowWords = Math.max(15, opts?.windowWords ?? 60);
+  const strideWords = Math.max(10, opts?.strideWords ?? 45);
+  const minTerminalMarks = Math.max(1, opts?.minTerminalMarks ?? 2);
+  const minWords = Math.max(10, opts?.minWords ?? 30);
+
+  if (words.length < minWords) return [];
+
+  const flagged: UnpunctuatedWindow[] = [];
+  const checkWindow = (start: number, endInclusive: number) => {
+    const count = endInclusive - start + 1;
+    if (count < minWords) return;
+    let marks = 0;
+    for (let i = start; i <= endInclusive; i += 1) {
+      if (isRealTerminalWord(words[i]!.w)) {
+        marks += 1;
+      }
+    }
+    if (marks < minTerminalMarks) {
+      flagged.push({
+        startWordIdx: start,
+        endWordIdx: endInclusive,
+        terminalPunctCount: marks,
+        wordCount: count,
+      });
+    }
+  };
+
+  if (words.length <= windowWords) {
+    checkWindow(0, words.length - 1);
+  } else {
+    let start = 0;
+    while (start < words.length) {
+      const end = Math.min(words.length - 1, start + windowWords - 1);
+      checkWindow(start, end);
+      if (end >= words.length - 1) break;
+      start += strideWords;
+    }
+  }
+
+  if (flagged.length <= 1) return flagged;
+
+  // Merge overlapping or adjacent flagged windows into contiguous spans
+  const merged: UnpunctuatedWindow[] = [];
+  for (const win of flagged) {
+    const prev = merged[merged.length - 1];
+    if (prev && win.startWordIdx <= prev.endWordIdx + 1) {
+      prev.endWordIdx = Math.max(prev.endWordIdx, win.endWordIdx);
+      prev.wordCount = prev.endWordIdx - prev.startWordIdx + 1;
+      let marks = 0;
+      for (let i = prev.startWordIdx; i <= prev.endWordIdx; i += 1) {
+        if (isRealTerminalWord(words[i]!.w)) marks += 1;
+      }
+      prev.terminalPunctCount = marks;
+    } else {
+      merged.push({ ...win });
+    }
+  }
+
+  return merged;
+}
+
+function normalizeTokenForWordCheck(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9']+/g, "")
+    .trim();
+}
+
+/**
+ * Applies LLM-restored punctuation to `[startWordIdx..endWordIdx]` ONLY when
+ * the restored token list has the exact same word count and exact same words
+ * in the exact same order (ignoring case and punctuation).
+ * Preserves every `WordToken` timestamp, speakerId, and granularity untouched.
+ */
+export function applyPunctuationRestorationSafely(
+  originalWords: WordToken[],
+  startWordIdx: number,
+  endWordIdx: number,
+  restoredText: string,
+): { words: WordToken[]; applied: boolean; reason?: string } {
+  if (
+    startWordIdx < 0 ||
+    endWordIdx < startWordIdx ||
+    endWordIdx >= originalWords.length
+  ) {
+    return {
+      words: originalWords,
+      applied: false,
+      reason: "invalid_word_range",
+    };
+  }
+
+  const expectedCount = endWordIdx - startWordIdx + 1;
+  const restoredTokens = restoredText
+    .replace(/\s+/g, " ")
+    .trim()
+    .split(" ")
+    .filter(Boolean);
+
+  if (restoredTokens.length !== expectedCount) {
+    return {
+      words: originalWords,
+      applied: false,
+      reason: `word_count_mismatch:${restoredTokens.length}!=${expectedCount}`,
+    };
+  }
+
+  for (let i = 0; i < expectedCount; i += 1) {
+    const origNorm = normalizeTokenForWordCheck(originalWords[startWordIdx + i]!.w);
+    const nextNorm = normalizeTokenForWordCheck(restoredTokens[i]!);
+    if (origNorm !== nextNorm) {
+      return {
+        words: originalWords,
+        applied: false,
+        reason: `word_mismatch_at_${i}:${origNorm}!=${nextNorm}`,
+      };
+    }
+  }
+
+  const nextWords = originalWords.slice();
+  for (let i = 0; i < expectedCount; i += 1) {
+    const orig = originalWords[startWordIdx + i]!;
+    nextWords[startWordIdx + i] = {
+      ...orig,
+      w: restoredTokens[i]!,
+    };
+  }
+
+  return { words: nextWords, applied: true };
 }
 
 /**
@@ -306,6 +495,376 @@ function computeSafeEndSecBeforeNextWord(
   }
   // Zero or negative Whisper gap: never add tail padding past lastWord.e.
   return Number(Math.min(maxSource, lastWord.e).toFixed(3));
+}
+
+/**
+ * Collects sentences within the next `lookaheadSec` (default 30s) after `endSentIdx`
+ * so ending selection can check whether a stronger payoff lands right afterward.
+ */
+export function collectLookaheadSentences(
+  sentences: SentenceUnit[],
+  endSentIdx: number,
+  lookaheadSec = 30,
+): SentenceUnit[] {
+  if (endSentIdx < 0 || endSentIdx >= sentences.length - 1) return [];
+  const endSec = sentences[endSentIdx]!.endSec;
+  const maxEndSec = endSec + Math.max(5, lookaheadSec);
+  const out: SentenceUnit[] = [];
+  for (let i = endSentIdx + 1; i < sentences.length; i += 1) {
+    const s = sentences[i]!;
+    if (s.startSec > maxEndSec) break;
+    out.push(s);
+    if (s.endSec >= maxEndSec) break;
+  }
+  return out;
+}
+
+const LEADING_FILLER_CONNECTORS = new Set(["and", "but", "so"]);
+const SPOKEN_FILLER_TOKENS = new Set(["um", "uh", "uhh", "umm", "erm", "er", "ah"]);
+const BARE_THIRD_PERSON_PRONOUNS = new Set([
+  "he",
+  "she",
+  "they",
+  "them",
+  "him",
+  "her",
+  "it",
+]);
+const SELF_CONTAINED_DEMONSTRATIVE_SECOND = new Set([
+  "is",
+  "was",
+  "are",
+  "were",
+  "will",
+  "would",
+  "can",
+  "could",
+  "should",
+  "means",
+]);
+const NON_NOUN_AFTER_DEMONSTRATIVE = new Set([
+  "changed",
+  "ruined",
+  "broke",
+  "failed",
+  "worked",
+  "works",
+  "happened",
+  "makes",
+  "made",
+  "caused",
+  "helped",
+  "saved",
+  "killed",
+  "stopped",
+  "started",
+  "went",
+  "came",
+  "turned",
+  "showed",
+  "proved",
+  "took",
+  "gave",
+  "got",
+  "did",
+  "does",
+  "said",
+  "told",
+  "was",
+  "were",
+  "had",
+  "has",
+  "have",
+  "can",
+  "could",
+  "will",
+  "would",
+  "should",
+  "doesn't",
+  "didn't",
+  "isn't",
+  "wasn't",
+  "won't",
+  "can't",
+  "don't",
+]);
+
+function normSimple(raw: string): string {
+  return raw.toLowerCase().replace(/^[^a-z0-9']+|[^a-z0-9']+$/g, "");
+}
+
+/**
+ * Smart check for genuinely unexplained opening references:
+ * - NOT every "this" or "that" is unexplained (e.g. "this book...", "this is how...",
+ *   "that's why...", "these three habits..." are self-contained!).
+ * - Flags bare third-person pronouns ("he/she/they/it...") and bare demonstrative +
+ *   past/action verb ("that ruined...", "this changed...") when there's prior context.
+ */
+export function detectUnexplainedOpeningReference(
+  words: WordToken[],
+  startWordIdx: number,
+  endWordIdx: number,
+): string | null {
+  if (startWordIdx <= 0 || startWordIdx > endWordIdx || !words[startWordIdx]) {
+    return null;
+  }
+  const firstRaw = words[startWordIdx]!.w;
+  const first = normSimple(firstRaw);
+  const second = startWordIdx + 1 <= endWordIdx ? normSimple(words[startWordIdx + 1]!.w) : "";
+  const third = startWordIdx + 2 <= endWordIdx ? normSimple(words[startWordIdx + 2]!.w) : "";
+
+  if (BARE_THIRD_PERSON_PRONOUNS.has(first)) {
+    // Allow idiomatic "it's/it is" intro frames like "It is crazy how..." / "It's time to..."
+    if (first === "it" && (second === "is" || second === "takes")) {
+      return null;
+    }
+    return `Starts with unexplained pronoun "${firstRaw}"`;
+  }
+
+  if (first === "that's" || first === "thats") {
+    if (second === "why" || second === "how" || second === "what" || second === "the") {
+      return null;
+    }
+    return `Starts with unclear reference "${firstRaw}"`;
+  }
+
+  if (first === "this" || first === "that" || first === "these" || first === "those") {
+    // Self-contained cataphoric openers: "This is how...", "This is why...", "This is what..."
+    if (
+      (first === "this" || first === "that") &&
+      SELF_CONTAINED_DEMONSTRATIVE_SECOND.has(second) &&
+      ["how", "why", "what", "the", "a", "an", "where", "when", "my", "your", "one"].includes(third)
+    ) {
+      return null;
+    }
+    // Bare demonstrative + verb (e.g. "That ruined...", "This changed...") lacks a referent
+    if (second && NON_NOUN_AFTER_DEMONSTRATIVE.has(second)) {
+      return `Starts with unexplained "${firstRaw} ${words[startWordIdx + 1]!.w}"`;
+    }
+    // Demonstrative + noun ("This book...", "That mistake...", "These three rules...") is clear!
+    return null;
+  }
+
+  return null;
+}
+
+export interface ClipRepairResult {
+  startWordIdx: number;
+  endWordIdx: number;
+  startSec: number;
+  endSec: number;
+  text: string;
+  droppedLeadingConnector: boolean;
+  extendedBackSentences: number;
+  extendedEnd: boolean;
+  flaggedForJudge: boolean;
+  openingFlag?: string;
+  remainingWarnings: ContextReviewWarning[];
+}
+
+/**
+ * Deterministic opening & ending repair pass:
+ * 1) Drops a leading filler connector (`and`, `but`, `so`) when the remaining
+ *    sentence still stands cleanly.
+ * 2) Extends backward up to `maxBackSentences` (default 3) sentences when the
+ *    opening relies on a genuinely unexplained pronoun/demonstrative, respecting
+ *    `maxDurationSec`. If still unclear, sets `flaggedForJudge: true`.
+ * 3) Ensures endings never stop mid-sentence (respecting `maxDurationSec`).
+ * 4) Re-checks `evaluateClipContextReview` after repair so warnings only reflect
+ *    issues that could not be repaired.
+ */
+export function repairClipOpeningAndEnding(
+  words: WordToken[],
+  sentences: SentenceUnit[],
+  startWordIdx: number,
+  endWordIdx: number,
+  opts?: {
+    maxBackSentences?: number;
+    maxDurationSec?: number;
+    minDurationSec?: number;
+    sourceDurationSec?: number | null;
+  },
+): ClipRepairResult {
+  const maxBackSentences = Math.max(0, opts?.maxBackSentences ?? 3);
+  const maxDurationSec = opts?.maxDurationSec ?? UNIFIED_MAX_CLIP_SEC;
+  const minDurationSec = opts?.minDurationSec ?? 10;
+  const maxSource =
+    typeof opts?.sourceDurationSec === "number" &&
+    Number.isFinite(opts.sourceDurationSec) &&
+    opts.sourceDurationSec > 0
+      ? opts.sourceDurationSec
+      : words.length > 0
+        ? words[words.length - 1]!.e + MIN_TAIL_PAD_SEC
+        : 0;
+
+  let sIdx = Math.max(0, Math.min(words.length - 1, startWordIdx));
+  let eIdx = Math.max(sIdx, Math.min(words.length - 1, endWordIdx));
+  let droppedLeadingConnector = false;
+  let extendedBackSentences = 0;
+  let extendedEnd = false;
+
+  const findSentenceIndex = (wIdx: number) => {
+    for (let i = 0; i < sentences.length; i += 1) {
+      const sent = sentences[i]!;
+      if (wIdx >= sent.startWordIdx && wIdx <= sent.endWordIdx) return i;
+    }
+    return -1;
+  };
+
+  // 1) Drop leading spoken filler + leading filler connector ("and", "but", "so")
+  let probe = sIdx;
+  while (probe < eIdx && SPOKEN_FILLER_TOKENS.has(normSimple(words[probe]!.w))) {
+    probe += 1;
+  }
+  if (probe < eIdx && LEADING_FILLER_CONNECTORS.has(normSimple(words[probe]!.w))) {
+    const afterConnector = probe + 1;
+    const afterNorm = afterConnector <= eIdx ? normSimple(words[afterConnector]!.w) : "";
+    const remainingDur =
+      afterConnector <= eIdx ? words[eIdx]!.e - words[afterConnector]!.s : 0;
+    const looksValidStart =
+      afterNorm.length > 0 &&
+      !SPOKEN_FILLER_TOKENS.has(afterNorm) &&
+      !["to", "of", "for", "with", "from", "by", "at", "in", "on", "or"].includes(afterNorm);
+    if (looksValidStart && remainingDur >= minDurationSec) {
+      sIdx = afterConnector;
+      droppedLeadingConnector = true;
+    }
+  }
+
+  // 2) Extend backward up to maxBackSentences (default 3) for genuinely unexplained references
+  let openingFlag = detectUnexplainedOpeningReference(words, sIdx, eIdx);
+  if (openingFlag && maxBackSentences > 0) {
+    let sentIdx = findSentenceIndex(sIdx);
+    let steps = 0;
+    while (openingFlag && sentIdx > 0 && steps < maxBackSentences) {
+      const prevSent = sentences[sentIdx - 1]!;
+      const candStartWordIdx = prevSent.startWordIdx;
+      const candDur = words[eIdx]!.e - words[candStartWordIdx]!.s;
+      if (candDur > maxDurationSec) {
+        break;
+      }
+      sIdx = candStartWordIdx;
+      sentIdx -= 1;
+      steps += 1;
+      extendedBackSentences += 1;
+      openingFlag = detectUnexplainedOpeningReference(words, sIdx, eIdx);
+    }
+  }
+
+  // 3) Ensure ending never stops mid-sentence (within maxDurationSec)
+  const expanded = expandToCompleteSentenceBounds(words, sIdx, eIdx, {
+    maxBackWords: 0,
+    maxForwardWords: 45,
+  });
+  if (expanded.endIdx > eIdx) {
+    const candDur = words[expanded.endIdx]!.e - words[sIdx]!.s;
+    if (candDur <= maxDurationSec) {
+      eIdx = expanded.endIdx;
+      extendedEnd = true;
+    }
+  }
+
+  const firstWord = words[sIdx]!;
+  const prevWord = sIdx > 0 ? words[sIdx - 1] : undefined;
+  const minHeadStart = prevWord ? Math.max(0, prevWord.e + 0.02) : 0;
+  const startSec = Number(
+    Math.max(minHeadStart, firstWord.s - HEAD_PAD_SEC).toFixed(3),
+  );
+  const lastWord = words[eIdx]!;
+  const nextWord = eIdx + 1 < words.length ? words[eIdx + 1] : undefined;
+  const endSec = computeSafeEndSecBeforeNextWord(
+    lastWord,
+    nextWord,
+    maxSource,
+    MIN_TAIL_PAD_SEC,
+  );
+
+  // 4) Re-check context warnings AFTER repair so only unrepairable issues remain
+  const review = evaluateClipContextReview(words, startSec, endSec, {
+    contextWindowSec: 10,
+    sourceDurationSec: opts?.sourceDurationSec,
+    targetMaxDurationSec: maxDurationSec,
+  });
+
+  const text = words
+    .slice(sIdx, eIdx + 1)
+    .map((w) => w.w.trim())
+    .filter(Boolean)
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  return {
+    startWordIdx: sIdx,
+    endWordIdx: eIdx,
+    startSec,
+    endSec,
+    text,
+    droppedLeadingConnector,
+    extendedBackSentences,
+    extendedEnd,
+    flaggedForJudge: Boolean(openingFlag),
+    ...(openingFlag ? { openingFlag } : {}),
+    remainingWarnings: review.warnings,
+  };
+}
+
+export interface TokenCorrectionEntry {
+  index: number;
+  corrected: string;
+  uncertain?: boolean;
+}
+
+/**
+ * Applies 1-to-1 token corrections strictly by word index so timestamps never shift.
+ * Uncertain corrections leave the spoken word untouched and set `uncertain: true`
+ * + `suggestedCorrection` for user review instead of guessing.
+ */
+export function applyTranscriptCorrectionsSafely(
+  words: WordToken[],
+  corrections: TokenCorrectionEntry[],
+): { words: WordToken[]; appliedCount: number; flaggedCount: number } {
+  if (!Array.isArray(corrections) || corrections.length === 0 || words.length === 0) {
+    return { words, appliedCount: 0, flaggedCount: 0 };
+  }
+
+  const next = words.slice();
+  let appliedCount = 0;
+  let flaggedCount = 0;
+
+  for (const c of corrections) {
+    if (
+      !c ||
+      !Number.isInteger(c.index) ||
+      c.index < 0 ||
+      c.index >= next.length ||
+      typeof c.corrected !== "string"
+    ) {
+      continue;
+    }
+    const clean = c.corrected.replace(/\s+/g, " ").trim();
+    // Strictly 1-to-1 single token only so word count & timestamps never shift
+    if (!clean || clean.includes(" ")) continue;
+    const orig = next[c.index]!;
+    if (clean === orig.w) continue;
+
+    if (c.uncertain) {
+      next[c.index] = {
+        ...orig,
+        uncertain: true,
+        suggestedCorrection: clean,
+      };
+      flaggedCount += 1;
+    } else {
+      next[c.index] = {
+        ...orig,
+        w: clean,
+      };
+      appliedCount += 1;
+    }
+  }
+
+  return { words: next, appliedCount, flaggedCount };
 }
 
 /**

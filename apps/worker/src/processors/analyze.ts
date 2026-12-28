@@ -574,13 +574,17 @@ export async function createGroqCompletionWithRetry(
   let transientAttempts = 0;
 
   for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
+    const effectiveSystemPrompt =
+      jsonMode && !/json/i.test(systemPrompt) && !/json/i.test(userPrompt)
+        ? `${systemPrompt}\nRespond with a valid JSON object.`
+        : systemPrompt;
     try {
       const completion = await groq.chat.completions.create({
         model,
         temperature,
         ...(jsonMode ? { response_format: { type: "json_object" as const } } : {}),
         messages: [
-          { role: "system", content: systemPrompt },
+          { role: "system", content: effectiveSystemPrompt },
           { role: "user", content: userPrompt },
         ],
       });
@@ -1687,22 +1691,24 @@ export async function processAnalyzeJob(
             : {}),
           ...(clip.rawRatings ? { raw_ratings: clip.rawRatings } : {}),
         };
-        const platformFit = computePlatformFit({
-          durationSec: getSegmentsTotalDuration(singleSegment),
-          segmentCount: 1,
-          title: clip.title,
-          hookReason,
-          transcriptText: clip.text,
-          score: clipScore,
-          raw: {
-            best_platform: clip.bestPlatform,
-            reason: hookReason.slice(0, 220),
-          },
-        });
+        const platformFit = isUnscoredFallback
+          ? undefined
+          : computePlatformFit({
+              durationSec: getSegmentsTotalDuration(singleSegment),
+              segmentCount: 1,
+              title: clip.title,
+              hookReason,
+              transcriptText: clip.text,
+              score: clipScore,
+              raw: {
+                best_platform: clip.bestPlatform,
+                reason: hookReason.slice(0, 220),
+              },
+            });
         const editData = normalizeClipEditData({
           raw: {
             score: clipScore,
-            platform_fit: platformFit,
+            ...(platformFit ? { platform_fit: platformFit } : {}),
             ...(category ? { category, category_reason: hookReason } : {}),
           },
           startSec: clip.startSec,

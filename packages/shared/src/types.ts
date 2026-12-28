@@ -86,6 +86,10 @@ export interface WordToken {
   speakerId?: string;
   confidence?: number;
   granularity?: "word" | "segment";
+  /** True when post-transcription correction flagged this word as possibly misheard. */
+  uncertain?: boolean;
+  /** Optional suggested fix shown for user review without modifying the spoken word. */
+  suggestedCorrection?: string;
 }
 
 export interface BrandCaptionStyle {

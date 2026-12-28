@@ -3,7 +3,11 @@ import {
   scoreBoundaryCandidate,
 } from "./boundary-scorer.js";
 import type { ClipEditData, TimelineSourceRangeMs } from "./timeline.js";
-import type { TranscriptTimingGranularity, WordToken } from "./types.js";
+import type {
+  ClipSegment,
+  TranscriptTimingGranularity,
+  WordToken,
+} from "./types.js";
 
 export interface TranscriptTimingInspection {
   granularity: TranscriptTimingGranularity;
@@ -660,6 +664,86 @@ export function evaluateClipContextReview(
     needsReview: warnings.length > 0,
     warnings,
     granularity: inspection.granularity,
+    timingValid: true,
+    durationWarning,
+  };
+}
+
+const WHOLE_CLIP_OPENING_CODES = new Set<ContextReviewWarningCode>([
+  "cutoff_start",
+  "response_or_continuation_start",
+  "unresolved_reference",
+  "setup_outside_start",
+]);
+
+const WHOLE_CLIP_CLOSING_CODES = new Set<ContextReviewWarningCode>([
+  "cutoff_end",
+  "qualification_outside_end",
+]);
+
+/**
+ * Evaluates context-review warnings against the WHOLE clip rather than one
+ * individual segment:
+ * - Opening checks inspect the start of the FIRST segment in play order.
+ * - Closing checks inspect the end of the LAST segment in play order.
+ * - Duration warning sums the actual duration of all kept segments.
+ */
+export function evaluateWholeClipContextReview(
+  words: WordToken[],
+  segments: ClipSegment[],
+  options?: {
+    contextWindowSec?: number;
+    sourceDurationSec?: number | null;
+    granularityHint?: TranscriptTimingGranularity | null;
+    targetMaxDurationSec?: number;
+  },
+): ContextReviewResult {
+  if (!Array.isArray(segments) || segments.length === 0) {
+    return evaluateClipContextReview(words, 0, 0, options);
+  }
+  if (segments.length === 1) {
+    const only = segments[0]!;
+    return evaluateClipContextReview(words, only.start_sec, only.end_sec, options);
+  }
+
+  const first = segments[0]!;
+  const last = segments[segments.length - 1]!;
+  const openReview = evaluateClipContextReview(
+    words,
+    first.start_sec,
+    first.end_sec,
+    options,
+  );
+  const closeReview = evaluateClipContextReview(
+    words,
+    last.start_sec,
+    last.end_sec,
+    options,
+  );
+
+  if (!openReview.timingValid) {
+    return openReview;
+  }
+
+  const targetMaxDurationSec = options?.targetMaxDurationSec ?? 90;
+  const totalDurationSec = segments.reduce(
+    (sum, s) => sum + Math.max(0, s.end_sec - s.start_sec),
+    0,
+  );
+  const durationWarning =
+    totalDurationSec > targetMaxDurationSec
+      ? `Clip is ${Math.round(totalDurationSec)}s (above ${targetMaxDurationSec}s target). Full spoken words are preserved — trim manually if you want it shorter.`
+      : null;
+
+  const warnings: ContextReviewWarning[] = [
+    ...openReview.warnings.filter((w) => WHOLE_CLIP_OPENING_CODES.has(w.code)),
+    ...closeReview.warnings.filter((w) => WHOLE_CLIP_CLOSING_CODES.has(w.code)),
+  ];
+
+  return {
+    needsReview: warnings.length > 0,
+    warnings,
+    granularity: openReview.granularity,
     timingValid: true,
     durationWarning,
   };

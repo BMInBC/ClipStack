@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import {
   type ClipSegment,
   findWordSpanForRange,
+  mergeAndNormalizeSegments,
   resolveAudibleSegmentEndSec,
   type WordToken,
 } from "@clipstack/shared";
@@ -348,6 +349,18 @@ export async function resolveAudioAwareSegments(params: {
       end_word_idx: endIdx,
     };
 
+    // Snap start_sec safely out of any preceding word so neighbors never bleed in.
+    const firstWord = startIdx >= 0 ? words[startIdx]! : null;
+    const prevWord = startIdx > 0 ? words[startIdx - 1]! : null;
+    if (firstWord && prevWord) {
+      const minSafeStart = Math.min(firstWord.s, prevWord.e + 0.02);
+      if (pinnedBase.start_sec < minSafeStart) {
+        pinnedBase.start_sec = Number(
+          Math.max(0, Math.min(firstWord.s, Math.max(prevWord.e + 0.02, (prevWord.e + firstWord.s) * 0.5))).toFixed(3),
+        );
+      }
+    }
+
     const hasRealGap = Boolean(nextWord && nextWord.s - lastWord.e >= 0.08);
     const maxEndCap = sourceDurationSec && sourceDurationSec > 0 ? sourceDurationSec : lastWord.e + 1.5;
     const maxSearchEnd = Math.min(
@@ -492,5 +505,21 @@ export async function resolveAudioAwareSegments(params: {
     }
   }
 
-  return { segments, speechEndSecs, diagnostics };
+  // Prevent any overlapping or touching adjacent segments from doubling words
+  // or audio frames in FFmpeg concat.
+  const mergedSegments = mergeAndNormalizeSegments(words, segments, {
+    mergeGapSec: 0.02,
+    sourceDurationSec,
+    preserveOrder: true,
+  });
+  const finalSpeechEndSecs =
+    mergedSegments.length === segments.length
+      ? speechEndSecs
+      : mergedSegments.map(() => null);
+
+  return {
+    segments: mergedSegments,
+    speechEndSecs: finalSpeechEndSecs,
+    diagnostics,
+  };
 }

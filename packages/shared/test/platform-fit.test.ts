@@ -46,8 +46,8 @@ test("computePlatformFit favors TikTok for fast multi-cut contrarian remixes", (
   assert.ok(fit.scores.tiktok >= fit.scores.youtube_shorts);
 });
 
-test("computePlatformFit penalizes YouTube Shorts when duration exceeds 62s", () => {
-  const fit = computePlatformFit({
+test("computePlatformFit allows YouTube Shorts up to 180s and only penalizes beyond 180s", () => {
+  const withinShorts = computePlatformFit({
     durationSec: 78,
     segmentCount: 1,
     title: "Deep Mindset Framework for Daily Growth",
@@ -62,12 +62,30 @@ test("computePlatformFit penalizes YouTube Shorts when duration exceeds 62s", ()
       reason: "Strong structured breakdown.",
     },
   });
-
   assert.ok(
-    fit.scores.youtube_shorts <= 72,
-    `Expected Shorts score <= 72 for 78s clip, got ${fit.scores.youtube_shorts}`,
+    withinShorts.scores.youtube_shorts > 72,
+    `Expected Shorts score > 72 for 78s clip under 3-min limit, got ${withinShorts.scores.youtube_shorts}`,
   );
-  assert.equal(fit.best_platform, "instagram_reels");
+
+  const overShorts = computePlatformFit({
+    durationSec: 195,
+    segmentCount: 1,
+    title: "Deep Mindset Framework for Daily Growth",
+    hookReason: "Relatable advice worth saving and sharing.",
+    raw: {
+      best_platform: "youtube_shorts",
+      scores: {
+        youtube_shorts: 92,
+        tiktok: 84,
+        instagram_reels: 88,
+      },
+      reason: "Strong structured breakdown.",
+    },
+  });
+  assert.ok(
+    overShorts.scores.youtube_shorts <= 72,
+    `Expected Shorts score <= 72 for 195s clip over 3-min limit, got ${overShorts.scores.youtube_shorts}`,
+  );
 });
 
 test("computePlatformFit honors Judge best_platform and reason when scores are omitted", () => {

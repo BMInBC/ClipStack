@@ -113,7 +113,7 @@ describe("pipeline-v2 diagnostics, full-video judging, and default-score trackin
         });
       }
       if (params.systemPrompt.includes("strict second editor")) {
-        const matches = [...params.userPrompt.matchAll(/--- (C\d+) \|/g)].map(
+        const matches = [...params.userPrompt.matchAll(/^--- (C\d+)\b/gm)].map(
           (m) => m[1]!,
         );
         judgedCandidateIds.push(...matches);

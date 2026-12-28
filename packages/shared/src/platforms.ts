@@ -8,6 +8,15 @@ export const TARGET_PLATFORMS = [
 
 export type TargetPlatform = (typeof TARGET_PLATFORMS)[number];
 
+/**
+ * Unified maximum clip duration across extraction, repair, judge fixes, and
+ * platform fit checks. Official limits:
+ * - YouTube Shorts: up to 180s (3 min) for vertical/square
+ * - TikTok: 180s+ (3 min sweet-spot cap)
+ * - Instagram Reels: up to 180s (3 min) for non-follower discovery
+ */
+export const UNIFIED_MAX_CLIP_SEC = 180;
+
 export interface PlatformConfig {
   id: TargetPlatform;
   label: string;
@@ -25,10 +34,10 @@ export const PLATFORM_CONFIGS: Record<TargetPlatform, PlatformConfig> = {
     id: "youtube_shorts",
     label: "YouTube Shorts",
     shortLabel: "Shorts",
-    maxDurationSec: 60,
+    maxDurationSec: UNIFIED_MAX_CLIP_SEC,
     idealMinSec: 25,
-    idealMaxSec: 58,
-    summary: "Searchable insights, tutorials, and complete takeaways under 60s.",
+    idealMaxSec: 120,
+    summary: "Searchable insights, tutorials, and complete takeaways up to 3 minutes.",
     titleLabel: "Shorts Title",
     captionLabel: "Description",
   },
@@ -36,9 +45,9 @@ export const PLATFORM_CONFIGS: Record<TargetPlatform, PlatformConfig> = {
     id: "tiktok",
     label: "TikTok",
     shortLabel: "TikTok",
-    maxDurationSec: 180,
+    maxDurationSec: UNIFIED_MAX_CLIP_SEC,
     idealMinSec: 15,
-    idealMaxSec: 45,
+    idealMaxSec: 90,
     summary: "Fast-paced hooks, contrarian takes, conversational energy, and remixes.",
     titleLabel: "Hook Line",
     captionLabel: "Caption",
@@ -47,10 +56,10 @@ export const PLATFORM_CONFIGS: Record<TargetPlatform, PlatformConfig> = {
     id: "instagram_reels",
     label: "Instagram Reels",
     shortLabel: "Reels",
-    maxDurationSec: 90,
+    maxDurationSec: UNIFIED_MAX_CLIP_SEC,
     idealMinSec: 20,
-    idealMaxSec: 60,
-    summary: "Saveable frameworks, relatable advice, and share-worthy storytelling.",
+    idealMaxSec: 120,
+    summary: "Saveable frameworks, relatable advice, and share-worthy storytelling up to 3 minutes.",
     titleLabel: "Cover Headline",
     captionLabel: "Caption",
   },
@@ -120,9 +129,9 @@ function buildFallbackReason(
   if (best === "instagram_reels") {
     return `Saveable, share-friendly ${dur}s takeaway suited for Instagram Reels.`;
   }
-  return dur <= 60
+  return dur <= UNIFIED_MAX_CLIP_SEC
     ? `Clear, self-contained ${dur}s insight fits YouTube Shorts' searchable format.`
-    : `Structured takeaway fits YouTube Shorts (trim under 60s for optimal Shorts reach).`;
+    : `Structured takeaway exceeds YouTube Shorts' 3-minute limit (trim slightly to post as a Short).`;
 }
 
 export function computePlatformFit(input: {
@@ -164,27 +173,26 @@ export function computePlatformFit(input: {
   let tiktok = baseVal + hookBoost * 1.3 + (segmentCount > 1 ? 6 : 0);
   let reels = baseVal + payoffBoost * 1.0 + completeBoost * 0.5;
 
-  // Duration fitness adjustments
-  if (durationSec >= 22 && durationSec <= 58) {
+  // Duration fitness adjustments — aligned with official 3-minute platform limits
+  // so complete ideas are never unfairly penalized just for passing 60s or 90s.
+  if (durationSec >= 22 && durationSec <= 90) {
     shorts += 6;
-  } else if (durationSec > 60 && durationSec <= 75) {
-    shorts -= 10;
-  } else if (durationSec > 75) {
+  } else if (durationSec > 180) {
     shorts -= 18;
   } else if (durationSec < 15) {
     shorts -= 4;
   }
 
-  if (durationSec >= 12 && durationSec <= 45) {
+  if (durationSec >= 12 && durationSec <= 60) {
     tiktok += 6;
-  } else if (durationSec > 65) {
-    tiktok -= 5;
+  } else if (durationSec > 180) {
+    tiktok -= 12;
   }
 
-  if (durationSec >= 20 && durationSec <= 65) {
+  if (durationSec >= 20 && durationSec <= 90) {
     reels += 5;
-  } else if (durationSec > 90) {
-    reels -= 12;
+  } else if (durationSec > 180) {
+    reels -= 15;
   }
 
   // Content signal nudges
@@ -225,8 +233,8 @@ export function computePlatformFit(input: {
       ),
     };
 
-    // Guardrail: clips over 62s shouldn't beat other platforms on Shorts unless Shorts is still dominant
-    if (durationSec > 62) {
+    // Guardrail: only penalize Shorts when over the official 3-minute limit
+    if (durationSec > UNIFIED_MAX_CLIP_SEC) {
       blended.youtube_shorts = clampScore(Math.min(blended.youtube_shorts, 72));
     }
 

@@ -98,14 +98,22 @@ export async function processIngestJob(
     const audioPath = path.join(workDir, "audio.mp3");
 
     let lastDownloadEmit = 5;
+    let lastDownloadEmitAt = 0;
     await downloadObjectToFile(
       project.source_r2_key,
       sourcePath,
       (loaded, total) => {
         const pct = 5 + Math.round((loaded / Math.max(1, total)) * 11);
-        if (pct >= lastDownloadEmit + 1) {
-          lastDownloadEmit = pct;
-          void progress.emit(pct, "Downloading source video...");
+        const now = Date.now();
+        if (pct >= lastDownloadEmit + 1 || now - lastDownloadEmitAt >= 2500) {
+          lastDownloadEmit = Math.max(lastDownloadEmit, pct);
+          lastDownloadEmitAt = now;
+          const loadedMb = (loaded / (1024 * 1024)).toFixed(1);
+          const totalMb = (total / (1024 * 1024)).toFixed(1);
+          void progress.emit(
+            pct,
+            `Downloading source video (${loadedMb}/${totalMb} MB)...`,
+          );
         }
       },
     );

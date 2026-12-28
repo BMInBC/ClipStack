@@ -357,49 +357,69 @@ describe("Clipping Pipeline v2 Single Clips (analyze.ts)", () => {
         {
           isFinalAttempt: true,
           callGroq: async (_groq, params) => {
-            if (params.systemPrompt.includes("strict second editor")) {
+            if (params.systemPrompt.includes("Repair this clip's sentence boundaries")) {
+              if (params.userPrompt.includes("S0002")) {
+                // Valid repair pulling back to S0001
+                return JSON.stringify({
+                  start_id: "S0001",
+                  end_id: "S0005",
+                  reason: "Added setup line S0001.",
+                });
+              }
+              if (params.userPrompt.includes("S0009")) {
+                // Out-of-scope repair ID S0024 -> must be ignored, keeping S0009..S0013
+                return JSON.stringify({
+                  start_id: "S0009",
+                  end_id: "S0024",
+                  reason: "Out of scope attempt.",
+                });
+              }
               return JSON.stringify({
-                results: [
-                  // Valid fix using context_before (S0002 -> S0001)
-                  {
-                    candidate_id: "C1",
-                    verdict: "fix",
-                    start_id: "S0001",
-                    end_id: "S0005",
-                    hook: 4,
-                    standalone: 5,
-                    payoff: 4,
-                    relevance: 5,
-                    best_platform: "youtube_shorts",
-                    reason: "Added setup line S0001.",
-                  },
-                  // Out-of-scope fix ID (S0024 not in C2's context) -> keep original bounds S0009..S0013
-                  {
-                    candidate_id: "C2",
-                    verdict: "FIX",
-                    start_id: "S0009",
-                    end_id: "S0024",
-                    hook: 3,
-                    standalone: 4,
-                    payoff: 3,
-                    relevance: 4,
-                    best_platform: "tiktok",
-                    reason: "Keep original range.",
-                  },
-                  // Reject with 0 scores and null IDs (matching prompt template) -> MUST be dropped
-                  {
+                start_id: "S0018",
+                end_id: "S0022",
+                reason: "Unfixable.",
+              });
+            }
+            if (params.systemPrompt.includes("strict second editor")) {
+              const ids = [...params.userPrompt.matchAll(/^--- (C\d+)\b/gm)].map((m) => m[1]!);
+              return JSON.stringify({
+                results: ids.map((id) => {
+                  if (id === "C1") {
+                    return {
+                      candidate_id: "C1",
+                      verdict: "fix",
+                      hook: 4,
+                      standalone: 5,
+                      payoff: 4,
+                      relevance: 5,
+                      best_platform: "youtube_shorts",
+                      reason: "Needs setup line.",
+                    };
+                  }
+                  if (id === "C2") {
+                    return {
+                      candidate_id: "C2",
+                      verdict: "FIX",
+                      hook: 3,
+                      standalone: 4,
+                      payoff: 3,
+                      relevance: 4,
+                      best_platform: "tiktok",
+                      reason: "Keep original range.",
+                    };
+                  }
+                  // Reject with 0 scores and null IDs -> MUST be dropped
+                  return {
                     candidate_id: "C3",
                     verdict: "reject",
-                    start_id: null,
-                    end_id: null,
                     hook: 0,
                     standalone: 0,
                     payoff: 0,
                     relevance: 0,
                     best_platform: null,
                     reason: "Incomplete thought.",
-                  },
-                ],
+                  };
+                }),
               });
             }
             if (params.systemPrompt.includes("Build highlight remixes")) {

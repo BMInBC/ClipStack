@@ -21,8 +21,8 @@ import {
   type CutTransitionSetting,
   DEFAULT_AUDIO_CROSSFADE_MS,
   DEFAULT_BRAND_KIT,
-  evaluateClipContextReview,
   evaluateSegmentTransition,
+  evaluateWholeClipContextReview,
   expandToCompleteSentenceBounds,
   type ExportResolution,
   cleanClipSilencesAndFillers,
@@ -2649,18 +2649,13 @@ export default function ProjectStudioPage() {
   }, [activeCutSegment, words, project?.duration_sec, transcriptGranularity]);
 
   const activeContextReview = useMemo(() => {
-    if (!activeCutSegment) return null;
-    return evaluateClipContextReview(
-      words,
-      activeCutSegment.start_sec,
-      activeCutSegment.end_sec,
-      {
-        contextWindowSec: 10,
-        sourceDurationSec: project?.duration_sec,
-        granularityHint: transcriptGranularity,
-      },
-    );
-  }, [activeCutSegment, words, project?.duration_sec, transcriptGranularity]);
+    if (activeSegments.length === 0) return null;
+    return evaluateWholeClipContextReview(words, activeSegments, {
+      contextWindowSec: 10,
+      sourceDurationSec: project?.duration_sec,
+      granularityHint: transcriptGranularity,
+    });
+  }, [activeSegments, words, project?.duration_sec, transcriptGranularity]);
 
   const activeClipHasModifiedBounds = useMemo(
     () => hasModifiedClipBoundaries(activeClip?.edit_data),
@@ -3856,13 +3851,20 @@ export default function ProjectStudioPage() {
                             setEditingWordIdx(null);
                             setTrimMode("set_start");
                           }}
+                          title={
+                            activeSegments.length > 1
+                              ? `Set start of Cut ${activeCutIndex + 1} of ${activeSegments.length}`
+                              : "Set start of the clip"
+                          }
                           className={`font-geist rounded-full px-3 py-1 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
                             trimMode === "set_start"
                               ? "bg-[#111111] text-white"
                               : "text-[#6f6f6d] hover:text-[#111111]"
                           }`}
                         >
-                          Set Start
+                          {activeSegments.length > 1
+                            ? `Set Cut ${activeCutIndex + 1} Start`
+                            : "Set Clip Start"}
                         </button>
                         <button
                           type="button"
@@ -3871,13 +3873,20 @@ export default function ProjectStudioPage() {
                             setEditingWordIdx(null);
                             setTrimMode("set_end");
                           }}
+                          title={
+                            activeSegments.length > 1
+                              ? `Set end of Cut ${activeCutIndex + 1} of ${activeSegments.length}`
+                              : "Set end of the clip"
+                          }
                           className={`font-geist rounded-full px-3 py-1 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
                             trimMode === "set_end"
                               ? "bg-[#111111] text-white"
                               : "text-[#6f6f6d] hover:text-[#111111]"
                           }`}
                         >
-                          Set End
+                          {activeSegments.length > 1
+                            ? `Set Cut ${activeCutIndex + 1} End`
+                            : "Set Clip End"}
                         </button>
                         <button
                           type="button"
@@ -4525,10 +4534,16 @@ export default function ProjectStudioPage() {
                                       setDragHandleMode("start");
                                     }}
                                     onDragEnd={() => setDragHandleMode(null)}
-                                    title="Drag onto any word to set clip start"
+                                    title={
+                                      activeSegments.length > 1
+                                        ? `Drag onto any word to move Cut ${activeCutIndex + 1} start`
+                                        : "Drag onto any word to move clip start"
+                                    }
                                     className="font-mono-tech cursor-grab select-none rounded border border-[#d93a2a] bg-[#f2503f] px-1.5 py-0.5 text-[10px] font-bold text-white active:cursor-grabbing"
                                   >
-                                    [ Start
+                                    {activeSegments.length > 1
+                                      ? `[ Cut ${activeCutIndex + 1} Start`
+                                      : "[ Clip Start"}
                                   </span>
                                 )}
                                 <button
@@ -4544,11 +4559,15 @@ export default function ProjectStudioPage() {
                                     handleDropTranscriptHandle(token, idx);
                                   }}
                                   title={
-                                    trimMode === "edit_words"
-                                      ? `Click to edit "${token.w}"`
-                                      : isFiller && inActiveClip
-                                        ? `${token.s.toFixed(2)}s - ${token.e.toFixed(2)}s (filler word)`
-                                        : `${token.s.toFixed(2)}s - ${token.e.toFixed(2)}s`
+                                    token.uncertain
+                                      ? token.suggestedCorrection
+                                        ? `Possibly misheard — suggested: "${token.suggestedCorrection}" (click in Edit Words to fix)`
+                                        : "Possibly misheard — review this word"
+                                      : trimMode === "edit_words"
+                                        ? `Click to edit "${token.w}"`
+                                        : isFiller && inActiveClip
+                                          ? `${token.s.toFixed(2)}s - ${token.e.toFixed(2)}s (filler word)`
+                                          : `${token.s.toFixed(2)}s - ${token.e.toFixed(2)}s`
                                   }
                                   className={`rounded-md px-1.5 py-0.5 text-sm transition ${
                                     dragHandleMode
@@ -4589,10 +4608,16 @@ export default function ProjectStudioPage() {
                                       setDragHandleMode("end");
                                     }}
                                     onDragEnd={() => setDragHandleMode(null)}
-                                    title="Drag onto any word to set clip end"
+                                    title={
+                                      activeSegments.length > 1
+                                        ? `Drag onto any word to move Cut ${activeCutIndex + 1} end`
+                                        : "Drag onto any word to move clip end"
+                                    }
                                     className="font-mono-tech cursor-grab select-none rounded border border-[#d93a2a] bg-[#f2503f] px-1.5 py-0.5 text-[10px] font-bold text-white active:cursor-grabbing"
                                   >
-                                    End ]
+                                    {activeSegments.length > 1
+                                      ? `Cut ${activeCutIndex + 1} End ]`
+                                      : "Clip End ]"}
                                   </span>
                                 )}
                               </span>
@@ -5120,17 +5145,12 @@ export default function ProjectStudioPage() {
                           );
                           const clipTotalSec = getSegmentsTotalDuration(clipSegs);
                           const clipReview =
-                            words.length > 0 && clipSegs[0]
-                              ? evaluateClipContextReview(
-                                  words,
-                                  clipSegs[0].start_sec,
-                                  clipSegs[0].end_sec,
-                                  {
-                                    contextWindowSec: 10,
-                                    sourceDurationSec: project?.duration_sec,
-                                    granularityHint: transcriptGranularity,
-                                  },
-                                )
+                            words.length > 0 && clipSegs.length > 0
+                              ? evaluateWholeClipContextReview(words, clipSegs, {
+                                  contextWindowSec: 10,
+                                  sourceDurationSec: project?.duration_sec,
+                                  granularityHint: transcriptGranularity,
+                                })
                               : null;
 
                           return (
@@ -5281,9 +5301,15 @@ export default function ProjectStudioPage() {
 
                               {(clip.status === "draft" ||
                                 clipReview?.needsReview ||
-                                clip.edit_data?.platform_fit) && (
+                                (clip.edit_data?.platform_fit &&
+                                  clip.edit_data?.score?.value !== null &&
+                                  clip.edit_data?.score?.judge_source !==
+                                    "default_fallback")) && (
                                 <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                                  {clip.edit_data?.platform_fit && (() => {
+                                  {clip.edit_data?.platform_fit &&
+                                    clip.edit_data?.score?.value !== null &&
+                                    clip.edit_data?.score?.judge_source !==
+                                      "default_fallback" && (() => {
                                     const best =
                                       clip.edit_data.platform_fit.best_platform;
                                     const meta = PLATFORM_UI_META[best];
@@ -5322,7 +5348,10 @@ export default function ProjectStudioPage() {
                                 </div>
                               )}
 
-                              {clip.edit_data?.platform_fit && (
+                              {clip.edit_data?.platform_fit &&
+                                clip.edit_data?.score?.value !== null &&
+                                clip.edit_data?.score?.judge_source !==
+                                  "default_fallback" && (
                                 <div
                                   className="mt-2 rounded-xl border border-[#deded9] bg-white/80 p-2.5"
                                   onClick={(e) => e.stopPropagation()}

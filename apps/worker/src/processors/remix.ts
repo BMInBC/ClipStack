@@ -175,14 +175,18 @@ export async function processRemixJob(
                 : {}),
               ...(clip.rawRatings ? { raw_ratings: clip.rawRatings } : {}),
             },
-            platform_fit: computePlatformFit({
-              durationSec: getSegmentsTotalDuration(singleSeg),
-              segmentCount: 1,
-              title: clip.title,
-              hookReason,
-              transcriptText: clip.text,
-              raw: { best_platform: clip.bestPlatform, reason: hookReason.slice(0, 220) },
-            }),
+            ...(isUnscored
+              ? {}
+              : {
+                  platform_fit: computePlatformFit({
+                    durationSec: getSegmentsTotalDuration(singleSeg),
+                    segmentCount: 1,
+                    title: clip.title,
+                    hookReason,
+                    transcriptText: clip.text,
+                    raw: { best_platform: clip.bestPlatform, reason: hookReason.slice(0, 220) },
+                  }),
+                }),
             transcriptText: clip.text,
           });
         }
@@ -235,18 +239,24 @@ export async function processRemixJob(
           )
           .map((w) => w.w)
           .join(" ");
-      const platformFit =
-        clip.platform_fit ??
-        computePlatformFit({
-          durationSec: getSegmentsTotalDuration(clip.segments),
-          segmentCount: clip.segments.length,
-          title: clip.title,
-          hookReason: clip.hook_reason,
-          transcriptText: snippet,
-          score: clipScore,
-        });
+      const isUnscoredClip =
+        clipScore.value === null || clipScore.judge_source === "default_fallback";
+      const platformFit = isUnscoredClip
+        ? undefined
+        : (clip.platform_fit ??
+            computePlatformFit({
+              durationSec: getSegmentsTotalDuration(clip.segments),
+              segmentCount: clip.segments.length,
+              title: clip.title,
+              hookReason: clip.hook_reason,
+              transcriptText: snippet,
+              score: clipScore,
+            }));
       const editData = normalizeClipEditData({
-        raw: { score: clipScore, platform_fit: platformFit },
+        raw: {
+          score: clipScore,
+          ...(platformFit ? { platform_fit: platformFit } : {}),
+        },
         startSec: rangeStartSec,
         endSec: rangeEndSec,
         segments: clip.segments,

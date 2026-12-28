@@ -28,6 +28,14 @@ import {
 } from "../progress.js";
 import { addMediaFastJobSafe } from "../redis.js";
 import { clearStageStart, recordStageStart, recordStageTiming } from "../stage-timings.js";
+import {
+  createGroqCompletionWithRetry,
+  extractJsonObject,
+} from "./analyze.js";
+import {
+  correctTranscriptErrorsOptIn,
+  restorePunctuationInUnpunctuatedStretches,
+} from "./pipeline-v2.js";
 
 const MAX_WHISPER_FILE_BYTES = 24 * 1024 * 1024; // 24 MiB safety margin under Groq's 25 MB limit
 const AUDIO_CHUNK_SECONDS = 600; // 10-minute chunks keep long recordings reliable and fast
@@ -79,13 +87,21 @@ interface GroqVerboseTranscription {
 }
 
 function isTransientWhisperError(err: unknown): boolean {
+  const code =
+    err && typeof err === "object" && "code" in err
+      ? String((err as { code?: unknown }).code || "").toUpperCase()
+      : "";
+  if (code === "ENOENT" || code === "EACCES" || code === "EISDIR") {
+    return false;
+  }
   const status =
     err && typeof err === "object" && "status" in err
       ? Number((err as { status?: unknown }).status)
       : NaN;
   if (status === 429 || (status >= 500 && status <= 599)) return true;
   const msg = err instanceof Error ? err.message : String(err);
-  return /429|rate.?limit|timeout|timed.?out|econnreset|etimedout|socket|network|connection|5\d\d|fetch failed/i.test(
+  if (/\bENOENT\b/i.test(msg)) return false;
+  return /429|rate.?limit|timeout|timed.?out|econnreset|etimedout|socket|network|connection|fetch failed|\baborted\b|\b50[0-4]\b|internal server error|bad gateway|service unavailable/i.test(
     msg,
   );
 }
@@ -347,7 +363,15 @@ export async function processTranscribeJob(
           }
         };
 
-        await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+        const settledWorkers = await Promise.allSettled(
+          Array.from({ length: concurrency }, () => runWorker()),
+        );
+        const rejectedWorker = settledWorkers.find(
+          (r): r is PromiseRejectedResult => r.status === "rejected",
+        );
+        if (rejectedWorker) {
+          throw rejectedWorker.reason;
+        }
 
         language = chunkResults.find((r) => r?.language)?.language || "en";
         fullText = chunkResults
@@ -373,6 +397,66 @@ export async function processTranscribeJob(
         throw new Error(
           `Transcript only covers ${Math.round(lastEnd)}s of ${Math.round(durationSec)}s of audio. Please try again.`,
         );
+      }
+    }
+
+    // Step 1: Sliding-window punctuation restoration only on unpunctuated stretches.
+    // Strictly rejects any output that adds, removes, or reorders words.
+    if (process.env.DEV_MOCK_AI !== "true" && timingGranularity === "word") {
+      const apiKey = process.env.GROQ_API_KEY?.trim();
+      if (apiKey) {
+        const punctGroq = new Groq({
+          apiKey,
+          timeout: Number(process.env.GROQ_LLM_TIMEOUT_MS || "120000"),
+          maxRetries: 0,
+        });
+        const punctModel = process.env.GROQ_LLM_MODEL || "openai/gpt-oss-120b";
+        const restored = await restorePunctuationInUnpunctuatedStretches({
+          groq: punctGroq,
+          model: punctModel,
+          projectId,
+          words,
+          callGroq: createGroqCompletionWithRetry,
+          extractJson: extractJsonObject,
+        });
+        if (restored.windowsApplied > 0) {
+          words = restored.words;
+          fullText = words
+            .map((w) => w.w.trim())
+            .filter(Boolean)
+            .join(" ");
+          console.log(
+            `[worker:transcribe] project=${projectId} restored punctuation on ${restored.windowsApplied}/${restored.windowsFound} unpunctuated stretch(es)`,
+          );
+        }
+
+        // Step 7: OPT-IN transcript correction pass (OFF by default on Groq free tier).
+        // Enable with ENABLE_TRANSCRIPT_CORRECTION=true.
+        if (process.env.ENABLE_TRANSCRIPT_CORRECTION === "true") {
+          const projectTitle = String(
+            (projectSnap.data() as { title?: unknown } | undefined)?.title ?? "",
+          );
+          const corrected = await correctTranscriptErrorsOptIn({
+            groq: punctGroq,
+            model: punctModel,
+            projectId,
+            projectTitle,
+            words,
+            callGroq: createGroqCompletionWithRetry,
+            extractJson: extractJsonObject,
+            enabled: true,
+          });
+          if (corrected.appliedCount > 0 || corrected.flaggedCount > 0) {
+            words = corrected.words;
+            fullText = words
+              .map((w) => w.w.trim())
+              .filter(Boolean)
+              .join(" ");
+            console.log(
+              `[worker:transcribe] project=${projectId} transcript correction applied=${corrected.appliedCount} flagged=${corrected.flaggedCount}`,
+            );
+          }
+        }
       }
     }
 

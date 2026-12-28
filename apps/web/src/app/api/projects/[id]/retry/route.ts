@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
+import { formatUserFriendlyError } from "@clipstack/shared";
 import { nowIso } from "@clipstack/shared/firestore";
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { COLLECTIONS, db } from "@/lib/db";
@@ -167,10 +168,10 @@ export async function POST(
         .doc(id)
         .update({
           status: "failed",
-          error_message: `Could not queue processing: ${queueErr instanceof Error ? queueErr.message : "queue unavailable"}`.slice(
-            0,
-            1000,
-          ),
+          error_message: formatUserFriendlyError(
+            `Could not queue processing: ${queueErr instanceof Error ? queueErr.message : "queue unavailable"}`,
+            { context: "processing" },
+          ).slice(0, 1000),
           progress_percent: null,
           progress_label: null,
           updated_at: nowIso(),

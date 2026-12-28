@@ -335,11 +335,11 @@ export default function DashboardPage() {
     }
   }, []);
 
-  // Subscribe to SSE updates for any active in-flight projects
+  // Subscribe to SSE updates only for active server-side pipeline jobs
+  // (abandoned `uploading` rows do not have an active backend job to stream).
   useEffect(() => {
     const inFlight = projects.filter(
       (p) =>
-        p.status === "uploading" ||
         p.status === "ingesting" ||
         p.status === "transcribing" ||
         p.status === "analyzing",
@@ -423,8 +423,14 @@ export default function DashboardPage() {
     };
   }, []);
 
-  const hasInFlightProjects = projects.some((p) =>
-    ["uploading", "ingesting", "transcribing", "analyzing"].includes(p.status),
+  const hasInFlightProjects = projects.some(
+    (p) =>
+      p.status === "ingesting" ||
+      p.status === "transcribing" ||
+      p.status === "analyzing" ||
+      (p.status === "uploading" &&
+        uploading &&
+        uploadSession?.projectId === p.id),
   );
 
   useEffect(() => {
@@ -1450,12 +1456,12 @@ export default function DashboardPage() {
             ) : (
               <div className="glass-card mt-5 overflow-hidden rounded-[24px]">
                 {/* Column Headers (Desktop) */}
-                <div className="hairline-b hidden grid-cols-[minmax(0,2.2fr)_184px_92px_96px_84px_112px_108px] items-center gap-4 bg-[#ececea]/45 px-5 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] text-[#6f6f6d] md:grid">
+                <div className="hairline-b hidden grid-cols-[minmax(0,2fr)_184px_88px_84px_108px_96px] items-center gap-4 bg-[#ececea]/45 px-5 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] text-[#6f6f6d] lg:grid xl:grid-cols-[minmax(0,2.2fr)_184px_92px_88px_76px_108px_100px]">
                   <span>Project</span>
                   <span>Status</span>
                   <span>Duration</span>
                   <span>Clips</span>
-                  <span>Credits</span>
+                  <span className="hidden xl:inline">Credits</span>
                   <span>Date</span>
                   <span className="text-right">Action</span>
                 </div>
@@ -1484,13 +1490,13 @@ export default function DashboardPage() {
                     return (
                       <div
                         key={proj.id}
-                        className={`group relative grid grid-cols-1 items-center gap-3 px-5 py-4 transition hover:bg-white/75 md:grid-cols-[minmax(0,2.2fr)_184px_92px_96px_84px_112px_108px] md:gap-4 ${
+                        className={`group relative grid grid-cols-1 items-center gap-3 px-5 py-4 transition hover:bg-white/75 lg:grid-cols-[minmax(0,2fr)_184px_88px_84px_108px_96px] lg:gap-4 xl:grid-cols-[minmax(0,2.2fr)_184px_92px_88px_76px_108px_100px] ${
                           isDeleting ? "opacity-60" : ""
                         }`}
                       >
                         {/* Project Name + Lens / Resolution / Error */}
                         <div className="min-w-0">
-                          <h3 className="truncate text-sm font-medium tracking-tight text-[#111111] group-hover:text-[#f2503f] md:text-[15px]">
+                          <h3 className="truncate text-sm font-medium tracking-tight text-[#111111] group-hover:text-[#f2503f] lg:text-[15px]">
                             <Link
                               href={`/projects/${proj.id}`}
                               className="after:absolute after:inset-0 focus:outline-none"
@@ -1525,10 +1531,16 @@ export default function DashboardPage() {
                         </div>
 
                         {/* Status */}
-                        <div className="flex items-center justify-between gap-3 md:contents">
+                        <div className="flex flex-wrap items-center justify-between gap-3 lg:contents">
                           {(() => {
+                            const isActivelyUploading =
+                              proj.status === "uploading" &&
+                              uploading &&
+                              uploadSession?.projectId === proj.id;
+                            const isUploadStopped =
+                              proj.status === "uploading" && !isActivelyUploading;
                             const isInProgress =
-                              proj.status === "uploading" ||
+                              isActivelyUploading ||
                               proj.status === "ingesting" ||
                               proj.status === "transcribing" ||
                               proj.status === "analyzing";
@@ -1543,8 +1555,24 @@ export default function DashboardPage() {
                             const stageLabel =
                               proj.progress_label?.trim() || null;
 
+                            if (isUploadStopped) {
+                              return (
+                                <div className="min-w-[140px] lg:min-w-0">
+                                  <span className="font-mono-tech inline-flex items-center gap-1.5 rounded-full border border-amber-300/70 bg-amber-50 px-2.5 py-0.5 text-[10px] font-bold uppercase text-amber-800">
+                                    <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                                    Upload stopped
+                                  </span>
+                                  <p className="mt-1 truncate text-[10px] text-[#6f6f6d]">
+                                    {pct !== null
+                                      ? `Stopped at ${pct}% · re-upload or delete`
+                                      : "Re-upload or delete"}
+                                  </p>
+                                </div>
+                              );
+                            }
+
                             return (
-                              <div className="min-w-[140px] md:min-w-0">
+                              <div className="min-w-[140px] lg:min-w-0">
                                 <div className="flex items-center gap-2">
                                   <span
                                     className={`font-mono-tech inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10px] font-bold uppercase ${badge.className}`}
@@ -1584,7 +1612,7 @@ export default function DashboardPage() {
                           })()}
 
                           {/* Duration */}
-                          <span className="inline-flex items-center gap-1.5 text-xs text-[#6f6f6d] md:text-[#111111]">
+                          <span className="inline-flex items-center gap-1.5 text-xs text-[#6f6f6d] lg:text-[#111111]">
                             <Icon
                               icon="solar:clock-circle-linear"
                               className="h-3.5 w-3.5 shrink-0 text-[#f2503f]"
@@ -1597,7 +1625,7 @@ export default function DashboardPage() {
                           </span>
 
                           {/* Clips Generated */}
-                          <span className="inline-flex items-center gap-1.5 text-xs text-[#6f6f6d] md:text-[#111111]">
+                          <span className="inline-flex items-center gap-1.5 text-xs text-[#6f6f6d] lg:text-[#111111]">
                             <Icon
                               icon="solar:scissors-linear"
                               className="h-3.5 w-3.5 shrink-0 text-[#111111]"
@@ -1609,12 +1637,12 @@ export default function DashboardPage() {
                           </span>
 
                           {/* Credits Used */}
-                          <span className="font-mono-tech hidden text-xs text-[#6f6f6d] md:inline">
+                          <span className="font-mono-tech hidden text-xs text-[#6f6f6d] xl:inline">
                             {creditsUsed > 0 ? `${creditsUsed} cr` : "—"}
                           </span>
 
                           {/* Date */}
-                          <span className="text-xs text-[#9a9a98] md:text-[#6f6f6d]">
+                          <span className="text-xs text-[#9a9a98] lg:text-[#6f6f6d]">
                             {new Date(proj.created_at).toLocaleDateString(
                               undefined,
                               {

@@ -1,3 +1,4 @@
+import { findWordSpanForRange } from "./context-review.js";
 import type { ClipSegment, WordToken } from "./types.js";
 
 export const FILLER_WORD_SET: ReadonlySet<string> = new Set([
@@ -113,6 +114,110 @@ function roundSec(value: number): number {
 
 function cloneSegments(segments: ClipSegment[]): ClipSegment[] {
   return segments.map((s) => ({ ...s }));
+}
+
+export interface MergeSegmentsOptions {
+  /** Merge segments whose gap is <= this many seconds (default 0.02s). */
+  mergeGapSec?: number;
+  /** Optional upper bound on media timestamps. */
+  sourceDurationSec?: number | null;
+  /**
+   * When true, keeps intentional out-of-chronological-order remix segments
+   * in play order and only merges overlapping segments that are adjacent or
+   * trims overlapping duplicates cleanly. When false (default), sorts by time
+   * first and merges all overlapping/touching ranges.
+   */
+  preserveOrder?: boolean;
+}
+
+/**
+ * Merges overlapping or touching segment ranges and re-computes accurate
+ * `start_word_idx` / `end_word_idx` bounds so no word or audio frame is ever
+ * doubled across cut boundaries. Never removes words the speaker actually said.
+ */
+export function mergeAndNormalizeSegments(
+  words: WordToken[],
+  segments: ClipSegment[],
+  options: MergeSegmentsOptions = {},
+): ClipSegment[] {
+  if (!Array.isArray(segments) || segments.length === 0) return [];
+  const mergeGapSec = Math.max(0, options.mergeGapSec ?? 0.02);
+  const maxDur =
+    typeof options.sourceDurationSec === "number" &&
+    Number.isFinite(options.sourceDurationSec) &&
+    options.sourceDurationSec > 0
+      ? options.sourceDurationSec
+      : null;
+
+  const cleaned: ClipSegment[] = [];
+  for (const seg of segments) {
+    if (
+      !seg ||
+      !Number.isFinite(seg.start_sec) ||
+      !Number.isFinite(seg.end_sec)
+    ) {
+      continue;
+    }
+    const start = Math.max(0, seg.start_sec);
+    const end = maxDur !== null ? Math.min(maxDur, seg.end_sec) : seg.end_sec;
+    if (end <= start + 0.01) continue;
+    cleaned.push({
+      ...seg,
+      start_sec: roundSec(start),
+      end_sec: roundSec(end),
+    });
+  }
+
+  if (cleaned.length === 0) return [];
+
+  const ordered = options.preserveOrder
+    ? cleaned
+    : [...cleaned].sort((a, b) => a.start_sec - b.start_sec || a.end_sec - b.end_sec);
+
+  const merged: ClipSegment[] = [];
+  for (const seg of ordered) {
+    const prev = merged[merged.length - 1];
+    const shouldMergeAdjacent =
+      prev &&
+      ((seg.start_sec >= prev.start_sec && seg.start_sec <= prev.end_sec + mergeGapSec) ||
+        (!options.preserveOrder && seg.start_sec <= prev.end_sec + mergeGapSec));
+
+    if (prev && shouldMergeAdjacent) {
+      prev.start_sec = roundSec(Math.min(prev.start_sec, seg.start_sec));
+      prev.end_sec = roundSec(Math.max(prev.end_sec, seg.end_sec));
+      if (words.length > 0) {
+        const span = findWordSpanForRange(words, prev.start_sec, prev.end_sec);
+        if (span.startIdx >= 0 && span.endIdx >= span.startIdx) {
+          prev.start_word_idx = span.startIdx;
+          prev.end_word_idx = span.endIdx;
+        }
+      } else {
+        delete prev.start_word_idx;
+        delete prev.end_word_idx;
+      }
+      continue;
+    }
+
+    const next: ClipSegment = { ...seg };
+    if (words.length > 0) {
+      const hasValidIdx =
+        typeof next.start_word_idx === "number" &&
+        typeof next.end_word_idx === "number" &&
+        next.start_word_idx >= 0 &&
+        next.end_word_idx >= next.start_word_idx &&
+        next.end_word_idx < words.length;
+      if (!hasValidIdx) {
+        const span = findWordSpanForRange(words, next.start_sec, next.end_sec);
+        if (span.startIdx >= 0 && span.endIdx >= span.startIdx) {
+          next.start_word_idx = span.startIdx;
+          next.end_word_idx = span.endIdx;
+        }
+      }
+    }
+    merged.push(next);
+  }
+
+  return merged;
 }
 
 export function cleanClipSilencesAndFillers(
@@ -347,7 +452,14 @@ export function cleanClipSilencesAndFillers(
       const subStart = roundSec(cursor);
       const subEnd = roundSec(c.start);
       if (subEnd - subStart >= 0.15) {
-        produced.push({ start_sec: subStart, end_sec: subEnd });
+        const span = findWordSpanForRange(words, subStart, subEnd);
+        produced.push({
+          start_sec: subStart,
+          end_sec: subEnd,
+          ...(span.startIdx >= 0 && span.endIdx >= span.startIdx
+            ? { start_word_idx: span.startIdx, end_word_idx: span.endIdx }
+            : {}),
+        });
       }
       cursor = c.end;
     }
@@ -355,7 +467,14 @@ export function cleanClipSilencesAndFillers(
     const tailStart = roundSec(cursor);
     const tailEnd = roundSec(bounds.end);
     if (tailEnd - tailStart >= 0.15) {
-      produced.push({ start_sec: tailStart, end_sec: tailEnd });
+      const span = findWordSpanForRange(words, tailStart, tailEnd);
+      produced.push({
+        start_sec: tailStart,
+        end_sec: tailEnd,
+        ...(span.startIdx >= 0 && span.endIdx >= span.startIdx
+          ? { start_word_idx: span.startIdx, end_word_idx: span.endIdx }
+          : {}),
+      });
     }
 
     if (produced.length === 0) {
@@ -395,8 +514,15 @@ export function cleanClipSilencesAndFillers(
   const changed =
     removedSec >= 0.08 && (removedFillers > 0 || removedPauses > 0);
 
+  const normalizedSegments = changed
+    ? mergeAndNormalizeSegments(words, nextSegments, {
+        mergeGapSec: 0.02,
+        preserveOrder: true,
+      })
+    : cloneSegments(segments);
+
   return {
-    segments: changed ? nextSegments : cloneSegments(segments),
+    segments: normalizedSegments,
     removedFillers: changed ? removedFillers : 0,
     removedPauses: changed ? removedPauses : 0,
     removedSec: changed ? removedSec : 0,
