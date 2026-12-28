@@ -7,6 +7,7 @@ import {
   getSegmentsTotalDuration,
   normalizeClipEditData,
   type RemixJobPayload,
+  resolveWordTimestampOverlaps,
   type WordToken,
 } from "@clipstack/shared";
 import { COLLECTIONS } from "@clipstack/shared/firestore";
@@ -74,7 +75,8 @@ export async function processRemixJob(
       .get();
     const wordsKey = transcriptSnap.data()?.words_r2_key as string | undefined;
     const blob = await getJsonFromS3<{ words?: WordToken[] }>(wordsKey);
-    const words = Array.isArray(blob?.words) ? blob.words : [];
+    const rawWords = Array.isArray(blob?.words) ? blob.words : [];
+    const words = resolveWordTimestampOverlaps(rawWords).words;
     if (!transcriptSnap.exists || words.length === 0) {
       throw new Error(`Transcript words not available for project ${projectId}`);
     }

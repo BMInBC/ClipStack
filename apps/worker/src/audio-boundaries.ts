@@ -1,9 +1,12 @@
 import { spawn } from "node:child_process";
 import {
   type ClipSegment,
+  findOverlappingWordBoundaries,
   findWordSpanForRange,
   mergeAndNormalizeSegments,
   resolveAudibleSegmentEndSec,
+  resolveWordTimestampOverlaps,
+  type WordOverlapBoundary,
   type WordToken,
 } from "@clipstack/shared";
 
@@ -349,14 +352,18 @@ export async function resolveAudioAwareSegments(params: {
       end_word_idx: endIdx,
     };
 
-    // Snap start_sec safely out of any preceding word so neighbors never bleed in.
+    // Snap start_sec safely out of any preceding word so neighbors never bleed in
+    // (strictly >= prevWord.e, never crossing back across a resolved word boundary).
     const firstWord = startIdx >= 0 ? words[startIdx]! : null;
     const prevWord = startIdx > 0 ? words[startIdx - 1]! : null;
     if (firstWord && prevWord) {
-      const minSafeStart = Math.min(firstWord.s, prevWord.e + 0.02);
+      const minSafeStart = Math.min(firstWord.s, Math.max(0, prevWord.e));
       if (pinnedBase.start_sec < minSafeStart) {
         pinnedBase.start_sec = Number(
-          Math.max(0, Math.min(firstWord.s, Math.max(prevWord.e + 0.02, (prevWord.e + firstWord.s) * 0.5))).toFixed(3),
+          Math.max(
+            minSafeStart,
+            Math.min(firstWord.s, (prevWord.e + firstWord.s) * 0.5),
+          ).toFixed(3),
         );
       }
     }
@@ -522,4 +529,282 @@ export async function resolveAudioAwareSegments(params: {
     speechEndSecs: finalSpeechEndSecs,
     diagnostics,
   };
+}
+
+const PCM_SAMPLE_RATE = 8000;
+const PCM_FRAME_SAMPLES = 80; // 10ms frames at 8 kHz
+
+function computeQuietestFrameTimeFromPcm(
+  pcm: Buffer,
+  pcmStartSec: number,
+  searchStartSec: number,
+  searchEndSec: number,
+): number | null {
+  const totalSamples = Math.floor(pcm.length / 2);
+  if (totalSamples < PCM_FRAME_SAMPLES) return null;
+
+  const startSample = Math.max(
+    0,
+    Math.floor((searchStartSec - pcmStartSec) * PCM_SAMPLE_RATE),
+  );
+  const endSample = Math.min(
+    totalSamples,
+    Math.ceil((searchEndSec - pcmStartSec) * PCM_SAMPLE_RATE),
+  );
+  if (endSample - startSample < PCM_FRAME_SAMPLES) return null;
+
+  let bestRms = Number.POSITIVE_INFINITY;
+  let bestSampleCenter = -1;
+  const hop = Math.floor(PCM_FRAME_SAMPLES / 2); // 5ms hop
+
+  for (let pos = startSample; pos + PCM_FRAME_SAMPLES <= endSample; pos += hop) {
+    let sumSq = 0;
+    for (let j = 0; j < PCM_FRAME_SAMPLES; j += 1) {
+      const sample = pcm.readInt16LE((pos + j) * 2);
+      sumSq += sample * sample;
+    }
+    const rms = sumSq / PCM_FRAME_SAMPLES;
+    if (rms < bestRms) {
+      bestRms = rms;
+      bestSampleCenter = pos + PCM_FRAME_SAMPLES / 2;
+    }
+  }
+
+  if (bestSampleCenter < 0) return null;
+  return Number((pcmStartSec + bestSampleCenter / PCM_SAMPLE_RATE).toFixed(3));
+}
+
+/**
+ * Finds the quietest 10ms RMS frame inside `[windowStartSec, windowEndSec]`
+ * using FFmpeg 8 kHz mono PCM. Returns `null` if audio cannot be inspected.
+ */
+export function findQuietestPointInAudio(
+  mediaPath: string,
+  windowStartSec: number,
+  windowEndSec: number,
+  timeoutMs = 10_000,
+): Promise<number | null> {
+  const safeStart = Math.max(0, windowStartSec);
+  const safeEnd = Math.max(safeStart + 0.02, windowEndSec);
+  const dur = safeEnd - safeStart;
+
+  return new Promise((resolve) => {
+    const child = spawn(
+      "ffmpeg",
+      [
+        "-hide_banner",
+        "-nostats",
+        "-ss",
+        safeStart.toFixed(3),
+        "-t",
+        dur.toFixed(3),
+        "-i",
+        mediaPath,
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        String(PCM_SAMPLE_RATE),
+        "-f",
+        "s16le",
+        "-",
+      ],
+      { stdio: ["ignore", "pipe", "ignore"] },
+    );
+
+    const chunks: Buffer[] = [];
+    let settled = false;
+    const finish = (value: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // already exited
+      }
+      finish(null);
+    }, timeoutMs);
+
+    child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
+    child.on("error", () => finish(null));
+    child.on("close", (code) => {
+      if (code !== 0 || chunks.length === 0) {
+        finish(null);
+        return;
+      }
+      const pcm = Buffer.concat(chunks);
+      finish(computeQuietestFrameTimeFromPcm(pcm, safeStart, safeStart, safeEnd));
+    });
+  });
+}
+
+/**
+ * Computes per-10ms RMS energies for an entire audio track in ONE streaming
+ * FFmpeg pass (low memory: ~1 KB per second of audio -> ~2.4 MB for 40 min).
+ */
+function scanAudioRmsFrames(
+  mediaPath: string,
+  timeoutMs = 60_000,
+): Promise<number[] | null> {
+  return new Promise((resolve) => {
+    const child = spawn(
+      "ffmpeg",
+      [
+        "-hide_banner",
+        "-nostats",
+        "-i",
+        mediaPath,
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        String(PCM_SAMPLE_RATE),
+        "-f",
+        "s16le",
+        "-",
+      ],
+      { stdio: ["ignore", "pipe", "ignore"] },
+    );
+
+    const rmsFrames: number[] = [];
+    let carry: Buffer = Buffer.alloc(0);
+    const frameBytes = PCM_FRAME_SAMPLES * 2;
+    let settled = false;
+
+    const finish = (value: number[] | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // already exited
+      }
+      finish(null);
+    }, timeoutMs);
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      const combined = carry.length > 0 ? Buffer.concat([carry, chunk]) : chunk;
+      let offset = 0;
+      while (offset + frameBytes <= combined.length) {
+        let sumSq = 0;
+        for (let j = 0; j < PCM_FRAME_SAMPLES; j += 1) {
+          const sample = combined.readInt16LE(offset + j * 2);
+          sumSq += sample * sample;
+        }
+        rmsFrames.push(sumSq / PCM_FRAME_SAMPLES);
+        offset += frameBytes;
+      }
+      carry = combined.subarray(offset);
+    });
+
+    child.on("error", () => finish(null));
+    child.on("close", (code) => {
+      if (code !== 0 || rmsFrames.length === 0) {
+        finish(null);
+        return;
+      }
+      finish(rmsFrames);
+    });
+  });
+}
+
+function findQuietestInRmsFrames(
+  rmsFrames: number[],
+  startSec: number,
+  endSec: number,
+): number | null {
+  const startIdx = Math.max(0, Math.floor(startSec * 100));
+  const endIdx = Math.min(rmsFrames.length - 1, Math.ceil(endSec * 100));
+  if (endIdx < startIdx) return null;
+
+  let best = Number.POSITIVE_INFINITY;
+  let bestIdx = -1;
+  for (let i = startIdx; i <= endIdx; i += 1) {
+    const val = rmsFrames[i]!;
+    if (val < best) {
+      best = val;
+      bestIdx = i;
+    }
+  }
+  if (bestIdx < 0) return null;
+  return Number(((bestIdx + 0.5) / 100).toFixed(3));
+}
+
+/**
+ * Resolves overlapping adjacent word timestamps using the quietest point in
+ * the audio near each overlap. Falls back seamlessly to the midpoint when no
+ * audio path is available or inspection fails.
+ */
+export async function resolveWordTimestampOverlapsWithAudio(
+  words: WordToken[],
+  mediaPath: string | null | undefined,
+  options?: {
+    hasAudio?: boolean;
+    minWordDurSec?: number;
+    /** Optional filter so clip exports only inspect overlaps touching clip ranges. */
+    onlyIndices?: ReadonlySet<number>;
+  },
+): Promise<{ words: WordToken[]; overlapCount: number; resolvedCount: number; audioResolvedCount: number }> {
+  const minDur = options?.minWordDurSec ?? 0.02;
+  const overlaps = findOverlappingWordBoundaries(words, minDur);
+  if (overlaps.length === 0) {
+    const res = resolveWordTimestampOverlaps(words, { minWordDurSec: minDur });
+    return { ...res, audioResolvedCount: 0 };
+  }
+
+  const targetOverlaps: WordOverlapBoundary[] = options?.onlyIndices
+    ? overlaps.filter((o) => options.onlyIndices!.has(o.index))
+    : overlaps;
+
+  const overrides = new Map<number, number>();
+  let audioResolvedCount = 0;
+
+  if (mediaPath && (options?.hasAudio ?? true) && targetOverlaps.length > 0) {
+    if (targetOverlaps.length <= 6) {
+      for (const ov of targetOverlaps) {
+        if (ov.maxBoundarySec <= ov.minBoundarySec) continue;
+        const quiet = await findQuietestPointInAudio(
+          mediaPath,
+          ov.minBoundarySec,
+          ov.maxBoundarySec,
+        );
+        if (quiet !== null) {
+          overrides.set(ov.index, quiet);
+          audioResolvedCount += 1;
+        }
+      }
+    } else {
+      const rmsFrames = await scanAudioRmsFrames(mediaPath);
+      if (rmsFrames) {
+        for (const ov of targetOverlaps) {
+          if (ov.maxBoundarySec <= ov.minBoundarySec) continue;
+          const quiet = findQuietestInRmsFrames(
+            rmsFrames,
+            ov.minBoundarySec,
+            ov.maxBoundarySec,
+          );
+          if (quiet !== null) {
+            overrides.set(ov.index, quiet);
+            audioResolvedCount += 1;
+          }
+        }
+      }
+    }
+  }
+
+  const res = resolveWordTimestampOverlaps(words, {
+    boundaryOverrides: overrides,
+    minWordDurSec: minDur,
+  });
+  return { ...res, audioResolvedCount };
 }

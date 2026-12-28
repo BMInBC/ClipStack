@@ -381,25 +381,26 @@ describe("Clipping Pipeline v2 Single Clips (analyze.ts)", () => {
               });
             }
             if (params.systemPrompt.includes("strict second editor")) {
+              const isRejudge = !params.userPrompt.includes("\n\n--- ");
               const ids = [...params.userPrompt.matchAll(/^--- (C\d+)\b/gm)].map((m) => m[1]!);
               return JSON.stringify({
                 results: ids.map((id) => {
                   if (id === "C1") {
                     return {
                       candidate_id: "C1",
-                      verdict: "fix",
+                      verdict: isRejudge ? "keep" : "fix",
                       hook: 4,
                       standalone: 5,
                       payoff: 4,
                       relevance: 5,
                       best_platform: "youtube_shorts",
-                      reason: "Needs setup line.",
+                      reason: isRejudge ? "Opening now clear." : "Needs setup line.",
                     };
                   }
                   if (id === "C2") {
                     return {
                       candidate_id: "C2",
-                      verdict: "FIX",
+                      verdict: isRejudge ? "keep" : "FIX",
                       hook: 3,
                       standalone: 4,
                       payoff: 3,
@@ -408,7 +409,7 @@ describe("Clipping Pipeline v2 Single Clips (analyze.ts)", () => {
                       reason: "Keep original range.",
                     };
                   }
-                  // Reject with 0 scores and null IDs -> MUST be dropped
+                  // Still fails on re-judge ("fix" or "reject") -> MUST be dropped
                   return {
                     candidate_id: "C3",
                     verdict: "reject",

@@ -761,7 +761,7 @@ export function computePaddedTimesFromIndices(
   if (leadPadSec > 0) {
     const prevWord = sIdx > 0 ? words[sIdx - 1]! : null;
     const minAllowedStart = prevWord
-      ? Math.min(rawStartSec, prevWord.e + 0.015)
+      ? Math.min(rawStartSec, Math.max(0, prevWord.e))
       : 0;
     rawStartSec = Math.max(minAllowedStart, rawStartSec - leadPadSec);
   }

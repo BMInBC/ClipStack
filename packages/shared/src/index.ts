@@ -16,3 +16,4 @@ export * from "./srt-generator.js";
 export * from "./transcript-cleanup.js";
 export * from "./eta.js";
 export * from "./errors.js";
+export * from "./word-overlaps.js";

@@ -766,7 +766,9 @@ export function repairClipOpeningAndEnding(
 
   const firstWord = words[sIdx]!;
   const prevWord = sIdx > 0 ? words[sIdx - 1] : undefined;
-  const minHeadStart = prevWord ? Math.max(0, prevWord.e + 0.02) : 0;
+  const minHeadStart = prevWord
+    ? Math.min(firstWord.s, Math.max(0, prevWord.e))
+    : 0;
   const startSec = Number(
     Math.max(minHeadStart, firstWord.s - HEAD_PAD_SEC).toFixed(3),
   );
@@ -913,7 +915,9 @@ export function resolveSentenceRangeToClipTimes(
   if (!firstWord) return null;
 
   const prevWord = startWordIdx > 0 ? words[startWordIdx - 1] : undefined;
-  const minHeadStart = prevWord ? Math.max(0, prevWord.e + 0.02) : 0;
+  const minHeadStart = prevWord
+    ? Math.min(firstWord.s, Math.max(0, prevWord.e))
+    : 0;
   const startSec = Number(
     Math.max(minHeadStart, firstWord.s - HEAD_PAD_SEC).toFixed(3),
   );

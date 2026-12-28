@@ -21,6 +21,7 @@ import {
   normalizeClipEditData,
   type ProjectLens,
   refineClipBoundaries,
+  resolveWordTimestampOverlaps,
   scoreBoundaryCandidate,
   type WordToken,
 } from "@clipstack/shared";
@@ -1462,8 +1463,15 @@ export async function processAnalyzeJob(
     }
     const wordsKey = transcriptSnap.data()?.words_r2_key as string | undefined;
     const transcriptBlob = await getJsonFromS3<{ words?: WordToken[] }>(wordsKey);
+    const rawWords = Array.isArray(transcriptBlob?.words) ? transcriptBlob.words : [];
+    const overlapRes = resolveWordTimestampOverlaps(rawWords);
+    if (overlapRes.overlapCount > 0) {
+      console.log(
+        `[worker:analyze] project=${projectId} resolved ${overlapRes.overlapCount} overlapping word timestamp(s) via midpoint fallback`,
+      );
+    }
     const transcript = {
-      words: Array.isArray(transcriptBlob?.words) ? transcriptBlob.words : [],
+      words: overlapRes.words,
     };
 
     // Never default missing/invalid duration to 60s; fail before charging.

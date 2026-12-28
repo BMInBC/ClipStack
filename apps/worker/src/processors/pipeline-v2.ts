@@ -1603,7 +1603,7 @@ Return ONLY valid JSON: {"start_id":"S0010","end_id":"S0025","reason":""}`;
             );
             judgedMap.set(cand.id, {
               ...nextCand,
-              verdict: rr.verdict === "reject" ? "reject" : "keep",
+              verdict: rr.verdict === "keep" ? "keep" : "reject",
               hook: hp.value,
               standalone: sp.value,
               payoff: pp.value,

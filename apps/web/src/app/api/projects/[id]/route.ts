@@ -9,9 +9,11 @@ import {
   hasPlanFeature,
   normalizeClipEditData,
   normalizeClipSegments,
+  resolveWordTimestampOverlaps,
   type PipelineTimingStage,
   type ProcessingTimeEstimate,
   type StageTimingSample,
+  type WordToken,
 } from "@clipstack/shared";
 import {
   batchDeleteRefs,
@@ -161,7 +163,9 @@ export async function GET(
       ? {
           id: transcriptSnap.id,
           language: String(transcriptSnap.data()?.language ?? "en"),
-          words: Array.isArray(transcriptBlob?.words) ? transcriptBlob.words : [],
+          words: Array.isArray(transcriptBlob?.words)
+            ? resolveWordTimestampOverlaps(transcriptBlob.words as WordToken[]).words
+            : [],
           timing_granularity: String(
             transcriptSnap.data()?.timing_granularity ?? "word",
           ),

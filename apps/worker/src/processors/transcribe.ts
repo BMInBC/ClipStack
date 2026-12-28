@@ -18,6 +18,7 @@ import {
   checkProjectCreditBalanceBeforeAnalysis,
   requirePositiveDurationSec,
 } from "../credits.js";
+import { resolveWordTimestampOverlapsWithAudio } from "../audio-boundaries.js";
 import { db } from "../db.js";
 import { runFfmpeg, runFfprobe } from "../ffmpeg.js";
 import {
@@ -244,6 +245,7 @@ export async function processTranscribeJob(
     let fullText = "";
     let words: WordToken[] = [];
     let timingGranularity: TranscriptTimingGranularity = "none";
+    let localAudioPath: string | null = null;
 
     if (process.env.DEV_MOCK_AI === "true") {
       const mock = buildMockTranscript(durationSec);
@@ -261,6 +263,7 @@ export async function processTranscribeJob(
 
       await mkdir(workDir, { recursive: true });
       const audioPath = path.join(workDir, "audio.mp3");
+      localAudioPath = audioPath;
       await downloadObjectToFile(project.audio_r2_key, audioPath);
 
       await progress.emit(40, "Transcribing speech with Whisper...");
@@ -396,6 +399,22 @@ export async function processTranscribeJob(
       if (words.length === 0 || lastEnd < durationSec * 0.6) {
         throw new Error(
           `Transcript only covers ${Math.round(lastEnd)}s of ${Math.round(durationSec)}s of audio. Please try again.`,
+        );
+      }
+    }
+
+    // Resolve overlapping Whisper word timestamps against the quietest audio
+    // point (midpoint fallback if no audio is available).
+    if (words.length >= 2 && timingGranularity === "word") {
+      const overlapRes = await resolveWordTimestampOverlapsWithAudio(
+        words,
+        localAudioPath,
+        { hasAudio: Boolean(localAudioPath) },
+      );
+      words = overlapRes.words;
+      if (overlapRes.overlapCount > 0) {
+        console.log(
+          `[worker:transcribe] project=${projectId} resolved ${overlapRes.overlapCount} word overlap(s) (${overlapRes.audioResolvedCount} via audio quietest point)`,
         );
       }
     }

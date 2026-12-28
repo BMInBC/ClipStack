@@ -35,7 +35,10 @@ import {
   getJsonFromS3,
   uploadFileToS3,
 } from "@clipstack/shared/storage";
-import { resolveAudioAwareSegments } from "../audio-boundaries.js";
+import {
+  resolveAudioAwareSegments,
+  resolveWordTimestampOverlapsWithAudio,
+} from "../audio-boundaries.js";
 import { db } from "../db.js";
 import {
   buildDynamicCropAxisExpr,
@@ -263,7 +266,7 @@ export function buildRenderFfmpegArgs(
             ? 0.025
             : prevTransition?.mode === "audio_crossfade"
               ? Math.min(maxHalfDur, ((prevTransition.crossfade_ms ?? 80) / 1000) / 2)
-              : 0.008;
+              : 0.015;
 
           const desiredFadeOutSec = isLast
             ? fadeOutMs && fadeOutMs > 20
@@ -601,6 +604,29 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
     const sourceDurationSec =
       sourceProbe.durationSec > 0 ? sourceProbe.durationSec : timelineDurationSec;
 
+    // Resolve any overlapping word timestamps near this clip's segments using
+    // the quietest point in source audio (midpoint fallback if no audio).
+    const clipWordIndices = new Set<number>();
+    for (const seg of rawSegments) {
+      for (let i = 1; i < words.length; i += 1) {
+        const w = words[i]!;
+        if (w.e >= seg.start_sec - 0.5 && w.s <= seg.end_sec + 0.5) {
+          clipWordIndices.add(i);
+        }
+      }
+    }
+    const resolvedWordsRes = await resolveWordTimestampOverlapsWithAudio(
+      words,
+      hasAudio ? sourcePath : null,
+      { hasAudio, onlyIndices: clipWordIndices },
+    );
+    const cleanWords = resolvedWordsRes.words;
+    if (resolvedWordsRes.overlapCount > 0) {
+      console.log(
+        `[worker:render] clip=${clipId} resolved ${resolvedWordsRes.overlapCount} word overlap(s) (${resolvedWordsRes.audioResolvedCount} via audio quietest point)`,
+      );
+    }
+
     // Resolve every segment's end against real source audio (silencedetect) so early
     // Whisper timestamps never cut off the final spoken word, while pinning end_word_idx
     // so video, audio, captions, and crop tracking share the exact same finalized timings.
@@ -611,7 +637,7 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
     } = await resolveAudioAwareSegments({
       sourcePath,
       hasAudio,
-      words,
+      words: cleanWords,
       rawSegments,
       sourceDurationSec,
     });
@@ -632,7 +658,7 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
         : nextTrans?.mode === "audio_crossfade"
           ? Math.min(Math.max(0.01, segDur / 3), ((nextTrans.crossfade_ms ?? 80) / 1000) / 2)
           : 0.0;
-      const fade = computeSafeSegmentFadeOut(words, seg, {
+      const fade = computeSafeSegmentFadeOut(cleanWords, seg, {
         desiredFadeOutSec,
         actualSpeechEndSec: speechEndSecs[idx] ?? null,
       });
@@ -680,7 +706,7 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
     }
 
     const { ass: finalAss, srt: finalSrt } = buildRenderCaptions({
-      words,
+      words: cleanWords,
       segments,
       brandKit,
       captionPreset: editData.captions.style_id || row.caption_preset,
