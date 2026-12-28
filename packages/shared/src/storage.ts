@@ -294,7 +294,8 @@ function isTransientNetworkError(err: unknown): boolean {
     msg.includes("ECONNRESET") ||
     msg.includes("SOCKET HANG UP") ||
     msg.includes("ETIMEDOUT") ||
-    msg.includes("PREMATURE CLOSE")
+    msg.includes("PREMATURE CLOSE") ||
+    msg.includes("ABORTED")
   ) {
     return true;
   }
