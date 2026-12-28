@@ -1,4 +1,6 @@
 import type { AspectRatio, ExportResolution } from "./plans.js";
+import type { ClipTitleOptions } from "./clip-titles.js";
+import type { SplitScreenPlan } from "./split-screen.js";
 import type {
   ClipPlatformFit,
   PlatformPackagingVariant,
@@ -87,6 +89,7 @@ export interface TimelineSourceRangeMs {
   end_ms: number;
   start_word_idx?: number;
   end_word_idx?: number;
+  manual_start?: boolean;
 }
 
 export interface TimelineWordToken {
@@ -110,6 +113,7 @@ export interface ClipEditData {
     auto_track: boolean;
     moving_subject_track: boolean;
     keyframes: ReframeKeyframe[];
+    split_screen_plan?: SplitScreenPlan | null;
   };
   captions: {
     style_id: string;
@@ -119,6 +123,8 @@ export interface ClipEditData {
   transitions?: CutTransitionSetting[];
   category?: ClipCategory | null;
   category_reason?: string | null;
+  title_options?: ClipTitleOptions | null;
+  title_edited?: boolean;
   score: ClipViralityScore | null;
   platform_fit?: ClipPlatformFit | null;
   packaging: ClipPackagingData | null;
@@ -139,6 +145,7 @@ export interface TimelineClip {
     auto_track: boolean;
     moving_subject_track: boolean;
     keyframes: ReframeKeyframe[];
+    split_screen_plan?: SplitScreenPlan | null;
   };
   captions: {
     style_id: string;
@@ -149,6 +156,8 @@ export interface TimelineClip {
   transitions?: CutTransitionSetting[];
   category?: ClipCategory | null;
   category_reason?: string | null;
+  title_options?: ClipTitleOptions | null;
+  title_edited?: boolean;
   score: ClipViralityScore | null;
   platform_fit?: ClipPlatformFit | null;
   packaging: ClipPackagingData | null;
@@ -215,6 +224,7 @@ export function normalizeClipEditData(input: {
           ...(typeof s.end_word_idx === "number"
             ? { end_word_idx: s.end_word_idx }
             : {}),
+          ...(s.manual_start === true ? { manual_start: true } : {}),
         }))
       : Array.isArray(raw.segments) && raw.segments.length > 0
         ? raw.segments.map((s) => ({
@@ -226,6 +236,7 @@ export function normalizeClipEditData(input: {
             ...(typeof s.end_word_idx === "number"
               ? { end_word_idx: s.end_word_idx }
               : {}),
+            ...(s.manual_start === true ? { manual_start: true } : {}),
           }))
         : [
             {
@@ -324,6 +335,9 @@ export function normalizeClipEditData(input: {
             y: clamp01(k.y, 0.5),
           }))
         : [],
+      ...(raw.reframe?.split_screen_plan
+        ? { split_screen_plan: raw.reframe.split_screen_plan }
+        : {}),
     },
     captions: {
       style_id:
@@ -342,6 +356,10 @@ export function normalizeClipEditData(input: {
     transitions: normalizeCutTransitions(raw.transitions, segList.length),
     ...(validCategory ? { category: validCategory } : {}),
     ...(validCategoryReason ? { category_reason: validCategoryReason } : {}),
+    ...(raw.title_options ? { title_options: raw.title_options } : {}),
+    ...(typeof raw.title_edited === "boolean"
+      ? { title_edited: raw.title_edited }
+      : {}),
     score: raw.score ?? null,
     platform_fit: raw.platform_fit ?? null,
     packaging: raw.packaging ?? null,

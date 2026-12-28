@@ -2,6 +2,7 @@ import Groq from "groq-sdk";
 import {
   type ClipPlatformFit,
   type ClipSegment,
+  type ClipTitleOptions,
   type ClipViralityScore,
   computePlatformFit,
   getSegmentsTotalDuration,
@@ -91,6 +92,7 @@ export async function processRemixJob(
       segments: ClipSegment[];
       score?: ClipViralityScore;
       platform_fit?: ClipPlatformFit;
+      titleOptions?: ClipTitleOptions | null;
       transcriptText?: string;
     }> = [];
 
@@ -189,6 +191,7 @@ export async function processRemixJob(
                     raw: { best_platform: clip.bestPlatform, reason: hookReason.slice(0, 220) },
                   }),
                 }),
+            ...(clip.titleOptions ? { titleOptions: clip.titleOptions } : {}),
             transcriptText: clip.text,
           });
         }
@@ -201,6 +204,7 @@ export async function processRemixJob(
             title: remix.title,
             hook_reason: remix.why,
             segments: remix.segments,
+            ...(remix.titleOptions ? { titleOptions: remix.titleOptions } : {}),
           });
         }
       }
@@ -258,6 +262,9 @@ export async function processRemixJob(
         raw: {
           score: clipScore,
           ...(platformFit ? { platform_fit: platformFit } : {}),
+          ...(clip.titleOptions
+            ? { title_options: clip.titleOptions, title_edited: false }
+            : {}),
         },
         startSec: rangeStartSec,
         endSec: rangeEndSec,

@@ -3,16 +3,21 @@ import { z } from "zod";
 import {
   applyPunctuationRestorationSafely,
   applyTranscriptCorrectionsSafely,
+  batchClipTitleInputs,
+  buildClipTitleBatchUserPrompt,
   buildSentenceUnits,
   chunkSentenceUnits,
+  CLIP_TITLE_SYSTEM_PROMPT,
   collectLookaheadSentences,
   computeMaxClipsForDuration,
   computePartialEditorialScore,
   dedupeOverlappingCandidates,
+  extractClipOwnText,
   findUnpunctuatedWindows,
   formatSentenceUnitsForPrompt,
   normalizeClipCategory,
   normalizeTargetPlatform,
+  parseClipTitleBatchResponse,
   parseTopicsFallback,
   repairClipOpeningAndEnding,
   resolveSentenceRangeToClipTimes,
@@ -22,6 +27,9 @@ import {
   validateLabeledRemixSelection,
   type ClipCategory,
   type ClipSegment,
+  type ClipTitleBatchInput,
+  type ClipTitleGenerationResult,
+  type ClipTitleOptions,
   type ExtractedCandidate,
   type JudgedCandidate,
   type JudgeRatingSource,
@@ -490,6 +498,7 @@ export interface RunV2PipelineResult {
     cuts: RemixCut[];
     momentIds: string[];
     totalSec: number;
+    titleOptions?: ClipTitleOptions | null;
   }>;
   coverage: TopicCoverageEntry[];
   chunkRecords: PipelineChunkRecord[];
@@ -498,6 +507,56 @@ export interface RunV2PipelineResult {
   approvedMoments: JudgedCandidate[];
   videoProfile?: VideoProfile | null;
   diagnostics?: PipelineDiagnostics;
+  titleCallsMade?: number;
+}
+
+/**
+ * Generates 3 plain-English title options (curiosity, direct_benefit, story)
+ * per clip strictly AFTER final boundaries are set, from each clip's own text
+ * only, fixing obvious speech-to-text misheard words first in the same batched
+ * Groq call(s). Best-effort: failures leave existing titles untouched.
+ */
+export async function generateBatchedClipTitles(params: {
+  groq: Groq;
+  model: string;
+  projectId: string;
+  items: ClipTitleBatchInput[];
+  callGroq: GroqCallFn;
+  extractJson: (raw: string) => unknown;
+}): Promise<{
+  results: Map<string, ClipTitleGenerationResult>;
+  callsMade: number;
+}> {
+  const { groq, model, projectId, items, callGroq, extractJson } = params;
+  const results = new Map<string, ClipTitleGenerationResult>();
+  const batches = batchClipTitleInputs(items, {
+    maxBatchChars: 5500,
+    maxPerBatch: 6,
+  });
+  let callsMade = 0;
+
+  for (let i = 0; i < batches.length; i += 1) {
+    const batch = batches[i]!;
+    callsMade += 1;
+    try {
+      const content = await callGroq(groq, {
+        model,
+        temperature: 0.3,
+        systemPrompt: CLIP_TITLE_SYSTEM_PROMPT,
+        userPrompt: buildClipTitleBatchUserPrompt(batch),
+      });
+      const parsed = parseClipTitleBatchResponse(extractJson(content));
+      for (const [id, res] of parsed.entries()) {
+        results.set(id, res);
+      }
+    } catch (err) {
+      console.warn(
+        `[worker:v2:titles] project=${projectId} batch ${i + 1}/${batches.length} failed (${describeLlmFailure(err)}); keeping fallback titles`,
+      );
+    }
+  }
+
+  return { results, callsMade };
 }
 
 /**
@@ -2057,6 +2116,66 @@ Return ONLY valid JSON matching this shape:
     }
   }
 
+  // Stage 9: Generate 3 plain-English title options (curiosity, direct_benefit,
+  // story) strictly AFTER final clip boundaries are set, from each clip's own
+  // final text only, fixing misheard ASR words first in batched Groq calls.
+  let titleCallsMade = 0;
+  const titleInputs: ClipTitleBatchInput[] = [];
+  for (let i = 0; i < selected.length; i += 1) {
+    const c = selected[i]!;
+    const ownText =
+      extractClipOwnText(words, [
+        {
+          start_sec: c.startSec,
+          end_sec: c.endSec,
+          start_word_idx: c.startWordIdx,
+          end_word_idx: c.endWordIdx,
+        },
+      ]) || c.text;
+    titleInputs.push({ id: `S${i + 1}`, text: ownText });
+  }
+  for (let i = 0; i < remixes.length; i += 1) {
+    const r = remixes[i]!;
+    const ownText = extractClipOwnText(words, r.segments);
+    if (ownText) {
+      titleInputs.push({ id: `R${i + 1}`, text: ownText });
+    }
+  }
+
+  if (titleInputs.length > 0) {
+    await onProgress?.(90, "Writing clip titles...");
+    const titleGen = await generateBatchedClipTitles({
+      groq,
+      model,
+      projectId,
+      items: titleInputs,
+      callGroq,
+      extractJson,
+    });
+    titleCallsMade = titleGen.callsMade;
+
+    for (let i = 0; i < selected.length; i += 1) {
+      const hit = titleGen.results.get(`S${i + 1}`);
+      if (hit) {
+        selected[i] = {
+          ...selected[i]!,
+          title: hit.title,
+          titleOptions: hit.options,
+        };
+      }
+    }
+    for (let i = 0; i < remixes.length; i += 1) {
+      const hit = titleGen.results.get(`R${i + 1}`);
+      if (hit) {
+        remixes[i] = {
+          ...remixes[i]!,
+          title: hit.title,
+          titleOptions: hit.options,
+        };
+      }
+    }
+  }
+
   return {
     selectedClips: selected,
     remixes,
@@ -2067,5 +2186,6 @@ Return ONLY valid JSON matching this shape:
     approvedMoments,
     videoProfile,
     diagnostics,
+    titleCallsMade,
   };
 }

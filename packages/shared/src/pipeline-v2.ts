@@ -1,4 +1,5 @@
 import { expandToCompleteSentenceBounds } from "./boundary-scorer.js";
+import type { ClipTitleOptions } from "./clip-titles.js";
 import {
   type ContextReviewWarning,
   evaluateClipContextReview,
@@ -91,6 +92,7 @@ export interface JudgedCandidate extends ExtractedCandidate {
   judgeReason: string;
   /** Null when all dimensions were missing/unscored (default_fallback). */
   editorialScore: number | null;
+  titleOptions?: ClipTitleOptions | null;
   judgeSource?: JudgeRatingSource;
   scoreIsDefault?: boolean;
   defaultedFields?: string[];

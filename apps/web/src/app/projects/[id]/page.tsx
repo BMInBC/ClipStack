@@ -148,6 +148,7 @@ interface StudioAccessInfo {
 
 interface ClipPatch {
   title?: string;
+  title_option_style?: "curiosity" | "direct_benefit" | "story";
   start_sec?: number;
   end_sec?: number;
   start_ms?: number;
@@ -274,6 +275,17 @@ function applyOptimisticClipPatch(clip: ClipItem, patch: ClipPatch): ClipItem {
           ...edit.captions,
           style_id: nextCaptionPreset,
         },
+        ...(patch.title !== undefined
+          ? patch.title_option_style && edit.title_options
+            ? {
+                title_options: {
+                  ...edit.title_options,
+                  selected_style: patch.title_option_style,
+                },
+                title_edited: false,
+              }
+            : { title_edited: true }
+          : {}),
         transitions: normalizeCutTransitions(
           patch.transitions ?? edit.transitions,
           segments.length,
@@ -690,20 +702,29 @@ export default function ProjectStudioPage() {
     }
   }, [applyProjectStatusSnapshot, projectId, refreshSession, signOut]);
 
-  // Lightweight status-only poll: never fetches transcript, words, timeline, or clips.
+  // Lightweight status-only poll: never fetches transcript, words, timeline, or R2 blobs.
   const loadProjectStatus = useCallback(async () => {
     if (statusPollInFlightRef.current) return;
     statusPollInFlightRef.current = true;
+    const fetchWithTimeout = async (url: string) => {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 12_000);
+      try {
+        return await fetch(url, {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    };
     try {
-      let res = await fetch(`/api/projects/${projectId}/status`, {
-        cache: "no-store",
-      });
+      const statusUrl = `/api/projects/${projectId}/status`;
+      let res = await fetchWithTimeout(statusUrl);
       if (res.status === 401) {
         const refreshed = await refreshSession();
         if (!refreshed) return;
-        res = await fetch(`/api/projects/${projectId}/status`, {
-          cache: "no-store",
-        });
+        res = await fetchWithTimeout(statusUrl);
         if (res.status === 401) {
           const returnTo =
             typeof window !== "undefined"
@@ -725,6 +746,12 @@ export default function ProjectStudioPage() {
         eta: ProcessingTimeEstimate | null;
         stage_started_at: string | null;
         updated_at: string | null;
+        clips?: Array<{
+          id: string;
+          status: ClipStatus;
+          error_message: string | null;
+          has_output: boolean;
+        }>;
       };
 
       const { prevStatus } = applyProjectStatusSnapshot(snap);
@@ -746,19 +773,67 @@ export default function ProjectStudioPage() {
           : prev,
       );
 
+      let clipCompleted = false;
+      if (Array.isArray(snap.clips) && snap.clips.length > 0) {
+        const byId = new Map(snap.clips.map((c) => [c.id, c]));
+        setClips((prev) => {
+          let changed = false;
+          const next = prev.map((c) => {
+            const latest = byId.get(c.id);
+            if (!latest) return c;
+            if (
+              c.status !== latest.status ||
+              (c.error_message ?? null) !== (latest.error_message ?? null)
+            ) {
+              changed = true;
+              if (
+                latest.status === "completed" &&
+                c.status !== "completed"
+              ) {
+                clipCompleted = true;
+              }
+              return {
+                ...c,
+                status: latest.status,
+                error_message: latest.error_message,
+              };
+            }
+            return c;
+          });
+          return changed ? next : prev;
+        });
+        for (const latest of snap.clips) {
+          if (latest.status !== "queued") {
+            setRenderQueuedSince((prev) => {
+              if (!(latest.id in prev)) return prev;
+              const next = { ...prev };
+              delete next[latest.id];
+              return next;
+            });
+          }
+          if (latest.status === "failed" && latest.error_message) {
+            setClipActionError((prev) => ({
+              ...prev,
+              [latest.id]: latest.error_message!,
+            }));
+          }
+        }
+      }
+
       // Reload the full project ONLY when something material finished/changed
-      // (ready/failed, or ingest finished so proxy_url/duration_sec become available).
+      // (ready/failed, ingest -> transcribing, or a clip export just completed so signed URLs load).
       const statusChanged = prevStatus !== null && prevStatus !== snap.status;
       if (
-        statusChanged &&
-        (snap.status === "ready" ||
-          snap.status === "failed" ||
-          (prevStatus === "ingesting" && snap.status === "transcribing"))
+        clipCompleted ||
+        (statusChanged &&
+          (snap.status === "ready" ||
+            snap.status === "failed" ||
+            (prevStatus === "ingesting" && snap.status === "transcribing")))
       ) {
         void loadProject();
       }
     } catch {
-      // Transient poll failure; next scheduled status poll will retry.
+      // Transient poll failure or timeout; next scheduled status poll will retry.
     } finally {
       statusPollInFlightRef.current = false;
     }
@@ -5407,9 +5482,66 @@ export default function ProjectStudioPage() {
                                       </button>
                                     </div>
                                   ) : (
-                                    <h3 className="font-geist text-sm font-semibold text-[#111111]">
-                                      {clip.title}
-                                    </h3>
+                                    <div className="min-w-0 flex-1">
+                                      <h3 className="font-geist text-sm font-semibold text-[#111111]">
+                                        {clip.title}
+                                      </h3>
+                                      {clip.edit_data?.title_options && (
+                                        <div
+                                          className="mt-1.5 flex flex-wrap items-center gap-1"
+                                          onClick={(e) => e.stopPropagation()}
+                                        >
+                                          {(
+                                            [
+                                              {
+                                                key: "curiosity" as const,
+                                                label: "Curiosity",
+                                              },
+                                              {
+                                                key: "direct_benefit" as const,
+                                                label: "Benefit",
+                                              },
+                                              {
+                                                key: "story" as const,
+                                                label: "Story",
+                                              },
+                                            ] as const
+                                          ).map((opt) => {
+                                            const opts =
+                                              clip.edit_data!.title_options!;
+                                            const text = opts[opt.key];
+                                            const isChosen =
+                                              !clip.edit_data?.title_edited &&
+                                              opts.selected_style === opt.key;
+                                            return (
+                                              <button
+                                                key={opt.key}
+                                                type="button"
+                                                title={text}
+                                                onClick={() => {
+                                                  void patchClip(clip.id, {
+                                                    title: text,
+                                                    title_option_style: opt.key,
+                                                  });
+                                                }}
+                                                className={`rounded-full border px-2 py-0.5 text-[10px] font-medium transition ${
+                                                  isChosen
+                                                    ? "border-[#111111] bg-[#111111] text-white"
+                                                    : "border-[#deded9] bg-white text-[#555553] hover:border-[#111111] hover:text-[#111111]"
+                                                }`}
+                                              >
+                                                {opt.label}:{" "}
+                                                <span className="font-normal">
+                                                  {text.length > 34
+                                                    ? `${text.slice(0, 33)}…`
+                                                    : text}
+                                                </span>
+                                              </button>
+                                            );
+                                          })}
+                                        </div>
+                                      )}
+                                    </div>
                                   )}
                                 </div>
                                 <div

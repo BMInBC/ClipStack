@@ -6,16 +6,26 @@ import {
   type ClipEditData,
   type ClipSegment,
   clipUpdateSchema,
+  extractClipOwnText,
   getPlanConfig,
   hasPlanFeature,
+  isSplitScreenPlanFresh,
   type LayoutMode,
   normalizeClipEditData,
   normalizeClipSegments,
   normalizeCutTransitions,
   updateClipRangeMs,
+  type WordToken,
 } from "@clipstack/shared";
+import { getJsonFromS3 } from "@clipstack/shared/storage";
 import { requireAuthenticatedUser } from "@/lib/auth";
+import {
+  didClipBoundariesChange,
+  regenerateClipTitlesFromText,
+  shouldRegenerateClipTitle,
+} from "@/lib/clip-titles";
 import { COLLECTIONS, db } from "@/lib/db";
+import { addMediaFastJob } from "@/lib/redis";
 import { syncWebProjectEditTimeline } from "@/lib/timeline-sync";
 import {
   requireProjectRole,
@@ -199,6 +209,7 @@ export async function PATCH(
           ...(typeof s.end_word_idx === "number"
             ? { end_word_idx: s.end_word_idx }
             : {}),
+          ...(s.manual_start === true ? { manual_start: true } : {}),
         })),
       };
     } else if (
@@ -332,7 +343,68 @@ export async function PATCH(
       ),
     };
 
-    const nextTitle = updates.title ?? current.title;
+    let nextTitle = updates.title ?? current.title;
+
+    if (updates.title !== undefined) {
+      if (updates.title_option_style && nextEditData.title_options) {
+        // User selected one of the 3 generated options; keep title_edited=false
+        // so future boundary changes can still regenerate fresh options.
+        nextEditData = {
+          ...nextEditData,
+          title_options: {
+            ...nextEditData.title_options,
+            selected_style: updates.title_option_style,
+          },
+          title_edited: false,
+        };
+      } else {
+        // User manually typed a custom title; lock it so boundary edits never overwrite it.
+        nextEditData = {
+          ...nextEditData,
+          title_edited: true,
+        };
+      }
+    } else {
+      const boundariesChanged = didClipBoundariesChange({
+        prevStartSec: currentStartSec,
+        prevEndSec: currentEndSec,
+        prevSegments: currentSegments,
+        nextStartSec,
+        nextEndSec,
+        nextSegments,
+      });
+      if (
+        shouldRegenerateClipTitle({
+          boundariesChanged,
+          titleEdited: Boolean(nextEditData.title_edited),
+          explicitTitleProvided: false,
+        })
+      ) {
+        const transcriptSnap = await db
+          .collection(COLLECTIONS.transcripts)
+          .doc(current.project_id)
+          .get();
+        const wordsKey = transcriptSnap.exists
+          ? (transcriptSnap.data()?.words_r2_key as string | undefined)
+          : undefined;
+        const blob = await getJsonFromS3<{ words?: WordToken[] }>(wordsKey).catch(
+          () => null,
+        );
+        const words = Array.isArray(blob?.words) ? blob.words : [];
+        const clipOwnText = extractClipOwnText(words, nextSegments);
+        if (clipOwnText) {
+          const regen = await regenerateClipTitlesFromText(clipOwnText);
+          if (regen) {
+            nextTitle = regen.title;
+            nextEditData = {
+              ...nextEditData,
+              title_options: regen.options,
+              title_edited: false,
+            };
+          }
+        }
+      }
+    }
 
     const clipRef = db.collection(COLLECTIONS.clips).doc(id);
     await clipRef.update({
@@ -355,6 +427,35 @@ export async function PATCH(
 
     await syncWebProjectEditTimeline(current.project_id);
 
+    let splitScreenPlanQueued = false;
+    if (
+      nextLayoutMode === "split_screen" &&
+      process.env.DISABLE_SMART_SPLIT_SCREEN !== "true" &&
+      !isSplitScreenPlanFresh(
+        nextEditData.reframe.split_screen_plan,
+        nextAspect,
+        nextSegments,
+      )
+    ) {
+      try {
+        await addMediaFastJob(
+          "compute_split_screen",
+          {
+            projectId: current.project_id,
+            clipId: id,
+            aspectRatio: nextAspect,
+          },
+          { attempts: 1 },
+        );
+        splitScreenPlanQueued = true;
+      } catch (queueErr) {
+        console.warn(
+          `[PATCH /api/clips/${id}] Could not enqueue compute_split_screen:`,
+          queueErr instanceof Error ? queueErr.message : String(queueErr),
+        );
+      }
+    }
+
     const startSec = Number(clip.start_sec);
     const endSec = Number(clip.end_sec);
     return NextResponse.json({
@@ -368,6 +469,7 @@ export async function PATCH(
           clip.segments as ClipSegment[] | null,
         ),
       },
+      ...(splitScreenPlanQueued ? { split_screen_plan_queued: true } : {}),
     });
   } catch (err) {
     console.error("[PATCH /api/clips/[id]]", err);

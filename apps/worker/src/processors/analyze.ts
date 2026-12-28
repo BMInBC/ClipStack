@@ -1718,6 +1718,9 @@ export async function processAnalyzeJob(
             score: clipScore,
             ...(platformFit ? { platform_fit: platformFit } : {}),
             ...(category ? { category, category_reason: hookReason } : {}),
+            ...(clip.titleOptions
+              ? { title_options: clip.titleOptions, title_edited: false }
+              : {}),
           },
           startSec: clip.startSec,
           endSec: clip.endSec,
@@ -1765,7 +1768,13 @@ export async function processAnalyzeJob(
           score: clipScore,
         });
         const editData = normalizeClipEditData({
-          raw: { score: clipScore, platform_fit: platformFit },
+          raw: {
+            score: clipScore,
+            platform_fit: platformFit,
+            ...(rClip.titleOptions
+              ? { title_options: rClip.titleOptions, title_edited: false }
+              : {}),
+          },
           startSec: rangeStartSec,
           endSec: rangeEndSec,
           segments: rClip.segments,

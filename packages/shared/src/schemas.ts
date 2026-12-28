@@ -233,6 +233,7 @@ export const clipSegmentSchema = z
     end_sec: z.number().positive(),
     start_word_idx: z.number().int().nonnegative().optional(),
     end_word_idx: z.number().int().nonnegative().optional(),
+    manual_start: z.boolean().optional(),
     start_phrase: z.string().trim().max(200).optional(),
     end_phrase: z.string().trim().max(200).optional(),
   })
@@ -249,6 +250,9 @@ export const normalizedCropBoxSchema = z.object({
 export const clipUpdateSchema = z
   .object({
     title: z.string().trim().min(1).max(180).optional(),
+    title_option_style: z
+      .enum(["curiosity", "direct_benefit", "story"])
+      .optional(),
     start_sec: z.number().nonnegative().optional(),
     end_sec: z.number().positive().optional(),
     start_ms: z.number().int().nonnegative().optional(),
