@@ -7,6 +7,7 @@ import {
 } from "../../../packages/shared/dist/index.js";
 import {
   computePreviewCaptionStyle,
+  getNextVideoRetryDecision,
   isClipExportStale,
   resolveDefaultPlayerMode,
   shouldPreserveStableMediaUrl,
@@ -148,5 +149,16 @@ describe("Studio Video Player Rules", () => {
     });
     assert.equal(boxed.textShadow, undefined);
     assert.equal(boxed.backgroundColor, "rgba(17, 34, 51, 0.88)");
+  });
+
+  it("caps video load retries at 3 with exponential backoff so unreachable storage never loops", () => {
+    const r0 = getNextVideoRetryDecision(0);
+    assert.deepEqual(r0, { shouldRetry: true, nextAttempt: 1, delayMs: 1500 });
+    const r1 = getNextVideoRetryDecision(1);
+    assert.deepEqual(r1, { shouldRetry: true, nextAttempt: 2, delayMs: 3000 });
+    const r2 = getNextVideoRetryDecision(2);
+    assert.deepEqual(r2, { shouldRetry: true, nextAttempt: 3, delayMs: 6000 });
+    const r3 = getNextVideoRetryDecision(3);
+    assert.deepEqual(r3, { shouldRetry: false, nextAttempt: 3, delayMs: 0 });
   });
 });

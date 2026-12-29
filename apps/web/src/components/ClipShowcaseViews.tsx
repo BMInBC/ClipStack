@@ -21,6 +21,7 @@ import {
   type TargetPlatform,
   type WordToken,
 } from "@clipstack/shared";
+import { getNextVideoRetryDecision } from "@/lib/studio-player";
 
 export type ClipsViewMode = "list" | "grid";
 
@@ -204,9 +205,11 @@ function useSequentialClipThumbnails(
 ): Record<string, string> {
   const [thumbnails, setThumbnails] = useState<Record<string, string>>({});
   const attemptedRef = useRef<Set<string>>(new Set());
+  const failedProxyUrlRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!proxyUrl || paused || clips.length === 0) return;
+    if (failedProxyUrlRef.current === proxyUrl) return;
 
     const pending = clips.filter((c) => !attemptedRef.current.has(c.id));
     if (pending.length === 0) return;
@@ -255,6 +258,13 @@ function useSequentialClipThumbnails(
         video.src = proxyUrl;
         await waitEvent(video, "loadedmetadata", 8000);
         if (cancelled) return;
+      } catch {
+        // Storage unreachable — stop further thumbnail requests for this URL
+        failedProxyUrlRef.current = proxyUrl;
+        releaseVideo();
+        return;
+      }
+      try {
 
         const w = Math.min(640, video.videoWidth || 640);
         const h = Math.round(
@@ -446,18 +456,64 @@ function GridClipCard({
   );
   const trackedX = getClipCropX(clip, gridOrientation, faceTrack, localTime);
 
+  const [videoFailed, setVideoFailed] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const retryCountRef = useRef(0);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearCardRetryTimer = useCallback(() => {
+    if (retryTimerRef.current !== null) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+  }, []);
+
   // Reset state whenever playback stops on this card
   useEffect(() => {
+    clearCardRetryTimer();
     if (!isPlayingCard) {
       segIdxRef.current = 0;
       seekingRef.current = false;
+      retryCountRef.current = 0;
       setActiveCutIdx(0);
       setIsBuffering(false);
+      setVideoFailed(false);
       setLocalTime(segments[0]?.start_sec ?? 0);
     } else {
+      retryCountRef.current = 0;
+      setVideoFailed(false);
       setIsBuffering(true);
     }
-  }, [isPlayingCard, segments]);
+    return clearCardRetryTimer;
+  }, [isPlayingCard, segments, clearCardRetryTimer]);
+
+  const handleCardVideoError = useCallback(() => {
+    if (retryTimerRef.current !== null || videoFailed) return;
+    const decision = getNextVideoRetryDecision(retryCountRef.current);
+    if (decision.shouldRetry) {
+      retryCountRef.current = decision.nextAttempt;
+      setIsBuffering(true);
+      retryTimerRef.current = setTimeout(() => {
+        retryTimerRef.current = null;
+        setRetryNonce((n) => n + 1);
+      }, decision.delayMs);
+      return;
+    }
+    setIsBuffering(false);
+    setVideoFailed(true);
+  }, [videoFailed]);
+
+  const handleCardRetryClick = useCallback(
+    (e: React.MouseEvent) => {
+      e.stopPropagation();
+      clearCardRetryTimer();
+      retryCountRef.current = 0;
+      setVideoFailed(false);
+      setIsBuffering(true);
+      setRetryNonce((n) => n + 1);
+    },
+    [clearCardRetryTimer],
+  );
 
   // Bounded playback monitor — ONLY runs while this card's single <video> is mounted
   useEffect(() => {
@@ -569,10 +625,10 @@ function GridClipCard({
         )}
 
         {/* Mount a dedicated <video> ONLY for the single card currently playing */}
-        {isPlayingCard && playableSrc && (
+        {isPlayingCard && playableSrc && !videoFailed && (
           <video
             ref={videoRef}
-            key={`${clip.id}-${useRendered ? "ren" : "prx"}-${gridOrientation}`}
+            key={`${clip.id}-${useRendered ? "ren" : "prx"}-${gridOrientation}-${retryNonce}`}
             src={playableSrc}
             autoPlay
             playsInline
@@ -597,22 +653,21 @@ function GridClipCard({
             }}
             onWaiting={() => setIsBuffering(true)}
             onCanPlay={(e) => {
+              retryCountRef.current = 0;
               setIsBuffering(false);
               if (e.currentTarget.paused) {
                 void e.currentTarget.play().catch(() => {});
               }
             }}
             onPlaying={() => {
+              retryCountRef.current = 0;
               seekingRef.current = false;
               setIsBuffering(false);
             }}
             onEnded={() => {
               onStopPlay(clip.id);
             }}
-            onError={() => {
-              setIsBuffering(false);
-              onStopPlay(clip.id);
-            }}
+            onError={handleCardVideoError}
             style={
               !useRendered && !isFitBlur
                 ? { objectPosition: `${Math.round(trackedX * 100)}% 50%` }
@@ -622,6 +677,27 @@ function GridClipCard({
               useRendered || isFitBlur ? "object-contain" : "object-cover"
             }`}
           />
+        )}
+
+        {isPlayingCard && videoFailed && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="absolute inset-0 z-[4] flex flex-col items-center justify-center gap-2 bg-black/80 px-4 text-center text-white"
+          >
+            <Icon
+              icon="solar:danger-triangle-linear"
+              className="h-5 w-5 text-[#f2503f]"
+            />
+            <p className="text-xs font-semibold">Couldn&apos;t load video</p>
+            <button
+              type="button"
+              onClick={handleCardRetryClick}
+              className="inline-flex items-center gap-1 rounded-full bg-white px-3 py-1 text-[11px] font-semibold text-[#111111] transition hover:bg-[#ececea]"
+            >
+              <Icon icon="solar:restart-linear" className="h-3 w-3" />
+              Retry
+            </button>
+          </div>
         )}
 
         {/* Top Badges */}

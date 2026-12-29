@@ -181,3 +181,36 @@ export function computePreviewCaptionStyle(params: {
     textShadow,
   };
 }
+
+export const VIDEO_MAX_AUTO_RETRIES = 3;
+export const VIDEO_RETRY_BASE_DELAY_MS = 1500;
+
+export interface VideoRetryDecision {
+  shouldRetry: boolean;
+  nextAttempt: number;
+  delayMs: number;
+}
+
+/**
+ * Pure exponential-backoff decision for video element load failures.
+ * Caps automatic retries at `maxRetries` (default 3: 1.5s, 3s, 6s) so an
+ * unreachable storage host never triggers a tight request loop.
+ */
+export function getNextVideoRetryDecision(
+  attemptsSoFar: number,
+  maxRetries = VIDEO_MAX_AUTO_RETRIES,
+  baseDelayMs = VIDEO_RETRY_BASE_DELAY_MS,
+): VideoRetryDecision {
+  if (attemptsSoFar >= maxRetries) {
+    return {
+      shouldRetry: false,
+      nextAttempt: attemptsSoFar,
+      delayMs: 0,
+    };
+  }
+  return {
+    shouldRetry: true,
+    nextAttempt: attemptsSoFar + 1,
+    delayMs: baseDelayMs * 2 ** attemptsSoFar,
+  };
+}

@@ -68,6 +68,7 @@ import { StudioNav } from "@/components/StudioNav";
 import { SplitScreenPreviewCanvas } from "@/components/SplitScreenPreviewCanvas";
 import {
   computePreviewCaptionStyle,
+  getNextVideoRetryDecision,
   isClipExportStale,
   resolveDefaultPlayerMode,
   shouldPreserveStableMediaUrl,
@@ -363,7 +364,10 @@ export default function ProjectStudioPage() {
   const primaryVideoRef = useRef<HTMLVideoElement | null>(null);
   const standbyVideoRef = useRef<HTMLVideoElement | null>(null);
   const renderedVideoRef = useRef<HTMLVideoElement | null>(null);
+  const blurBackdropVideoRef = useRef<HTMLVideoElement | null>(null);
   const [isBuffering, setIsBuffering] = useState(false);
+  const [videoRetryAttempt, setVideoRetryAttempt] = useState(0);
+  const [videoReloadNonce, setVideoReloadNonce] = useState(0);
   const activeDeckRef = useRef<0 | 1>(0);
   const [activeDeck, setActiveDeck] = useState<0 | 1>(0);
   const [primaryReady, setPrimaryReady] = useState(false);
@@ -1271,27 +1275,89 @@ export default function ProjectStudioPage() {
     [activeClip, words, resolvedMaxExportRes],
   );
 
-  const handleProxyVideoError = useCallback(
-    (deck: 0 | 1) => {
-      if (effectivePlayerMode !== "proxy" || activeDeckRef.current !== deck) {
+  const handleVideoLoadError = useCallback(
+    (source: "proxy-0" | "proxy-1" | "rendered") => {
+      // Only handle errors for the currently active video deck/mode
+      if (source === "rendered" && effectivePlayerMode !== "rendered") return;
+      if (
+        (source === "proxy-0" || source === "proxy-1") &&
+        (effectivePlayerMode !== "proxy" ||
+          activeDeckRef.current !== (source === "proxy-0" ? 0 : 1))
+      ) {
         return;
       }
-      // Transient blips or expired presigned R2 URLs should auto-recover silently
-      // by refreshing the signed URL before alarming the user with a rebuild banner.
-      if (videoRetryCountRef.current < 2) {
-        videoRetryCountRef.current += 1;
-        if (videoRetryTimerRef.current) {
-          clearTimeout(videoRetryTimerRef.current);
-        }
+      // If a backoff timer is already pending or we already gave up, ignore duplicate error events
+      if (videoRetryTimerRef.current !== null || videoError) {
+        return;
+      }
+
+      const decision = getNextVideoRetryDecision(videoRetryCountRef.current);
+      if (decision.shouldRetry) {
+        videoRetryCountRef.current = decision.nextAttempt;
+        setVideoRetryAttempt(decision.nextAttempt);
+        setIsBuffering(true);
         videoRetryTimerRef.current = setTimeout(() => {
+          videoRetryTimerRef.current = null;
+          setVideoReloadNonce((n) => n + 1);
           void loadProject();
-        }, 1200 * videoRetryCountRef.current);
+        }, decision.delayMs);
         return;
       }
+
+      // Retries exhausted — stop completely and show "Couldn't load video" + Retry
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+      setIsBuffering(false);
+      setVideoRetryAttempt(0);
       setVideoError(true);
     },
-    [effectivePlayerMode, loadProject],
+    [effectivePlayerMode, videoError, loadProject],
   );
+
+  const handleManualVideoRetry = useCallback(() => {
+    if (videoRetryTimerRef.current) {
+      clearTimeout(videoRetryTimerRef.current);
+      videoRetryTimerRef.current = null;
+    }
+    videoRetryCountRef.current = 0;
+    setVideoRetryAttempt(0);
+    setVideoError(false);
+    setPrimaryReady(false);
+    setIsBuffering(true);
+    setVideoReloadNonce((n) => n + 1);
+    void loadProject();
+  }, [loadProject]);
+
+  // Keep Fit + Blur backdrop video synced safely without mutating currentTime in render ref
+  useEffect(() => {
+    if (
+      videoError ||
+      !primaryReady ||
+      effectivePlayerMode !== "proxy" ||
+      activeClip?.layout_mode !== "fit_blur"
+    ) {
+      return;
+    }
+    const bg = blurBackdropVideoRef.current;
+    const main =
+      activeDeckRef.current === 0
+        ? primaryVideoRef.current
+        : standbyVideoRef.current;
+    if (!bg || !main || bg.readyState < 1) return;
+    if (Math.abs(bg.currentTime - main.currentTime) > 0.35) {
+      try {
+        bg.currentTime = main.currentTime;
+      } catch {
+        // ignore seek before ready
+      }
+    }
+  }, [
+    videoError,
+    primaryReady,
+    effectivePlayerMode,
+    activeClip?.layout_mode,
+    currentTime,
+  ]);
 
   const videoSrc =
     effectivePlayerMode === "rendered" && activeClip?.preview_url
@@ -3823,7 +3889,36 @@ export default function ProjectStudioPage() {
                   </div>
 
                   <div className="relative overflow-hidden rounded-2xl bg-[#0a0a0a]">
-                    {project?.proxy_url || (effectivePlayerMode === "rendered" && activeClip?.preview_url) ? (
+                    {videoError ? (
+                      <div className="flex aspect-video w-full flex-col items-center justify-center gap-3 px-6 text-center text-white">
+                        <div className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-white/10">
+                          <Icon
+                            icon="solar:danger-triangle-linear"
+                            className="h-5 w-5 text-[#f2503f]"
+                          />
+                        </div>
+                        <div>
+                          <p className="font-geist text-sm font-semibold text-white">
+                            Couldn&apos;t load video
+                          </p>
+                          <p className="mt-1 max-w-sm text-xs text-white/65">
+                            Video storage is temporarily unreachable. Check your
+                            connection and try again.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleManualVideoRetry}
+                          className="font-geist inline-flex items-center gap-1.5 rounded-full bg-white px-4 py-1.5 text-xs font-semibold text-[#111111] transition hover:bg-[#ececea]"
+                        >
+                          <Icon
+                            icon="solar:restart-linear"
+                            className="h-3.5 w-3.5"
+                          />
+                          Retry
+                        </button>
+                      </div>
+                    ) : project?.proxy_url || (effectivePlayerMode === "rendered" && activeClip?.preview_url) ? (
                       <div className="relative flex aspect-video w-full items-center justify-center bg-[#0a0a0a]">
                         {/* WYSIWYG Target-Aspect Preview Frame (Proxy Mode) */}
                         <div
@@ -3839,6 +3934,7 @@ export default function ProjectStudioPage() {
                         >
                           {/* Blurred full-bleed background for Fit + Blur parity with FFmpeg export */}
                           {effectivePlayerMode === "proxy" &&
+                            primaryReady &&
                             activeClip?.layout_mode === "fit_blur" &&
                             project?.proxy_url && (
                               <div
@@ -3846,19 +3942,13 @@ export default function ProjectStudioPage() {
                                 className="pointer-events-none absolute inset-0 z-0 overflow-hidden"
                               >
                                 <video
+                                  ref={blurBackdropVideoRef}
                                   src={project.proxy_url}
                                   muted
                                   playsInline
-                                  preload="none"
-                                  ref={(el) => {
-                                    const main = getActiveVideo();
-                                    if (el && main && Math.abs(el.currentTime - main.currentTime) > 0.35) {
-                                      try {
-                                        el.currentTime = main.currentTime;
-                                      } catch {
-                                        // ignore while loading
-                                      }
-                                    }
+                                  preload="metadata"
+                                  onError={() => {
+                                    // Backdrop is decorative; never trigger extra fetches
                                   }}
                                   className="h-full w-full scale-125 object-cover opacity-75 blur-xl brightness-75"
                                 />
@@ -3867,7 +3957,7 @@ export default function ProjectStudioPage() {
 
                           {project?.proxy_url && (
                             <video
-                              key={`proxy-a-${project.id}`}
+                              key={`proxy-a-${project.id}-${videoReloadNonce}`}
                               ref={primaryVideoRef}
                               src={project.proxy_url}
                               crossOrigin="anonymous"
@@ -3919,11 +4009,12 @@ export default function ProjectStudioPage() {
                                 setPrimaryReady(true);
                                 if (effectivePlayerMode === "proxy" && activeDeckRef.current === 0) {
                                   videoRetryCountRef.current = 0;
+                                  setVideoRetryAttempt(0);
                                   setVideoError(false);
                                   setIsBuffering(false);
                                 }
                               }}
-                              onError={() => handleProxyVideoError(0)}
+                              onError={() => handleVideoLoadError("proxy-0")}
                               onLoadedMetadata={(e) => {
                                 const v = e.currentTarget;
                                 if (effectivePlayerMode !== "proxy" || activeDeckRef.current !== 0) {
@@ -4099,11 +4190,12 @@ export default function ProjectStudioPage() {
                               onCanPlay={() => {
                                 if (effectivePlayerMode === "proxy" && activeDeckRef.current === 1) {
                                   videoRetryCountRef.current = 0;
+                                  setVideoRetryAttempt(0);
                                   setVideoError(false);
                                   setIsBuffering(false);
                                 }
                               }}
-                              onError={() => handleProxyVideoError(1)}
+                              onError={() => handleVideoLoadError("proxy-1")}
                               style={
                                 activeClip?.layout_mode === "crop_9_16"
                                   ? {
@@ -4173,7 +4265,7 @@ export default function ProjectStudioPage() {
                         {/* Dedicated Rendered Export Video (mounted only when viewing an export) */}
                         {effectivePlayerMode === "rendered" && activeClip?.preview_url && (
                           <video
-                            key={`rendered-${activeClip.id}`}
+                            key={`rendered-${activeClip.id}-${videoReloadNonce}`}
                             ref={renderedVideoRef}
                             src={activeClip.preview_url}
                             crossOrigin="anonymous"
@@ -4186,7 +4278,13 @@ export default function ProjectStudioPage() {
                             onStalled={() => setIsBuffering(true)}
                             onSeeking={() => setIsBuffering(true)}
                             onSeeked={() => setIsBuffering(false)}
-                            onCanPlay={() => setIsBuffering(false)}
+                            onCanPlay={() => {
+                              videoRetryCountRef.current = 0;
+                              setVideoRetryAttempt(0);
+                              setVideoError(false);
+                              setIsBuffering(false);
+                            }}
+                            onError={() => handleVideoLoadError("rendered")}
                             onLoadedMetadata={(e) => {
                               const v = e.currentTarget;
                               setRenderedDuration(v.duration || 0);
@@ -4230,7 +4328,11 @@ export default function ProjectStudioPage() {
                           <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-black/35 backdrop-blur-[1px]">
                             <div className="flex items-center gap-2 rounded-full border border-white/20 bg-black/75 px-3.5 py-2 text-xs font-medium text-white shadow-lg">
                               <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/30 border-t-[#f2503f]" />
-                              <span>Loading video...</span>
+                              <span>
+                                {videoRetryAttempt > 0
+                                  ? `Retrying video (${videoRetryAttempt}/3)...`
+                                  : "Loading video..."}
+                              </span>
                             </div>
                           </div>
                         )}
