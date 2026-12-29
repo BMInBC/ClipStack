@@ -13,6 +13,7 @@ import {
 import { useAuth } from "@/components/AuthProvider";
 import { FounderMessageModal } from "@/components/FounderMessageModal";
 import { HeroPipelineStage } from "@/components/HeroPipelineStage";
+import { LogoMark } from "@/components/LogoMark";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { formatBytes } from "@/lib/format";
 import { setPendingUploadFile } from "@/lib/pending-upload";
@@ -209,9 +210,11 @@ export function LandingPageClient() {
     <div id="top">
       {/* NAV */}
       <header className="lp-nav">
-        <a className="lp-logo" href="#top">
-          ClipStack<span>.</span>
-        </a>
+        <LogoMark
+          href="#top"
+          heightClass="h-[22px] sm:h-[26px]"
+          className="lp-logo"
+        />
         <nav className="lp-nav__links">
           <a href="#gallery">Examples</a>
           <a href="#how-it-works">How it works</a>
@@ -1379,9 +1382,12 @@ export function LandingPageClient() {
       <footer className="lp-footer">
         <div className="lp-footer__inner">
           <div className="lp-footer__brand">
-            <a className="lp-logo lp-logo--footer" href="#top">
-              ClipStack<span>.</span>
-            </a>
+            <LogoMark
+              href="#top"
+              variant="dark"
+              heightClass="h-[26px] sm:h-[30px]"
+              className="lp-logo lp-logo--footer"
+            />
             <p className="lp-footer__tagline">
               Turn long videos into clips ready to post.
             </p>

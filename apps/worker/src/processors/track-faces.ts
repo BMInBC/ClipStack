@@ -40,7 +40,7 @@ export async function processTrackFacesJob(
     const proxyPath = path.join(workDir, "proxy.mp4");
     await downloadObjectToFile(proxyKey, proxyPath);
 
-    const fps = durationSec <= 300 ? 1 : durationSec <= 1200 ? 0.5 : 0.25;
+    const fps = durationSec <= 300 ? 2 : durationSec <= 1200 ? 1 : 0.5;
     const faceTrack: CropKeyframe[] = await trackSpeakerInVideo({
       videoPath: proxyPath,
       sourceWidth: width,

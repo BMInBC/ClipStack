@@ -260,7 +260,9 @@ export function interpolateTrackX(
     const b = keyframes[i + 1]!;
     if (t >= a.t && t <= b.t) {
       const span = b.t - a.t;
-      if (span <= 1e-4) return clamp01(b.x);
+      if (span < 0.005 || Math.abs(b.x - a.x) < 0.004) {
+        return t >= b.t ? clamp01(b.x) : clamp01(a.x);
+      }
       const frac = (t - a.t) / span;
       return clamp01(a.x + (b.x - a.x) * frac);
     }

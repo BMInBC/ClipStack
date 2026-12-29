@@ -15,6 +15,7 @@ import {
   type ClipEditData,
   type ClipSegment,
   type ClipStatus,
+  computeClipExportSignature,
   computeRestorePauseBounds,
   computeSentenceExpansionBounds,
   type CropKeyframe,
@@ -135,6 +136,7 @@ interface ClipItem {
   packaging_locked?: boolean;
   status: ClipStatus;
   error_message?: string | null;
+  export_signature?: string | null;
   output_url: string | null;
   preview_url: string | null;
   srt_url: string | null;
@@ -474,6 +476,7 @@ export default function ProjectStudioPage() {
   >({});
   const [renderStuckClock, setRenderStuckClock] = useState(() => Date.now());
   const [savingClipId, setSavingClipId] = useState<string | null>(null);
+  const [openClipMenuId, setOpenClipMenuId] = useState<string | null>(null);
   const [splitScreenPlanStatus, setSplitScreenPlanStatus] = useState<
     Record<string, "computing" | "ready" | "failed">
   >({});
@@ -1808,6 +1811,20 @@ export default function ProjectStudioPage() {
     clipsRef.current = clips;
   }, [clips]);
 
+  useEffect(() => {
+    if (!openClipMenuId) return;
+    const onDocClick = () => setOpenClipMenuId(null);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpenClipMenuId(null);
+    };
+    window.addEventListener("click", onDocClick);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("click", onDocClick);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openClipMenuId]);
+
   const patchClip = async (clipId: string, patch: ClipPatch) => {
     const snapshot = clipsRef.current.find((c) => c.id === clipId);
     const version = (patchVersionsRef.current[clipId] ?? 0) + 1;
@@ -2788,31 +2805,39 @@ export default function ProjectStudioPage() {
   const isMovingTrack = activeClip?.edit_data?.reframe?.moving_subject_track === true;
   const isAutoTrack =
     isMovingTrack || activeClip?.crop_config?.autoTrack === true;
-  const effectiveXOffsetRatio =
-    isAutoTrack &&
-    project?.face_track &&
-    project.face_track.length > 0
-      ? interpolateTrackX(project.face_track, currentTime, xOffsetRatio)
-      : xOffsetRatio;
-  const sourceAspect =
-    project?.width && project?.height ? project.width / project.height : 16 / 9;
-  const targetAspectNumeric =
-    activeAspect === "1:1" ? 1 : activeAspect === "16:9" ? 16 / 9 : 9 / 16;
-  const containerAspect = 16 / 9;
-  const renderedVideoWidthPct =
-    sourceAspect < containerAspect ? (sourceAspect / containerAspect) * 100 : 100;
-  const renderedVideoLeftPct = (100 - renderedVideoWidthPct) / 2;
-  const cropWidthInsideVideoPct = Math.min(
-    100,
-    Math.max(20, (targetAspectNumeric / sourceAspect) * 100),
-  );
-  const cropLeftInsideVideoPct =
-    (100 - cropWidthInsideVideoPct) * effectiveXOffsetRatio;
-  const cropOverlayLeftPct =
-    renderedVideoLeftPct + (renderedVideoWidthPct * cropLeftInsideVideoPct) / 100;
-  const cropOverlayWidthPct =
-    (renderedVideoWidthPct * cropWidthInsideVideoPct) / 100;
-
+  const activeExportKeyframes = activeClip?.edit_data?.reframe?.keyframes;
+  const activeClipMatchesExport = useMemo(() => {
+    if (!activeClip?.export_signature || !activeExportKeyframes?.length) {
+      return false;
+    }
+    const sig = computeClipExportSignature({
+      segments: activeSegments,
+      layout_mode: activeClip.layout_mode,
+      aspect: activeAspect,
+      resolution:
+        activeClip.edit_data?.output?.resolution ??
+        effectivePlanConfig.maxExportResolution,
+      crop: activeAspectCrop ?? { x: xOffsetRatio, y: 0.5 },
+      auto_track:
+        activeClip.edit_data?.reframe?.auto_track ??
+        activeClip.crop_config?.autoTrack ??
+        true,
+      moving_subject_track: isMovingTrack,
+      style_id:
+        activeClip.edit_data?.captions?.style_id ?? activeClip.caption_preset,
+      transitions: activeClip.edit_data?.transitions,
+    });
+    return sig === activeClip.export_signature;
+  }, [
+    activeClip,
+    activeSegments,
+    activeAspect,
+    activeAspectCrop,
+    effectivePlanConfig.maxExportResolution,
+    xOffsetRatio,
+    isMovingTrack,
+    activeExportKeyframes,
+  ]);
   const activeCutIndex = useMemo(() => {
     if (activeSegments.length === 0) return 0;
     if (clipBoundedMode) {
@@ -2831,6 +2856,51 @@ export default function ProjectStudioPage() {
     }
     return nearestPastIdx !== -1 ? nearestPastIdx : 0;
   }, [activeSegments, clipBoundedMode, trackedCutIndex, currentTime]);
+
+  const activeClipElapsedSec = useMemo(() => {
+    if (!activeSegments.length) return Math.max(0, currentTime);
+    const safeIdx = Math.min(Math.max(0, activeCutIndex), activeSegments.length - 1);
+    let elapsed = 0;
+    for (let i = 0; i < safeIdx; i++) {
+      elapsed += Math.max(0, activeSegments[i]!.end_sec - activeSegments[i]!.start_sec);
+    }
+    const seg = activeSegments[safeIdx]!;
+    return (
+      elapsed +
+      Math.max(0, Math.min(seg.end_sec - seg.start_sec, currentTime - seg.start_sec))
+    );
+  }, [activeSegments, activeCutIndex, currentTime]);
+  const effectiveXOffsetRatio =
+    isAutoTrack &&
+    activeClipMatchesExport &&
+    activeExportKeyframes &&
+    activeExportKeyframes.length > 0
+      ? interpolateTrackX(
+          activeExportKeyframes.map((k) => ({ t: k.t_ms / 1000, x: k.x })),
+          activeClipElapsedSec,
+          xOffsetRatio,
+        )
+      : isAutoTrack && project?.face_track && project.face_track.length > 0
+        ? interpolateTrackX(project.face_track, currentTime, xOffsetRatio)
+        : xOffsetRatio;
+  const sourceAspect =
+    project?.width && project?.height ? project.width / project.height : 16 / 9;
+  const targetAspectNumeric =
+    activeAspect === "1:1" ? 1 : activeAspect === "16:9" ? 16 / 9 : 9 / 16;
+  const containerAspect = 16 / 9;
+  const renderedVideoWidthPct =
+    sourceAspect < containerAspect ? (sourceAspect / containerAspect) * 100 : 100;
+  const renderedVideoLeftPct = (100 - renderedVideoWidthPct) / 2;
+  const cropWidthInsideVideoPct = Math.min(
+    100,
+    Math.max(20, (targetAspectNumeric / sourceAspect) * 100),
+  );
+  const cropLeftInsideVideoPct =
+    (100 - cropWidthInsideVideoPct) * effectiveXOffsetRatio;
+  const cropOverlayLeftPct =
+    renderedVideoLeftPct + (renderedVideoWidthPct * cropLeftInsideVideoPct) / 100;
+  const cropOverlayWidthPct =
+    (renderedVideoWidthPct * cropWidthInsideVideoPct) / 100;
 
   const timingInspection = useMemo(
     () => inspectTranscriptTiming(words, transcriptGranularity),
@@ -5378,7 +5448,6 @@ export default function ProjectStudioPage() {
                             ) : (
                               filteredClips.map((clip, clipIdx) => {
                           const isSelected = activeClip?.id === clip.id;
-                          const isActivePlaying = isSelected && isPlaying;
                           const progress = renderProgress[clip.id] ?? 0;
                           const clipAspect: AspectRatio =
                             clip.edit_data?.output?.aspect ?? "9:16";
@@ -6566,7 +6635,7 @@ export default function ProjectStudioPage() {
                                     <p className="mt-0.5">
                                       {clipActionError[clip.id] ||
                                         clip.error_message ||
-                                        "Export stopped before finishing. Click Export Clip to try again."}
+                                        "Export stopped before finishing. Click Retry to try again."}
                                     </p>
                                   </div>
                                 )}
@@ -6611,96 +6680,167 @@ export default function ProjectStudioPage() {
                                   </div>
                                 )}
 
-                                <div className="flex flex-wrap items-center gap-2 pt-1">
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      isActivePlaying
-                                        ? handleTogglePlayClip()
-                                        : handlePreviewClip(clip, "proxy")
-                                    }
-                                    className={`font-geist inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-semibold transition ${
-                                      isActivePlaying
-                                        ? "border-[#f2503f] bg-[#ececea] text-[#111111]"
-                                        : "border-[#deded9] bg-white text-[#111111] hover:border-[#f2503f] hover:text-[#111111]"
-                                    }`}
-                                  >
-                                    <Icon
-                                      icon={
-                                        isActivePlaying
-                                          ? "solar:pause-bold"
-                                          : "solar:play-bold"
-                                      }
-                                      className="h-3.5 w-3.5"
-                                    />
-                                    {isActivePlaying ? "Playing" : "Preview"}
-                                  </button>
+                                {clip.status !== "queued" &&
+                                  clip.status !== "rendering" &&
+                                  (() => {
+                                    const hasExportedFile = Boolean(clip.output_url);
+                                    const currentExportSig = computeClipExportSignature({
+                                      segments: clipSegs,
+                                      layout_mode: clip.layout_mode,
+                                      aspect: clipAspect,
+                                      resolution: clipResolution,
+                                      crop:
+                                        clip.edit_data?.reframe?.crops?.[clipAspect] ?? {
+                                          x: clipCropRatio,
+                                          y: 0.5,
+                                        },
+                                      auto_track:
+                                        clip.edit_data?.reframe?.auto_track ??
+                                        clip.crop_config?.autoTrack ??
+                                        true,
+                                      moving_subject_track: clipMovingTrack,
+                                      style_id: clipStyleId,
+                                      transitions: clip.edit_data?.transitions,
+                                    });
+                                    const editedSinceExport =
+                                      hasExportedFile &&
+                                      Boolean(clip.export_signature) &&
+                                      clip.export_signature !== currentExportSig;
+                                    const isFailed = clip.status === "failed";
+                                    const isExportedUnchanged =
+                                      clip.status === "completed" &&
+                                      hasExportedFile &&
+                                      !editedSinceExport;
+                                    const isExportedEdited =
+                                      clip.status === "completed" &&
+                                      hasExportedFile &&
+                                      editedSinceExport;
 
-                                  {clip.status === "completed" &&
-                                    clip.preview_url && (
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          handlePreviewClip(clip, "rendered")
-                                        }
-                                        className="font-geist inline-flex items-center gap-1.5 rounded-full border border-[#e3d5d2] bg-[#ececea] px-3.5 py-1.5 text-xs font-semibold text-[#111111] hover:bg-[#e3e3e1]"
-                                      >
-                                        <Icon
-                                          icon="solar:videocamera-record-linear"
-                                          className="h-3.5 w-3.5"
-                                        />
-                                        Watch Export
-                                      </button>
-                                    )}
+                                    const hasMenuItems =
+                                      Boolean(clip.preview_url) ||
+                                      Boolean(clip.srt_url) ||
+                                      ((isExportedEdited || isFailed) &&
+                                        Boolean(clip.output_url));
+                                    const menuOpen = openClipMenuId === clip.id;
 
-                                  <button
-                                    type="button"
-                                    disabled={
-                                      clip.status === "queued" ||
-                                      clip.status === "rendering"
-                                    }
-                                    onClick={() =>
-                                      void handleTriggerRender(clip.id, {
-                                        resolution: clipResolution,
-                                        aspectRatio: clipAspect,
-                                      })
-                                    }
-                                    className="font-geist btn-sea inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold disabled:opacity-50"
-                                  >
-                                    <Icon
-                                      icon="solar:export-linear"
-                                      className="h-3.5 w-3.5"
-                                    />
-                                    {clip.status === "completed"
-                                      ? "Re-Export Clip"
-                                      : "Export Clip"}
-                                  </button>
+                                    return (
+                                      <div className="flex items-center gap-2 pt-1">
+                                        {isExportedUnchanged && clip.output_url ? (
+                                          <a
+                                            href={clip.output_url}
+                                            download
+                                            className="font-geist btn-sea inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold"
+                                          >
+                                            <Icon
+                                              icon="solar:download-minimalistic-linear"
+                                              className="h-3.5 w-3.5"
+                                            />
+                                            Download MP4
+                                          </a>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              void handleTriggerRender(clip.id, {
+                                                resolution: clipResolution,
+                                                aspectRatio: clipAspect,
+                                              })
+                                            }
+                                            className="font-geist btn-sea inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold"
+                                          >
+                                            <Icon
+                                              icon={
+                                                isFailed
+                                                  ? "solar:restart-linear"
+                                                  : "solar:export-linear"
+                                              }
+                                              className="h-3.5 w-3.5"
+                                            />
+                                            {isFailed
+                                              ? "Retry"
+                                              : isExportedEdited
+                                                ? "Re-export"
+                                                : "Export Clip"}
+                                          </button>
+                                        )}
 
-                                  {clip.status === "completed" &&
-                                    clip.output_url && (
-                                      <a
-                                        href={clip.output_url}
-                                        download
-                                        className="font-geist inline-flex items-center gap-1 rounded-full border border-[#e3d5d2] bg-[#ececea] px-3.5 py-1.5 text-xs font-semibold text-[#111111] hover:bg-[#e3e3e1]"
-                                      >
-                                        <Icon
-                                          icon="solar:download-minimalistic-linear"
-                                          className="h-3.5 w-3.5"
-                                        />
-                                        Download MP4
-                                      </a>
-                                    )}
+                                        {hasMenuItems && (
+                                          <div className="relative">
+                                            <button
+                                              type="button"
+                                              aria-label="More export options"
+                                              aria-expanded={menuOpen}
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                setOpenClipMenuId((prev) =>
+                                                  prev === clip.id ? null : clip.id,
+                                                );
+                                              }}
+                                              className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#deded9] bg-white text-[#111111] transition hover:border-[#f2503f] hover:bg-[#ececea]"
+                                            >
+                                              <Icon
+                                                icon="solar:menu-dots-bold"
+                                                className="h-4 w-4"
+                                              />
+                                            </button>
 
-                                  {clip.status === "completed" && clip.srt_url && (
-                                    <a
-                                      href={clip.srt_url}
-                                      download
-                                      className="font-geist inline-flex items-center gap-1 rounded-full border border-[#deded9] bg-white px-3 py-1.5 text-xs font-medium text-[#6f6f6d] hover:bg-[#ececea]"
-                                    >
-                                      Download SRT
-                                    </a>
-                                  )}
-                                </div>
+                                            {menuOpen && (
+                                              <div
+                                                onClick={(e) => e.stopPropagation()}
+                                                className="absolute bottom-full right-0 z-20 mb-1.5 min-w-[168px] overflow-hidden rounded-xl border border-[#deded9] bg-white py-1 shadow-lg"
+                                              >
+                                                {(isExportedEdited || isFailed) &&
+                                                  clip.output_url && (
+                                                    <a
+                                                      href={clip.output_url}
+                                                      download
+                                                      onClick={() => setOpenClipMenuId(null)}
+                                                      className="flex items-center gap-2 px-3 py-2 text-xs font-medium text-[#111111] hover:bg-[#f5f5f3]"
+                                                    >
+                                                      <Icon
+                                                        icon="solar:download-minimalistic-linear"
+                                                        className="h-3.5 w-3.5 text-[#6f6f6d]"
+                                                      />
+                                                      Download previous MP4
+                                                    </a>
+                                                  )}
+                                                {clip.preview_url && (
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                      setOpenClipMenuId(null);
+                                                      handlePreviewClip(clip, "rendered");
+                                                    }}
+                                                    className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-[#111111] hover:bg-[#f5f5f3]"
+                                                  >
+                                                    <Icon
+                                                      icon="solar:videocamera-record-linear"
+                                                      className="h-3.5 w-3.5 text-[#6f6f6d]"
+                                                    />
+                                                    Watch Export
+                                                  </button>
+                                                )}
+                                                {clip.srt_url && (
+                                                  <a
+                                                    href={clip.srt_url}
+                                                    download
+                                                    onClick={() => setOpenClipMenuId(null)}
+                                                    className="flex items-center gap-2 px-3 py-2 text-xs font-medium text-[#111111] hover:bg-[#f5f5f3]"
+                                                  >
+                                                    <Icon
+                                                      icon="solar:document-text-linear"
+                                                      className="h-3.5 w-3.5 text-[#6f6f6d]"
+                                                    />
+                                                    Download SRT
+                                                  </a>
+                                                )}
+                                              </div>
+                                            )}
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  })()}
                               </div>
                             </div>
                           );

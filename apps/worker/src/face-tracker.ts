@@ -11,6 +11,9 @@ import {
   getSplitScreenSegmentsKey,
   planSplitScreenShots,
   type ReframeKeyframe,
+  solveOfflineAxisTrack,
+  solveOfflineSpeakerTrack,
+  type SpeakerTrackingFrame,
   type SplitScreenFaceNorm,
   type SplitScreenPlan,
   type SplitScreenSample,
@@ -492,17 +495,9 @@ async function trackRange(options: {
   } = options;
 
   let prevRgb: Uint8Array | null = null;
-  let faceMemory: TrackedFaceMemory[] = [];
-  let activeSpeakerCx = 0.5;
-  let activeSpeakerHoldSec = 0;
-  let lastFaceCenterX = 0.5;
-  let missingFaceSec = 0;
-  let smoothedRatio: number | null = null;
+  const recentDiffs: number[] = [];
   const dt = 1 / Math.max(0.1, fps);
-  const cropAlpha = 1 - Math.exp(-dt / 0.12);
-  const missingAlpha = 1 - Math.exp(-dt / 0.25);
-  const energyPriorWeight = Math.exp(-dt / 0.15);
-  const rawTrack: CropKeyframe[] = [];
+  const rawFrames: SpeakerTrackingFrame[] = [];
 
   await streamRawRgbFrames(
     videoPath,
@@ -512,107 +507,48 @@ async function trackRange(options: {
       const localTime = Number((offsetSec + frameIdx * dt).toFixed(3));
       const faces = await detectFacesInFrame(session, rgbFrame);
 
-      if (faces.length === 0) {
-        missingFaceSec += dt;
-        activeSpeakerHoldSec += dt;
-        const targetCenter =
-          missingFaceSec > 3.0 ? 0.5 : lastFaceCenterX;
-        const targetRatio = faceCenterToCropRatio(
-          targetCenter,
-          sourceAspect,
-          targetAspect,
-        );
-        smoothedRatio =
-          smoothedRatio === null
-            ? targetRatio
-            : smoothedRatio + (targetRatio - smoothedRatio) * missingAlpha;
-        rawTrack.push({
-          t: localTime,
-          x: Number(clamp01(smoothedRatio).toFixed(4)),
-        });
-        prevRgb = rgbFrame;
-        return;
-      }
+      const diff = computeFrameSceneDiff(prevRgb, rgbFrame);
+      const baseline =
+        recentDiffs.length > 0
+          ? recentDiffs.reduce((a, b) => a + b, 0) / recentDiffs.length
+          : diff;
+      const isSceneCut =
+        prevRgb !== null &&
+        diff >= 26 &&
+        (recentDiffs.length < 2 || diff > baseline * 2.4 + 8);
 
-      missingFaceSec = 0;
-      const maxArea = Math.max(...faces.map((f) => f.area), 1e-4);
-
-      const nextMemory: TrackedFaceMemory[] = [];
-      const scoredFaces = faces.map((face) => {
-        const currMotion = computeMouthMotionEnergy(prevRgb, rgbFrame, face);
-        const prior = faceMemory.find((m) => Math.abs(m.cx - face.cx) < 0.14);
-        const smoothedEnergy = prior
-          ? (1 - energyPriorWeight) * currMotion +
-            energyPriorWeight * prior.energy
-          : currMotion;
-
-        nextMemory.push({ cx: face.cx, energy: smoothedEnergy });
-        const relArea = face.area / maxArea;
-        const score = (smoothedEnergy + 1.5) * (0.55 + 0.45 * relArea);
-        return { face, score };
-      });
-      faceMemory = nextMemory;
-
-      let chosenFace = scoredFaces[0]!.face;
-      if (scoredFaces.length > 1) {
-        scoredFaces.sort((a, b) => b.score - a.score);
-        const top = scoredFaces[0]!;
-        const currentMatch = scoredFaces.find(
-          (s) => Math.abs(s.face.cx - activeSpeakerCx) < 0.16,
-        );
-
-        if (!currentMatch) {
-          chosenFace = top.face;
-          activeSpeakerCx = top.face.cx;
-          activeSpeakerHoldSec = 0;
-        } else if (
-          top.face !== currentMatch.face &&
-          top.score >= currentMatch.score * 1.35 &&
-          activeSpeakerHoldSec >= 0.5
-        ) {
-          chosenFace = top.face;
-          activeSpeakerCx = top.face.cx;
-          activeSpeakerHoldSec = 0;
-        } else {
-          chosenFace = currentMatch.face;
-          activeSpeakerCx = currentMatch.face.cx;
-          activeSpeakerHoldSec += dt;
-        }
-      } else {
-        activeSpeakerCx = chosenFace.cx;
-        activeSpeakerHoldSec += dt;
-      }
-
-      lastFaceCenterX = chosenFace.cx;
-      const targetRatio = faceCenterToCropRatio(
-        chosenFace.cx,
-        sourceAspect,
-        targetAspect,
-      );
-
-      if (smoothedRatio === null) {
-        smoothedRatio = targetRatio;
-      } else {
-        const delta = targetRatio - smoothedRatio;
-        if (Math.abs(delta) < 0.015) {
-          // Deadband to ignore micro-jitter
-        } else if (Math.abs(delta) >= 0.18) {
-          // Crisp snap for speaker cut / camera switch
-          smoothedRatio = targetRatio;
-        } else {
-          smoothedRatio += delta * cropAlpha;
-        }
-      }
-
-      rawTrack.push({
+      rawFrames.push({
         t: localTime,
-        x: Number(clamp01(smoothedRatio).toFixed(4)),
+        faces: faces.map((face) => ({
+          cx: face.cx,
+          cy: clamp01((face.y1 + face.y2) / 2),
+          area: face.area,
+          prob: face.prob,
+          mouthMotion: isSceneCut
+            ? 0
+            : computeMouthMotionEnergy(prevRgb, rgbFrame, face),
+        })),
+        ...(isSceneCut ? { sceneCut: true } : {}),
       });
+
+      if (prevRgb !== null) {
+        if (isSceneCut) {
+          recentDiffs.length = 0;
+        } else {
+          recentDiffs.push(diff);
+          if (recentDiffs.length > 6) recentDiffs.shift();
+        }
+      }
       prevRgb = rgbFrame;
     },
   );
 
-  return rawTrack;
+  return solveOfflineSpeakerTrack({
+    frames: rawFrames,
+    sourceAspect,
+    targetAspect,
+    dtSec: dt,
+  });
 }
 
 /**
@@ -839,12 +775,16 @@ export async function trackMovingSubjectInVideo(options: {
   };
 
   const trackSegment = async (startSec?: number, durationSec?: number, offsetSec = 0) => {
+    const dt = 1 / Math.max(0.1, fps);
     let prevRgb: Uint8Array | null = null;
-    let smoothedX = 0.5;
-    let smoothedY = 0.5;
-    let initialized = false;
-    const moveAlpha = 1 - Math.exp(-1 / Math.max(0.1, fps) / 0.12);
-    const frames: ReframeKeyframe[] = [];
+    const recentDiffs: number[] = [];
+    let lastX = 0.5;
+    let lastY = 0.5;
+    let activeFaceCx: number | null = null;
+    let activeMissingSec = 0;
+    let challengerCx: number | null = null;
+    let challengerStartSec: number | null = null;
+    const rawSamples: Array<{ t: number; x: number; y: number; hardCut: boolean }> = [];
 
     await streamRawRgbFrames(
       videoPath,
@@ -855,68 +795,126 @@ export async function trackMovingSubjectInVideo(options: {
       async (frameIndex, rgbFrame) => {
         const localTime = Number((offsetSec + frameIndex / fps).toFixed(3));
         const faces = await detectFacesInFrame(session, rgbFrame);
-        const motion = computeMotionCentroid(prevRgb, rgbFrame);
+        const diff = computeFrameSceneDiff(prevRgb, rgbFrame);
+        const baseline =
+          recentDiffs.length > 0
+            ? recentDiffs.reduce((a, b) => a + b, 0) / recentDiffs.length
+            : diff;
+        const isSceneCut =
+          prevRgb !== null &&
+          diff >= 26 &&
+          (recentDiffs.length < 2 || diff > baseline * 2.4 + 8);
+        const motion = isSceneCut ? null : computeMotionCentroid(prevRgb, rgbFrame);
 
-        let targetX = smoothedX;
-        let targetY = smoothedY;
+        let targetX = lastX;
+        let targetY = lastY;
+        let hardCut = isSceneCut;
 
         if (faces.length > 0) {
-          let bestFace = faces[0]!;
-          let bestScore = -1;
-          for (const face of faces) {
-            const mouth = computeMouthMotionEnergy(prevRgb, rgbFrame, face);
-            const score = face.area * 2 + mouth * 0.08 + face.prob;
-            if (score > bestScore) {
-              bestScore = score;
-              bestFace = face;
+          const scored = faces
+            .map((face) => {
+              const mouth = isSceneCut
+                ? 0
+                : computeMouthMotionEnergy(prevRgb, rgbFrame, face);
+              const score = face.area * 2 + mouth * 0.08 + face.prob;
+              return { face, score };
+            })
+            .sort((a, b) => b.score - a.score);
+          const top = scored[0]!;
+          let chosenFace = top.face;
+
+          if (activeFaceCx === null || isSceneCut) {
+            chosenFace = top.face;
+            activeFaceCx = top.face.cx;
+            activeMissingSec = 0;
+            challengerCx = null;
+            challengerStartSec = null;
+          } else {
+            const match = scored.find(
+              (s) => Math.abs(s.face.cx - activeFaceCx!) < 0.16,
+            );
+            if (!match) {
+              activeMissingSec += dt;
+              if (activeMissingSec + 1e-4 >= 0.8) {
+                chosenFace = top.face;
+                activeFaceCx = top.face.cx;
+                activeMissingSec = 0;
+                hardCut = true;
+                challengerCx = null;
+                challengerStartSec = null;
+              } else {
+                rawSamples.push({ t: localTime, x: lastX, y: lastY, hardCut: false });
+                prevRgb = rgbFrame;
+                return;
+              }
+            } else {
+              activeMissingSec = 0;
+              if (
+                top.face !== match.face &&
+                top.score >= match.score * 1.45
+              ) {
+                if (
+                  challengerCx === null ||
+                  Math.abs(challengerCx - top.face.cx) >= 0.16
+                ) {
+                  challengerCx = top.face.cx;
+                  challengerStartSec = localTime;
+                }
+                if (localTime - challengerStartSec! + dt + 1e-4 >= 0.9) {
+                  chosenFace = top.face;
+                  activeFaceCx = top.face.cx;
+                  challengerCx = null;
+                  challengerStartSec = null;
+                  hardCut = true;
+                } else {
+                  chosenFace = match.face;
+                  activeFaceCx = match.face.cx;
+                }
+              } else {
+                challengerCx = null;
+                challengerStartSec = null;
+                chosenFace = match.face;
+                activeFaceCx = match.face.cx;
+              }
             }
           }
-          const faceCy = clamp01((bestFace.y1 + bestFace.y2) / 2);
-          // Blend motion centroid slightly when moving fast
+
+          const faceCy = clamp01((chosenFace.y1 + chosenFace.y2) / 2);
           const subjectX =
-            motion && Math.abs(motion.cx - bestFace.cx) < 0.25
-              ? bestFace.cx * 0.8 + motion.cx * 0.2
-              : bestFace.cx;
+            motion && Math.abs(motion.cx - chosenFace.cx) < 0.25
+              ? chosenFace.cx * 0.8 + motion.cx * 0.2
+              : chosenFace.cx;
           const mapped = cropRatioFromSubject(subjectX, faceCy);
           targetX = mapped.xRatio;
           targetY = mapped.yRatio;
-        } else if (motion) {
+        } else if (motion && activeFaceCx === null) {
+          // Only follow motion saliency when no face has been locked yet
           const mapped = cropRatioFromSubject(motion.cx, motion.cy);
           targetX = mapped.xRatio;
           targetY = mapped.yRatio;
         }
 
-        if (!initialized) {
-          initialized = true;
-          smoothedX = targetX;
-          smoothedY = targetY;
-        } else {
-          const dx = targetX - smoothedX;
-          const dy = targetY - smoothedY;
-          smoothedX =
-            Math.abs(dx) < 0.01
-              ? smoothedX
-              : Math.abs(dx) >= 0.22
-                ? targetX
-                : smoothedX + dx * moveAlpha;
-          smoothedY =
-            Math.abs(dy) < 0.01
-              ? smoothedY
-              : Math.abs(dy) >= 0.22
-                ? targetY
-                : smoothedY + dy * moveAlpha;
-        }
+        lastX = targetX;
+        lastY = targetY;
+        rawSamples.push({ t: localTime, x: targetX, y: targetY, hardCut });
 
-        frames.push({
-          t_ms: Math.round(localTime * 1000),
-          x: Number(clamp01(smoothedX).toFixed(4)),
-          y: Number(clamp01(smoothedY).toFixed(4)),
-        });
+        if (prevRgb !== null) {
+          if (isSceneCut) {
+            recentDiffs.length = 0;
+          } else {
+            recentDiffs.push(diff);
+            if (recentDiffs.length > 6) recentDiffs.shift();
+          }
+        }
         prevRgb = rgbFrame;
       },
     );
 
-    return frames;
+    return solveOfflineAxisTrack({ samples: rawSamples }).map((pt) => ({
+      t_ms: Math.round(pt.t * 1000),
+      x: pt.x,
+      y: pt.y,
+    }));
   };
 
   if (!segments || segments.length === 0 || !rebaseToZero) {

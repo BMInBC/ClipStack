@@ -201,14 +201,30 @@ h4,
 }
 
 .lp-logo {
-  font-size: 22px;
-  font-weight: 600;
-  color: var(--coral);
-  letter-spacing: -0.04em;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  line-height: 0;
 }
 
-.lp-logo span {
-  color: var(--ink);
+/* Official ClipStack SVG logo swap (uses html[data-theme="dark"], height-only sizing) */
+.cs-logo {
+  display: block;
+  width: auto;
+  max-width: none;
+  flex-shrink: 0;
+}
+
+.cs-logo--dark {
+  display: none;
+}
+
+html[data-theme="dark"] .cs-logo--light {
+  display: none;
+}
+
+html[data-theme="dark"] .cs-logo--dark {
+  display: block;
 }
 
 .lp-nav__links {

@@ -36,11 +36,11 @@ export function StudioNav() {
 
   return (
     <header className="sticky top-0 z-40 hairline-b bg-[#ececea]/90 backdrop-blur-xl">
-      <div className="mx-auto flex h-16 max-w-[1600px] items-center justify-between px-4 sm:px-6 lg:px-8">
-        <div className="flex items-center gap-6">
-          <LogoMark href="/dashboard" />
+      <div className="mx-auto flex h-16 max-w-[1600px] items-center justify-between gap-2 px-4 sm:px-6 lg:px-8">
+        <div className="flex min-w-0 items-center gap-3 sm:gap-6">
+          <LogoMark href="/dashboard" heightClass="h-[20px] sm:h-[25px]" />
           <span className="hidden h-5 w-px bg-black/10 sm:inline-block" />
-          <nav className="flex items-center gap-1 rounded-full border border-black/10 bg-white/75 p-1">
+          <nav className="flex min-w-0 items-center gap-1 overflow-x-auto rounded-full border border-black/10 bg-white/75 p-1">
             {navItems.map((item) => {
               const isActive =
                 item.href === "/"

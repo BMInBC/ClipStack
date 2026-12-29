@@ -27,6 +27,14 @@ export const metadata: Metadata = {
   title: "ClipStack — AI Video Clips from Real Context",
   description:
     "Turn uploads and YouTube links into clean-boundary single clips and stitched remixes with speaker tracking, draggable transcript handles, and watermark-free exports up to 4K.",
+  icons: {
+    icon: [
+      { url: "/clipstack-icon.svg", type: "image/svg+xml" },
+      { url: "/icon-192.png", sizes: "192x192", type: "image/png" },
+      { url: "/icon-512.png", sizes: "512x512", type: "image/png" },
+    ],
+    apple: [{ url: "/apple-icon.png", sizes: "180x180", type: "image/png" }],
+  },
 };
 
 const THEME_INIT_SCRIPT = `(function(){try{var t=localStorage.getItem('clipstack-theme');if(t==='dark'){document.documentElement.dataset.theme='dark';document.documentElement.classList.add('dark');}}catch(e){}})();`;

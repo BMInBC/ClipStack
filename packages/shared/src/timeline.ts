@@ -487,3 +487,40 @@ export function buildProjectEditTimeline(input: {
     clips: timelineClips,
   };
 }
+
+/**
+ * Deterministic signature of all render-affecting clip settings.
+ * Stored on render completion so the studio UI can distinguish
+ * "Download MP4" (exported & unchanged) from "Re-export" (edited since export).
+ */
+export function computeClipExportSignature(input: {
+  segments: ClipSegment[];
+  layout_mode: LayoutMode;
+  aspect?: AspectRatio;
+  resolution?: ExportResolution;
+  crop?: NormalizedCropBox | null;
+  auto_track?: boolean;
+  moving_subject_track?: boolean;
+  style_id?: string;
+  transitions?: CutTransitionSetting[];
+}): string {
+  const aspect: AspectRatio = input.aspect ?? "9:16";
+  const segs = input.segments.map((s) => [toMs(s.start_sec), toMs(s.end_sec)]);
+  const cropX = clamp01(input.crop?.x ?? 0.5, 0.5);
+  const cropY = clamp01(input.crop?.y ?? 0.5, 0.5);
+  const transitions = normalizeCutTransitions(input.transitions, segs.length).map(
+    (t) => [t.cut_index, t.mode, t.crossfade_ms ?? 0],
+  );
+  return JSON.stringify({
+    v: 1,
+    s: segs,
+    l: input.layout_mode,
+    a: aspect,
+    r: input.resolution ?? "",
+    c: [cropX, cropY],
+    at: Boolean(input.auto_track),
+    mt: Boolean(input.moving_subject_track),
+    cs: (input.style_id ?? "karaoke_lime").trim(),
+    tr: transitions,
+  });
+}

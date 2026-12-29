@@ -144,7 +144,7 @@ function LoginForm() {
   return (
     <div className="flex min-h-screen flex-col items-center justify-center bg-[#ececea] px-4 py-12 text-[#111111]">
       <div className="mb-8">
-        <LogoMark href="/" />
+        <LogoMark href="/" heightClass="h-8 sm:h-9" />
       </div>
 
       <div className="glass-card w-full max-w-md rounded-[28px] p-8">

@@ -8,6 +8,7 @@ import {
   canUseExportResolution,
   type ClipEditData,
   type ClipSegment,
+  computeClipExportSignature,
   computeSafeSegmentFadeOut,
   type CropConfig,
   type CropKeyframe,
@@ -27,6 +28,7 @@ import {
   normalizeClipEditData,
   normalizeClipSegments,
   rectNormToPixelCrop,
+  type ReframeKeyframe,
   type RenderJobPayload,
   resolveEffectivePlanTier,
   type SplitScreenPlan,
@@ -48,6 +50,7 @@ import {
   buildDynamicCropAxisExpr,
   buildDynamicCropXExpr,
   computeSplitScreenPlanForClip,
+  sampleKeyframesForExpr,
   trackMovingSubjectInVideo,
   trackSpeakerInVideo,
 } from "../face-tracker.js";
@@ -943,6 +946,7 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
 
     let cropXExpr = `(iw-ow)*${xOffsetRatio.toFixed(4)}`;
     let cropYExpr = `(ih-oh)*${yOffsetRatio.toFixed(4)}`;
+    let renderedReframeKeyframes: ReframeKeyframe[] = [];
 
     if (editData.output.layout_mode === "crop_9_16") {
       if (editData.reframe.moving_subject_track) {
@@ -962,6 +966,16 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
             rebaseToZero: true,
           });
           if (movingFrames.length > 0) {
+            const sampledX = sampleKeyframesForExpr(
+              movingFrames.map((f) => ({ t: f.t_ms / 1000, v: f.x, y: f.y })),
+              (k) => k.v,
+              120,
+            );
+            renderedReframeKeyframes = sampledX.map((k) => ({
+              t_ms: Math.round(k.t * 1000),
+              x: k.v,
+              y: k.y,
+            }));
             cropXExpr = buildDynamicCropAxisExpr(
               movingFrames.map((f) => ({ t: f.t_ms / 1000, v: f.x })),
               "x",
@@ -991,6 +1005,15 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
               fps: 4,
               rebaseToZero: true,
             });
+            renderedReframeKeyframes = sampleKeyframesForExpr(
+              keyframes,
+              (k) => k.x,
+              120,
+            ).map((k) => ({
+              t_ms: Math.round(k.t * 1000),
+              x: k.x,
+              y: yOffsetRatio,
+            }));
             cropXExpr = buildDynamicCropXExpr(keyframes, xOffsetRatio);
           } catch (trackErr) {
             console.warn(
@@ -1060,11 +1083,38 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
       uploadFileToS3(srtKey, srtPath, "application/x-subrip"),
     ]);
 
-    await db.collection(COLLECTIONS.clips).doc(clipId).update({
-      status: "completed",
-      error_message: null,
-      output_r2_key: outputKey,
-      srt_r2_key: srtKey,
+    const exportSignature = computeClipExportSignature({
+      segments: rawSegments,
+      layout_mode: editData.output.layout_mode,
+      aspect: aspectRatio,
+      resolution,
+      crop: cropBox,
+      auto_track: editData.reframe.auto_track,
+      moving_subject_track: editData.reframe.moving_subject_track,
+      style_id: editData.captions.style_id || row.caption_preset,
+      transitions: editData.transitions,
+    });
+
+    const clipRef = db.collection(COLLECTIONS.clips).doc(clipId);
+    await db.runTransaction(async (tx) => {
+      const latest = await tx.get(clipRef);
+      const latestData = (latest.exists ? latest.data() : {}) as Record<string, unknown>;
+      const latestEdit = (latestData.edit_data as Partial<ClipEditData> | null) ?? {};
+      const latestReframe = latestEdit.reframe ?? editData.reframe;
+      tx.update(clipRef, {
+        status: "completed",
+        error_message: null,
+        output_r2_key: outputKey,
+        srt_r2_key: srtKey,
+        export_signature: exportSignature,
+        edit_data: {
+          ...latestEdit,
+          reframe: {
+            ...latestReframe,
+            keyframes: renderedReframeKeyframes,
+          },
+        },
+      });
     });
 
     await publishProjectEventBestEffort({

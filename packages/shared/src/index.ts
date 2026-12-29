@@ -19,3 +19,4 @@ export * from "./eta.js";
 export * from "./errors.js";
 export * from "./word-overlaps.js";
 export * from "./split-screen.js";
+export * from "./tracking.js";
