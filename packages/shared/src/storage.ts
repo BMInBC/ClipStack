@@ -362,6 +362,7 @@ function isTransientNetworkError(err: unknown): boolean {
     code === "ETIMEDOUT" ||
     code === "EPIPE" ||
     code === "ECONNABORTED" ||
+    code === "ECONNREFUSED" ||
     code === "EAI_AGAIN" ||
     code === "ENOTFOUND" ||
     code === "TIMEOUTERROR" ||
@@ -371,8 +372,11 @@ function isTransientNetworkError(err: unknown): boolean {
   }
   if (
     msg.includes("ECONNRESET") ||
+    msg.includes("ECONNREFUSED") ||
     msg.includes("SOCKET HANG UP") ||
     msg.includes("ETIMEDOUT") ||
+    msg.includes("EAI_AGAIN") ||
+    msg.includes("ENOTFOUND") ||
     msg.includes("PREMATURE CLOSE") ||
     msg.includes("ABORTED")
   ) {
@@ -384,8 +388,8 @@ function isTransientNetworkError(err: unknown): boolean {
 
 async function withS3Retry<T>(
   operation: () => Promise<T>,
-  retries = 4,
-  baseDelayMs = 1200,
+  retries = 5,
+  baseDelayMs = 1000,
 ): Promise<T> {
   let attempt = 0;
   while (true) {
@@ -396,7 +400,9 @@ async function withS3Retry<T>(
       if (attempt >= retries || !isTransientNetworkError(err)) {
         throw err;
       }
-      const delay = baseDelayMs * attempt;
+      const expDelay = Math.min(15_000, baseDelayMs * 2 ** (attempt - 1));
+      const jitter = Math.floor(Math.random() * Math.min(500, expDelay * 0.25));
+      const delay = expDelay + jitter;
       console.warn(
         `[storage] Transient S3 error (${err instanceof Error ? err.message : String(err)}); retrying attempt ${attempt + 1}/${retries} in ${delay}ms...`,
       );
@@ -736,11 +742,15 @@ export async function deleteObjectFromS3(key: string): Promise<boolean> {
   if (!trimmed) return false;
   const client = getS3Client();
   try {
-    await client.send(
-      new DeleteObjectCommand({
-        Bucket: getS3Bucket(),
-        Key: trimmed,
-      }),
+    await withS3Retry(() =>
+      sendWithTimeout(
+        client,
+        new DeleteObjectCommand({
+          Bucket: getS3Bucket(),
+          Key: trimmed,
+        }),
+        30_000,
+      ),
     );
     return true;
   } catch (err: unknown) {

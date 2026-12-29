@@ -27,6 +27,7 @@ import {
   type ResumableUploadSession,
   runMultipartUpload,
   savePersistedUploadMeta,
+  validateResumeFileMatch,
 } from "@/lib/multipart-upload";
 import { consumePendingUploadFile } from "@/lib/pending-upload";
 
@@ -42,6 +43,13 @@ interface ProjectSummary {
   error_message: string | null;
   progress_percent?: number | null;
   progress_label?: string | null;
+  upload_file_name?: string | null;
+  upload_file_size?: number | null;
+  upload_file_last_modified?: number | null;
+  upload_part_size?: number | null;
+  upload_uploaded_parts?: number | null;
+  upload_total_parts?: number | null;
+  upload_session_expired?: boolean;
   analysis_credits_charged?: number;
   team_id?: string | null;
   created_at: string;
@@ -251,6 +259,14 @@ export default function DashboardPage() {
   const [resumeTargetProjectId, setResumeTargetProjectId] = useState<
     string | null
   >(null);
+  const resumeTargetRef = useRef<{
+    projectId: string;
+    restart: boolean;
+  } | null>(null);
+  const [expiredResumePrompt, setExpiredResumePrompt] = useState<{
+    projectId: string;
+    file: File;
+  } | null>(null);
   const resumeFileInputRef = useRef<HTMLInputElement | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [planSummary, setPlanSummary] = useState<DashboardPlanSummary | null>(null);
@@ -600,6 +616,7 @@ export default function DashboardPage() {
         fileKey,
         fileName: fileToUpload.name,
         fileSize: fileToUpload.size,
+        fileLastModified: fileToUpload.lastModified,
         uploadedParts: Object.keys(snap.completedParts).length,
         totalParts: snap.parts.length,
         percent: Math.min(99, Math.max(0, Math.round(percent))),
@@ -788,16 +805,21 @@ export default function DashboardPage() {
   const handleResumeStoppedProject = async (
     projectId: string,
     file?: File,
+    opts?: { restart?: boolean },
   ) => {
     if (uploading) return;
-    // Fast path: the exact file & session are still in memory
+    const isRestart = opts?.restart === true;
+
+    // Fast path: the exact file & session are still in memory (not restarting)
     if (
       !file &&
+      !isRestart &&
       selectedFile &&
       uploadSession &&
       uploadSession.projectId === projectId
     ) {
       setErrorMsg(null);
+      setExpiredResumePrompt(null);
       setUploading(true);
       try {
         await executeMultipartUpload(selectedFile, {
@@ -819,37 +841,91 @@ export default function DashboardPage() {
       return;
     }
 
-    // After a page refresh: prompt the user to re-select the local video file
+    // If user is restarting an expired session with a file they just picked, reuse it
+    if (
+      !file &&
+      isRestart &&
+      expiredResumePrompt &&
+      expiredResumePrompt.projectId === projectId
+    ) {
+      file = expiredResumePrompt.file;
+    }
+
+    // Open file picker so the user can select the original video file
     if (!file) {
+      resumeTargetRef.current = { projectId, restart: isRestart };
       setResumeTargetProjectId(projectId);
       resumeFileInputRef.current?.click();
       return;
     }
 
+    const proj = projects.find((p) => p.id === projectId);
+    const persisted = persistedUploads[projectId];
+
+    // Verify it is the same file (name, size, lastModified) before resuming
+    if (!isRestart) {
+      const match = validateResumeFileMatch(file, {
+        fileName: proj?.upload_file_name ?? persisted?.fileName ?? null,
+        fileSize: proj?.upload_file_size ?? persisted?.fileSize ?? null,
+        fileLastModified:
+          proj?.upload_file_last_modified ?? persisted?.fileLastModified ?? null,
+      });
+      if (!match.ok) {
+        setErrorMsg(match.reason);
+        setResumeTargetProjectId(null);
+        resumeTargetRef.current = null;
+        return;
+      }
+    }
+
     setErrorMsg(null);
+    setExpiredResumePrompt(null);
     setUploading(true);
     setSelectedFile(file);
     try {
-      const persisted = persistedUploads[projectId];
+      const mimeType = inferMimeType(file);
       const resumeRes = await fetch("/api/uploads/resume", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           projectId,
           uploadId: persisted?.uploadId,
+          filename: file.name,
           sizeBytes: file.size,
-          partSize: persisted?.partSize,
+          lastModified: file.lastModified,
+          mimeType,
+          partSize: proj?.upload_part_size ?? persisted?.partSize ?? undefined,
+          restart: isRestart,
         }),
       });
       const resumeData = (await resumeRes.json()) as {
         error?: string;
+        code?: string;
         projectId?: string;
         uploadId?: string;
         partSize?: number;
         completedParts?: Record<number, string>;
         parts?: Array<{ partNumber: number; url: string }>;
+        percent?: number;
         expiresAt?: string;
       };
+
+      if (resumeRes.status === 410 || resumeData.code === "UPLOAD_SESSION_EXPIRED") {
+        setExpiredResumePrompt({ projectId, file });
+        setProjects((prev) =>
+          prev.map((item) =>
+            item.id === projectId
+              ? { ...item, upload_session_expired: true }
+              : item,
+          ),
+        );
+        setErrorMsg(
+          resumeData.error ||
+            "The previous upload session has expired in storage. Start a fresh upload to continue.",
+        );
+        return;
+      }
+
       if (
         !resumeRes.ok ||
         !resumeData.projectId ||
@@ -874,7 +950,9 @@ export default function DashboardPage() {
           : Date.now() + 6 * 3600 * 1000,
         completedParts: resumeData.completedParts ?? {},
         failedPartNumbers: [],
-        highestPercent: persisted?.percent ?? 0,
+        highestPercent: isRestart
+          ? 0
+          : Math.max(resumeData.percent ?? 0, persisted?.percent ?? 0),
       };
       await executeMultipartUpload(file, resumedSession);
     } catch (err) {
@@ -887,6 +965,7 @@ export default function DashboardPage() {
     } finally {
       setUploading(false);
       setResumeTargetProjectId(null);
+      resumeTargetRef.current = null;
     }
   };
 
@@ -933,6 +1012,7 @@ export default function DashboardPage() {
             filename: selectedFile.name,
             mimeType,
             sizeBytes: selectedFile.size,
+            lastModified: selectedFile.lastModified,
             title: title.trim() || undefined,
             lens,
             customPrompt: lens === "custom_prompt" ? customPrompt : undefined,
@@ -1086,13 +1166,20 @@ export default function DashboardPage() {
         <input
         ref={resumeFileInputRef}
         type="file"
-        accept="video/*"
+        accept="video/mp4,video/quicktime,video/x-matroska,video/webm,.mp4,.mov,.mkv,.webm"
         className="hidden"
         onChange={(e) => {
           const picked = e.target.files?.[0];
           e.target.value = "";
-          if (picked && resumeTargetProjectId) {
-            void handleResumeStoppedProject(resumeTargetProjectId, picked);
+          const target = resumeTargetRef.current;
+          const targetId = target?.projectId ?? resumeTargetProjectId;
+          if (picked && targetId) {
+            void handleResumeStoppedProject(targetId, picked, {
+              restart: target?.restart === true,
+            });
+          } else {
+            setResumeTargetProjectId(null);
+            resumeTargetRef.current = null;
           }
         }}
       />
@@ -1445,7 +1532,21 @@ export default function DashboardPage() {
                     />
                     <span>{errorMsg}</span>
                   </div>
-                  {hasResumableSession && !uploading && (
+                  {expiredResumePrompt && !uploading ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleResumeStoppedProject(
+                          expiredResumePrompt.projectId,
+                          expiredResumePrompt.file,
+                          { restart: true },
+                        )
+                      }
+                      className="shrink-0 rounded-full bg-[#111111] px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-[#222222]"
+                    >
+                      Restart upload
+                    </button>
+                  ) : hasResumableSession && !uploading ? (
                     <button
                       type="button"
                       onClick={handleStartUpload}
@@ -1453,7 +1554,7 @@ export default function DashboardPage() {
                     >
                       Retry
                     </button>
-                  )}
+                  ) : null}
                 </div>
               )}
 
@@ -1776,14 +1877,31 @@ export default function DashboardPage() {
 
                             if (isUploadStopped) {
                               const persisted = persistedUploads[proj.id];
-                              const stopReason =
-                                persisted?.lastErrorReason ||
-                                proj.error_message ||
-                                (pct !== null
-                                  ? `Stopped at ${pct}% — connection interrupted`
-                                  : "Connection interrupted before upload finished");
+                              const isExpired =
+                                Boolean(proj.upload_session_expired) ||
+                                expiredResumePrompt?.projectId === proj.id;
+                              const savedParts =
+                                typeof proj.upload_uploaded_parts === "number"
+                                  ? proj.upload_uploaded_parts
+                                  : persisted?.uploadedParts ?? null;
+                              const totalParts =
+                                typeof proj.upload_total_parts === "number"
+                                  ? proj.upload_total_parts
+                                  : persisted?.totalParts ?? null;
+                              const expectedFileName =
+                                proj.upload_file_name ?? persisted?.fileName ?? null;
+                              const stopReason = isExpired
+                                ? "Upload session expired in storage — restart to upload from the beginning"
+                                : persisted?.lastErrorReason ||
+                                  proj.error_message ||
+                                  (pct !== null && pct > 0
+                                    ? savedParts !== null && totalParts
+                                      ? `Stopped at ${pct}% (${savedParts}/${totalParts} chunks saved)`
+                                      : `Stopped at ${pct}% — connection interrupted`
+                                    : "Connection interrupted before upload finished");
                               const hasInMemoryFile = Boolean(
-                                selectedFile &&
+                                !isExpired &&
+                                  selectedFile &&
                                   uploadSession?.projectId === proj.id,
                               );
                               return (
@@ -1791,29 +1909,44 @@ export default function DashboardPage() {
                                   <div className="flex flex-wrap items-center gap-2">
                                     <span className="font-mono-tech inline-flex items-center gap-1.5 rounded-full border border-amber-300/70 bg-amber-50 px-2.5 py-0.5 text-[10px] font-bold uppercase text-amber-800">
                                       <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-                                      Upload stopped
+                                      {isExpired
+                                        ? "Session expired"
+                                        : pct !== null && pct > 0
+                                          ? `Stopped ${pct}%`
+                                          : "Upload stopped"}
                                     </span>
                                     <button
                                       type="button"
                                       disabled={uploading}
                                       title={
-                                        hasInMemoryFile
-                                          ? "Resume uploading remaining chunks"
-                                          : persisted?.fileName
-                                            ? `Select "${persisted.fileName}" to resume from ${persisted.uploadedParts}/${persisted.totalParts} saved chunks`
-                                            : "Select the original video file to resume from the last completed chunk"
+                                        isExpired
+                                          ? "Previous upload session expired — click to restart upload from the beginning"
+                                          : hasInMemoryFile
+                                            ? "Resume uploading remaining chunks"
+                                            : expectedFileName
+                                              ? `Select "${expectedFileName}" to resume from saved chunks`
+                                              : "Select the original video file to resume from the last completed chunk"
                                       }
                                       onClick={(e) => {
+                                        e.preventDefault();
                                         e.stopPropagation();
-                                        void handleResumeStoppedProject(proj.id);
+                                        void handleResumeStoppedProject(
+                                          proj.id,
+                                          undefined,
+                                          { restart: isExpired },
+                                        );
                                       }}
-                                      className="inline-flex items-center gap-1 rounded-full bg-[#111111] px-2.5 py-0.5 text-[10px] font-semibold text-white transition hover:bg-[#222222] disabled:opacity-50"
+                                      className="relative z-10 inline-flex items-center gap-1 rounded-full bg-[#111111] px-2.5 py-0.5 text-[10px] font-semibold text-white transition hover:bg-[#222222] disabled:opacity-50"
                                     >
                                       <Icon
-                                        icon="solar:play-linear"
+                                        icon={
+                                          isExpired
+                                            ? "solar:restart-linear"
+                                            : "solar:play-linear"
+                                        }
                                         className="h-3 w-3"
                                       />
-                                      Resume
+                                      {isExpired ? "Restart upload" : "Resume"}
                                     </button>
                                   </div>
                                   <p

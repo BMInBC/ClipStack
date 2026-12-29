@@ -8,6 +8,7 @@ import {
   type ClipSegment,
   DEFAULT_BRAND_KIT,
   evaluateDailyExportCap,
+  formatUserFriendlyError,
   getPlanConfig,
   hasPlanFeature,
   type LayoutMode,
@@ -275,11 +276,18 @@ export async function POST(
     } catch (queueErr) {
       const errMsg =
         queueErr instanceof Error ? queueErr.message : "Failed to queue render";
+      console.error(
+        `[POST /api/clips/${row.clip_id}/render] Failed to queue render:`,
+        queueErr instanceof Error ? queueErr.stack || queueErr.message : queueErr,
+      );
+      const userMsg = formatUserFriendlyError(errMsg, {
+        context: "export",
+      }).slice(0, 500);
       await Promise.all([
         db
           .collection(COLLECTIONS.clips)
           .doc(row.clip_id)
-          .update({ status: "failed", error_message: errMsg.slice(0, 500) })
+          .update({ status: "failed", error_message: userMsg })
           .catch(() => {}),
         db
           .collection(COLLECTIONS.exportEvents)
@@ -287,7 +295,7 @@ export async function POST(
           .delete()
           .catch(() => {}),
       ]);
-      throw queueErr;
+      return NextResponse.json({ error: userMsg }, { status: 503 });
     }
 
     return NextResponse.json({

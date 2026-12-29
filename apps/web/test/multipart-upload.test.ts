@@ -6,6 +6,7 @@ import {
   type ResumableUploadSession,
   runMultipartUpload,
   uploadPartXhr,
+  validateResumeFileMatch,
 } from "../src/lib/multipart-upload.js";
 
 function make93MbSession(): {
@@ -360,5 +361,88 @@ describe("Resumable Multipart Upload", () => {
     );
     assert.equal(secondRun.session.completedParts[1], '"etag-r1-1"');
     assert.equal(secondRun.session.completedParts[12], '"etag-r2-12"');
+  });
+
+  it("verifies file identity (name, size, lastModified) before resuming an upload", () => {
+    const original = {
+      fileName: "Seth-Godin-Brand.mp4",
+      fileSize: 333_715_768,
+      fileLastModified: 1735488000000,
+    };
+
+    // Exact match passes
+    assert.deepEqual(
+      validateResumeFileMatch(
+        {
+          name: original.fileName,
+          size: original.fileSize,
+          lastModified: original.fileLastModified,
+        },
+        original,
+      ),
+      { ok: true },
+    );
+
+    // Different name fails
+    const wrongName = validateResumeFileMatch(
+      {
+        name: "different-video.mp4",
+        size: original.fileSize,
+        lastModified: original.fileLastModified,
+      },
+      original,
+    );
+    assert.equal(wrongName.ok, false);
+    if (!wrongName.ok) {
+      assert.deepEqual(wrongName.mismatchFields, ["name"]);
+      assert.match(wrongName.reason, /file name/i);
+    }
+
+    // Different size fails
+    const wrongSize = validateResumeFileMatch(
+      {
+        name: original.fileName,
+        size: original.fileSize + 1024,
+        lastModified: original.fileLastModified,
+      },
+      original,
+    );
+    assert.equal(wrongSize.ok, false);
+    if (!wrongSize.ok) {
+      assert.deepEqual(wrongSize.mismatchFields, ["size"]);
+      assert.match(wrongSize.reason, /file size/i);
+    }
+
+    // Different lastModified fails
+    const wrongMtime = validateResumeFileMatch(
+      {
+        name: original.fileName,
+        size: original.fileSize,
+        lastModified: original.fileLastModified + 5000,
+      },
+      original,
+    );
+    assert.equal(wrongMtime.ok, false);
+    if (!wrongMtime.ok) {
+      assert.deepEqual(wrongMtime.mismatchFields, ["lastModified"]);
+      assert.match(wrongMtime.reason, /last modified/i);
+    }
+
+    // Legacy upload without stored lastModified still validates name + size
+    assert.deepEqual(
+      validateResumeFileMatch(
+        {
+          name: original.fileName,
+          size: original.fileSize,
+          lastModified: 1735499999999,
+        },
+        {
+          fileName: original.fileName,
+          fileSize: original.fileSize,
+          fileLastModified: null,
+        },
+      ),
+      { ok: true },
+    );
   });
 });

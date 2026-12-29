@@ -1,9 +1,10 @@
 import "./env.js";
-import { Worker } from "bullmq";
+import { UnrecoverableError, Worker } from "bullmq";
 import {
   type AnalyzeJobPayload,
   type CleanupExpiredMediaJobPayload,
   type ComputeSplitScreenJobPayload,
+  formatUserFriendlyError,
   type IngestJobPayload,
   isLegacyYoutubeImportEnabled,
   type LinkImportJobPayload,
@@ -15,7 +16,7 @@ import {
   type TranscribeJobPayload,
   type YoutubeImportJobPayload,
 } from "@clipstack/shared";
-import { COLLECTIONS } from "@clipstack/shared/firestore";
+import { COLLECTIONS, withFirestoreRetry } from "@clipstack/shared/firestore";
 import { db } from "./db.js";
 import { processAnalyzeJob } from "./processors/analyze.js";
 import {
@@ -121,9 +122,15 @@ const renderWorker = new Worker(
   QUEUE_MEDIA_RENDER,
   async (job) => {
     if (job.name !== "render") {
-      throw new Error(`Unknown media-render job: ${job.name}`);
+      throw new UnrecoverableError(`Unknown media-render job: ${job.name}`);
     }
-    await processRenderJob(job.data as RenderJobPayload);
+    const maxAttempts = job.opts?.attempts ?? 1;
+    const isFinalAttempt = job.attemptsMade + 1 >= maxAttempts;
+    await processRenderJob(job.data as RenderJobPayload, {
+      isFinalAttempt,
+      attemptNumber: job.attemptsMade + 1,
+      maxAttempts,
+    });
   },
   {
     connection: createBullConnection(),
@@ -205,27 +212,44 @@ renderWorker.on("error", (err) => {
   console.error("[media-render] worker error:", err.message);
 });
 renderWorker.on("failed", (job, err) => {
-  console.error(`[media-render] failed ${job?.name} (${job?.id}):`, err.message);
+  const maxAttempts = job?.opts?.attempts ?? 1;
+  const attemptsMade = job?.attemptsMade ?? maxAttempts;
+  const isUnrecoverable = err instanceof UnrecoverableError;
+  console.error(
+    `[media-render] failed ${job?.name} (${job?.id}) attempt=${attemptsMade}/${maxAttempts}:`,
+    err.stack || err.message,
+  );
+  if (!isUnrecoverable && attemptsMade < maxAttempts) {
+    // Automatic retry pending — do not mark clip failed yet.
+    return;
+  }
   const data = job?.data as
     | { projectId?: unknown; clipId?: unknown }
     | undefined;
   const projectId = data?.projectId;
   const clipId = data?.clipId;
   if (typeof projectId !== "string" || typeof clipId !== "string") return;
+  const userFacingError = formatUserFriendlyError(err.message, {
+    context: "export",
+  }).slice(0, 500);
   void (async () => {
     try {
       const clipRef = db.collection(COLLECTIONS.clips).doc(clipId);
-      const updated = await db.runTransaction(async (tx) => {
-        const snap = await tx.get(clipRef);
-        if (!snap.exists) return false;
-        const st = snap.data()?.status;
-        if (st !== "queued" && st !== "rendering") return false;
-        tx.update(clipRef, {
-          status: "failed",
-          error_message: err.message.slice(0, 500),
-        });
-        return true;
-      });
+      const updated = await withFirestoreRetry(
+        () =>
+          db.runTransaction(async (tx) => {
+            const snap = await tx.get(clipRef);
+            if (!snap.exists) return false;
+            const st = snap.data()?.status;
+            if (st !== "queued" && st !== "rendering") return false;
+            tx.update(clipRef, {
+              status: "failed",
+              error_message: userFacingError,
+            });
+            return true;
+          }),
+        { label: `media-render:reconcile:${clipId}` },
+      );
       if (updated) {
         await publishProjectEvent({
           type: "clip.progress",
@@ -233,7 +257,7 @@ renderWorker.on("failed", (job, err) => {
           clipId,
           status: "failed",
           percent: 0,
-          errorMessage: err.message.slice(0, 500),
+          errorMessage: userFacingError,
           timestamp: new Date().toISOString(),
         }).catch(() => {});
       }

@@ -26,6 +26,7 @@ import {
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { COLLECTIONS, db } from "@/lib/db";
 import { getProjectPipelineQueueState } from "@/lib/redis";
+import { resolveR2MultipartUploadState } from "@/lib/upload-server";
 import {
   requireProjectRole,
   resolveProjectAccess,
@@ -251,9 +252,100 @@ export async function GET(
       }
     }
 
+    let uploadMeta: {
+      upload_file_name: string | null;
+      upload_file_size: number | null;
+      upload_file_last_modified: number | null;
+      upload_part_size: number | null;
+      upload_uploaded_parts: number;
+      upload_total_parts: number | null;
+      upload_uploaded_bytes: number;
+      upload_session_expired: boolean;
+      resolved_percent: number | null;
+    } | null = null;
+
+    if (projectRow.status === "uploading") {
+      try {
+        const rawProjSnap = await db.collection(COLLECTIONS.projects).doc(id).get();
+        const rawProj = (rawProjSnap.data() ?? {}) as Record<string, unknown>;
+        const fileName =
+          typeof rawProj.upload_file_name === "string" && rawProj.upload_file_name.trim()
+            ? rawProj.upload_file_name
+            : null;
+        const fileSize =
+          typeof rawProj.upload_file_size === "number" &&
+          Number.isFinite(rawProj.upload_file_size)
+            ? rawProj.upload_file_size
+            : null;
+        const fileLastModified =
+          typeof rawProj.upload_file_last_modified === "number" &&
+          Number.isFinite(rawProj.upload_file_last_modified)
+            ? rawProj.upload_file_last_modified
+            : null;
+        const storedUploadId =
+          typeof rawProj.upload_id === "string" && rawProj.upload_id.trim()
+            ? rawProj.upload_id
+            : null;
+        const storedPartSize =
+          typeof rawProj.upload_part_size === "number" &&
+          Number.isFinite(rawProj.upload_part_size)
+            ? rawProj.upload_part_size
+            : null;
+
+        if (projectRow.source_r2_key) {
+          const r2State = await resolveR2MultipartUploadState({
+            sourceKey: projectRow.source_r2_key,
+            storedUploadId,
+            fileSizeBytes: fileSize,
+            storedPartSize,
+          });
+          uploadMeta = {
+            upload_file_name: fileName,
+            upload_file_size: fileSize,
+            upload_file_last_modified: fileLastModified,
+            upload_part_size: r2State.partSize ?? storedPartSize,
+            upload_uploaded_parts: r2State.uploadedPartsCount,
+            upload_total_parts: r2State.totalParts,
+            upload_uploaded_bytes: r2State.uploadedBytes,
+            upload_session_expired: r2State.expired,
+            resolved_percent: r2State.percent,
+          };
+        } else {
+          uploadMeta = {
+            upload_file_name: fileName,
+            upload_file_size: fileSize,
+            upload_file_last_modified: fileLastModified,
+            upload_part_size: storedPartSize,
+            upload_uploaded_parts: 0,
+            upload_total_parts: null,
+            upload_uploaded_bytes: 0,
+            upload_session_expired: true,
+            resolved_percent: projectRow.progress_percent,
+          };
+        }
+      } catch (uploadErr) {
+        console.warn(
+          "[GET /api/projects/[id]] Failed to inspect R2 multipart upload state:",
+          uploadErr instanceof Error ? uploadErr.message : uploadErr,
+        );
+      }
+    }
+
     return NextResponse.json({
       project: {
         ...projectRow,
+        progress_percent:
+          projectRow.status === "uploading" && uploadMeta?.resolved_percent !== null && uploadMeta?.resolved_percent !== undefined
+            ? uploadMeta.resolved_percent
+            : projectRow.progress_percent,
+        upload_file_name: uploadMeta?.upload_file_name ?? null,
+        upload_file_size: uploadMeta?.upload_file_size ?? null,
+        upload_file_last_modified: uploadMeta?.upload_file_last_modified ?? null,
+        upload_part_size: uploadMeta?.upload_part_size ?? null,
+        upload_uploaded_parts: uploadMeta?.upload_uploaded_parts ?? null,
+        upload_total_parts: uploadMeta?.upload_total_parts ?? null,
+        upload_uploaded_bytes: uploadMeta?.upload_uploaded_bytes ?? null,
+        upload_session_expired: uploadMeta?.upload_session_expired ?? false,
         queue_state: queueState,
         eta: processingEta,
         duration_sec: numericDurationSec,

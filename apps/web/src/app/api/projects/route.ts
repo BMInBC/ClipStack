@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { COLLECTIONS, db } from "@/lib/db";
+import { resolveR2MultipartUploadState } from "@/lib/upload-server";
 import { getUserPlanAndCreditSummary } from "@/lib/workspace";
 
 export async function GET(request: Request) {
@@ -40,40 +41,114 @@ export async function GET(request: Request) {
       }
     }
 
-    const projects = Array.from(deduped.values())
+    const sortedRows = Array.from(deduped.values())
       .sort((a, b) =>
         String(b.created_at ?? "").localeCompare(String(a.created_at ?? "")),
       )
-      .slice(0, 50)
-      .map((row) => ({
-        id: String(row.id),
-        user_id: String(row.user_id ?? ""),
-        team_id: typeof row.team_id === "string" ? row.team_id : null,
-        title: String(row.title ?? ""),
-        lens: String(row.lens ?? "auto"),
-        custom_prompt: typeof row.custom_prompt === "string" ? row.custom_prompt : null,
-        status: String(row.status ?? "uploading"),
-        duration_sec:
-          row.duration_sec !== null && row.duration_sec !== undefined
-            ? Number(row.duration_sec)
-            : null,
-        width: row.width !== null && row.width !== undefined ? Number(row.width) : null,
-        height: row.height !== null && row.height !== undefined ? Number(row.height) : null,
-        error_message: typeof row.error_message === "string" ? row.error_message : null,
-        progress_percent:
+      .slice(0, 50);
+
+    const projects = await Promise.all(
+      sortedRows.map(async (row) => {
+        const status = String(row.status ?? "uploading");
+        const fileName =
+          typeof row.upload_file_name === "string" && row.upload_file_name.trim()
+            ? row.upload_file_name
+            : null;
+        const fileSize =
+          typeof row.upload_file_size === "number" &&
+          Number.isFinite(row.upload_file_size)
+            ? row.upload_file_size
+            : null;
+        const fileLastModified =
+          typeof row.upload_file_last_modified === "number" &&
+          Number.isFinite(row.upload_file_last_modified)
+            ? row.upload_file_last_modified
+            : null;
+        const storedPartSize =
+          typeof row.upload_part_size === "number" &&
+          Number.isFinite(row.upload_part_size)
+            ? row.upload_part_size
+            : null;
+
+        let progressPercent =
           row.progress_percent !== null &&
           row.progress_percent !== undefined &&
           Number.isFinite(Number(row.progress_percent))
             ? Math.min(100, Math.max(0, Math.round(Number(row.progress_percent))))
-            : null,
-        progress_label:
-          typeof row.progress_label === "string" && row.progress_label.trim()
-            ? row.progress_label
-            : null,
-        analysis_credits_charged: Number(row.analysis_credits_charged ?? 0) || 0,
-        created_at: String(row.created_at ?? ""),
-        clip_count: Number(row.clip_count ?? 0) || 0,
-      }));
+            : null;
+        let uploadUploadedParts: number | null = null;
+        let uploadTotalParts: number | null = null;
+        let uploadSessionExpired = false;
+
+        if (status === "uploading") {
+          const sourceKey =
+            typeof row.source_r2_key === "string" && row.source_r2_key
+              ? row.source_r2_key
+              : null;
+          if (sourceKey) {
+            try {
+              const r2State = await resolveR2MultipartUploadState({
+                sourceKey,
+                storedUploadId:
+                  typeof row.upload_id === "string" ? row.upload_id : null,
+                fileSizeBytes: fileSize,
+                storedPartSize,
+              });
+              uploadUploadedParts = r2State.uploadedPartsCount;
+              uploadTotalParts = r2State.totalParts;
+              uploadSessionExpired = r2State.expired;
+              if (r2State.percent !== null) {
+                progressPercent = r2State.percent;
+              }
+            } catch {
+              // Non-fatal: fall back to stored Firestore metadata
+            }
+          } else {
+            uploadSessionExpired = true;
+          }
+        }
+
+        return {
+          id: String(row.id),
+          user_id: String(row.user_id ?? ""),
+          team_id: typeof row.team_id === "string" ? row.team_id : null,
+          title: String(row.title ?? ""),
+          lens: String(row.lens ?? "auto"),
+          custom_prompt:
+            typeof row.custom_prompt === "string" ? row.custom_prompt : null,
+          status,
+          duration_sec:
+            row.duration_sec !== null && row.duration_sec !== undefined
+              ? Number(row.duration_sec)
+              : null,
+          width:
+            row.width !== null && row.width !== undefined
+              ? Number(row.width)
+              : null,
+          height:
+            row.height !== null && row.height !== undefined
+              ? Number(row.height)
+              : null,
+          error_message:
+            typeof row.error_message === "string" ? row.error_message : null,
+          progress_percent: progressPercent,
+          progress_label:
+            typeof row.progress_label === "string" && row.progress_label.trim()
+              ? row.progress_label
+              : null,
+          upload_file_name: fileName,
+          upload_file_size: fileSize,
+          upload_file_last_modified: fileLastModified,
+          upload_part_size: storedPartSize,
+          upload_uploaded_parts: uploadUploadedParts,
+          upload_total_parts: uploadTotalParts,
+          upload_session_expired: uploadSessionExpired,
+          analysis_credits_charged: Number(row.analysis_credits_charged ?? 0) || 0,
+          created_at: String(row.created_at ?? ""),
+          clip_count: Number(row.clip_count ?? 0) || 0,
+        };
+      }),
+    );
 
     return NextResponse.json({
       projects,

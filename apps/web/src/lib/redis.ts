@@ -9,11 +9,47 @@ function getRedisUrl(): string {
 export function createRedisClient(label = "web:redis"): Redis {
   const client = new Redis(getRedisUrl(), {
     maxRetriesPerRequest: null,
+    connectTimeout: 10_000,
+    retryStrategy: (times) => Math.min(10_000, 500 * 2 ** Math.min(times - 1, 4)),
   });
   client.on("error", (err) => {
     console.error(`[${label}] connection error:`, err.message);
   });
   return client;
+}
+
+function isTransientRedisError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /etimedout|econnreset|econnrefused|eai_again|enotfound|epipe|timed out|connection is closed|stream isn't writeable|enableofflinequeue|loading|tryagain|busy/i.test(
+    msg,
+  );
+}
+
+async function withRedisRetry<T>(
+  operation: () => Promise<T>,
+  label: string,
+  maxAttempts = 3,
+  baseDelayMs = 600,
+): Promise<T> {
+  let attempt = 0;
+  while (true) {
+    attempt += 1;
+    try {
+      return await operation();
+    } catch (err) {
+      if (attempt >= maxAttempts || !isTransientRedisError(err)) {
+        throw err;
+      }
+      const expDelay = Math.min(5_000, baseDelayMs * 2 ** (attempt - 1));
+      const jitter = Math.floor(Math.random() * 200);
+      const delay = expDelay + jitter;
+      console.warn(
+        `[web:redis] Transient Redis error during ${label} (${err instanceof Error ? err.message : String(err)}); retrying attempt ${attempt + 1}/${maxAttempts} in ${delay}ms...`,
+      );
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
 }
 
 const globalForQueues = globalThis as unknown as {
@@ -53,7 +89,8 @@ export function getMediaRenderQueue(): Queue {
     globalForQueues.mediaRenderQueue = new Queue(QUEUE_MEDIA_RENDER, {
       connection: getSharedQueueRedisConnection(),
       defaultJobOptions: {
-        attempts: 1,
+        attempts: 3,
+        backoff: { type: "exponential", delay: 5000 },
         removeOnComplete: 100,
         removeOnFail: 200,
       },
@@ -92,7 +129,10 @@ export async function addMediaFastJob(
   opts?: { jobId?: string; attempts?: number },
 ) {
   const queue = getMediaFastQueue();
-  return withQueueTimeout(queue.add(name, data, opts), `Queueing ${name}`);
+  return withRedisRetry(
+    () => withQueueTimeout(queue.add(name, data, opts), `Queueing ${name}`),
+    `Queueing ${name}`,
+  );
 }
 
 export async function addMediaRenderJob(
@@ -101,7 +141,10 @@ export async function addMediaRenderJob(
   opts?: { jobId?: string },
 ) {
   const queue = getMediaRenderQueue();
-  return withQueueTimeout(queue.add(name, data, opts), `Queueing ${name}`);
+  return withRedisRetry(
+    () => withQueueTimeout(queue.add(name, data, opts), `Queueing ${name}`),
+    `Queueing ${name}`,
+  );
 }
 
 export interface ClipRenderQueueState {

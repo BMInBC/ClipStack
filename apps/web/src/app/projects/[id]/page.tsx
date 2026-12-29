@@ -29,6 +29,7 @@ import {
   findShotAtClipTime,
   cleanClipSilencesAndFillers,
   findTranscriptMatches,
+  formatUploadMb,
   formatUserFriendlyError,
   getCreditsConfig,
   getPlanConfig,
@@ -57,6 +58,7 @@ import {
   type TeamRole,
   type TranscriptTimingGranularity,
   type TransitionMode,
+  type UploadEtaState,
   type WordToken,
 } from "@clipstack/shared";
 import { useAuth } from "@/components/AuthProvider";
@@ -73,7 +75,17 @@ import {
   resolveDefaultPlayerMode,
   shouldPreserveStableMediaUrl,
 } from "@/lib/studio-player";
-import { formatTimecode } from "@/lib/format";
+import { formatBytes, formatTimecode } from "@/lib/format";
+import {
+  clearPersistedUploadMeta,
+  makeUploadFileKey,
+  type PersistedUploadMeta,
+  readPersistedUploadMetas,
+  type ResumableUploadSession,
+  runMultipartUpload,
+  savePersistedUploadMeta,
+  validateResumeFileMatch,
+} from "@/lib/multipart-upload";
 
 const CAPTION_PREVIEW_LEAD_SEC = 0.12;
 
@@ -121,6 +133,14 @@ interface ProjectDetail {
   proxy_url: string | null;
   progress_percent?: number | null;
   progress_label?: string | null;
+  upload_file_name?: string | null;
+  upload_file_size?: number | null;
+  upload_file_last_modified?: number | null;
+  upload_part_size?: number | null;
+  upload_uploaded_parts?: number | null;
+  upload_total_parts?: number | null;
+  upload_uploaded_bytes?: number | null;
+  upload_session_expired?: boolean;
   pipeline_run_id?: string | null;
   queue_state?: "active" | "waiting" | "delayed" | "none";
   eta?: ProcessingTimeEstimate | null;
@@ -417,6 +437,23 @@ export default function ProjectStudioPage() {
   const stageEnteredAtRef = useRef<number>(Date.now());
   const [retrying, setRetrying] = useState(false);
   const [retryError, setRetryError] = useState<string | null>(null);
+  const resumeFileInputRef = useRef<HTMLInputElement | null>(null);
+  const resumeModeRef = useRef<"resume" | "restart">("resume");
+  const [resumingUpload, setResumingUpload] = useState(false);
+  const [resumeUploadPercent, setResumeUploadPercent] = useState(0);
+  const [resumeUploadBytesSent, setResumeUploadBytesSent] = useState(0);
+  const [resumeUploadTotalBytes, setResumeUploadTotalBytes] = useState(0);
+  const [resumeUploadEtaLabel, setResumeUploadEtaLabel] = useState("");
+  const [resumeUploadEtaState, setResumeUploadEtaState] =
+    useState<UploadEtaState>("calculating");
+  const [resumeUploadStatusText, setResumeUploadStatusText] = useState("");
+  const [resumeUploadError, setResumeUploadError] = useState<string | null>(
+    null,
+  );
+  const [resumeSessionExpired, setResumeSessionExpired] = useState(false);
+  const [resumePickedFile, setResumePickedFile] = useState<File | null>(null);
+  const [persistedUploadMeta, setPersistedUploadMeta] =
+    useState<PersistedUploadMeta | null>(null);
   const [reprocessBusy, setReprocessBusy] = useState<
     "ingest" | "transcribe" | "analyze" | null
   >(null);
@@ -1237,6 +1274,315 @@ export default function ProjectStudioPage() {
       setReprocessBusy(null);
     }
   }, [project, projectId, loadProject]);
+
+  useEffect(() => {
+    const map = readPersistedUploadMetas();
+    setPersistedUploadMeta(map[projectId] ?? null);
+  }, [projectId]);
+
+  useEffect(() => {
+    if (project?.status === "uploading") {
+      setResumeSessionExpired(Boolean(project.upload_session_expired));
+    } else if (project) {
+      setResumeSessionExpired(false);
+    }
+  }, [project]);
+
+  useEffect(() => {
+    if (!resumingUpload) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue =
+        "Your video is still uploading. Leaving this tab will pause the upload.";
+      return e.returnValue;
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [resumingUpload]);
+
+  const inferVideoMimeType = (file: File): string => {
+    const allowed = new Set([
+      "video/mp4",
+      "video/quicktime",
+      "video/x-matroska",
+      "video/webm",
+    ]);
+    if (allowed.has(file.type)) return file.type;
+    const ext = file.name.split(".").pop()?.toLowerCase();
+    if (ext === "mov") return "video/quicktime";
+    if (ext === "mkv") return "video/x-matroska";
+    if (ext === "webm") return "video/webm";
+    return "video/mp4";
+  };
+
+  const handleResumeProjectUpload = useCallback(
+    async (file?: File, opts?: { restart?: boolean }) => {
+      if (resumingUpload || !project) return;
+      const isRestart = opts?.restart === true;
+
+      if (!file && isRestart && resumePickedFile) {
+        file = resumePickedFile;
+      }
+
+      if (!file) {
+        resumeModeRef.current = isRestart ? "restart" : "resume";
+        resumeFileInputRef.current?.click();
+        return;
+      }
+
+      if (!isRestart) {
+        const match = validateResumeFileMatch(file, {
+          fileName:
+            project.upload_file_name ?? persistedUploadMeta?.fileName ?? null,
+          fileSize:
+            project.upload_file_size ?? persistedUploadMeta?.fileSize ?? null,
+          fileLastModified:
+            project.upload_file_last_modified ??
+            persistedUploadMeta?.fileLastModified ??
+            null,
+        });
+        if (!match.ok) {
+          setResumeUploadError(match.reason);
+          return;
+        }
+      }
+
+      setResumeUploadError(null);
+      setResumePickedFile(file);
+      setResumingUpload(true);
+
+      try {
+        const mimeType = inferVideoMimeType(file);
+        const resumeRes = await fetch("/api/uploads/resume", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            projectId,
+            uploadId: persistedUploadMeta?.uploadId,
+            filename: file.name,
+            sizeBytes: file.size,
+            lastModified: file.lastModified,
+            mimeType,
+            partSize:
+              project.upload_part_size ??
+              persistedUploadMeta?.partSize ??
+              undefined,
+            restart: isRestart,
+          }),
+        });
+        const resumeData = (await resumeRes.json()) as {
+          error?: string;
+          code?: string;
+          projectId?: string;
+          uploadId?: string;
+          partSize?: number;
+          completedParts?: Record<number, string>;
+          parts?: Array<{ partNumber: number; url: string }>;
+          percent?: number;
+          expiresAt?: string;
+        };
+
+        if (
+          resumeRes.status === 410 ||
+          resumeData.code === "UPLOAD_SESSION_EXPIRED"
+        ) {
+          setResumeSessionExpired(true);
+          setResumeUploadError(
+            resumeData.error ||
+              "The previous upload session has expired in storage. Start a fresh upload to continue.",
+          );
+          return;
+        }
+
+        if (
+          !resumeRes.ok ||
+          !resumeData.projectId ||
+          !resumeData.uploadId ||
+          !resumeData.partSize ||
+          !resumeData.parts
+        ) {
+          throw new Error(resumeData.error || "Could not resume upload session");
+        }
+
+        setResumeSessionExpired(false);
+        const parsedExpiry = resumeData.expiresAt
+          ? Date.parse(resumeData.expiresAt)
+          : NaN;
+        const activeSession: ResumableUploadSession = {
+          fileKey: makeUploadFileKey(file),
+          projectId: resumeData.projectId,
+          uploadId: resumeData.uploadId,
+          partSize: resumeData.partSize,
+          parts: resumeData.parts,
+          urlExpiresAtMs: Number.isFinite(parsedExpiry)
+            ? parsedExpiry
+            : Date.now() + 6 * 3600 * 1000,
+          completedParts: resumeData.completedParts ?? {},
+          failedPartNumbers: [],
+          highestPercent: isRestart
+            ? 0
+            : Math.max(resumeData.percent ?? 0, persistedUploadMeta?.percent ?? 0),
+        };
+
+        const persistSnapshot = (
+          snap: ResumableUploadSession,
+          percent: number,
+          lastErrorReason: string | null,
+        ) => {
+          const meta: PersistedUploadMeta = {
+            projectId: snap.projectId,
+            uploadId: snap.uploadId,
+            partSize: snap.partSize,
+            fileKey: makeUploadFileKey(file!),
+            fileName: file!.name,
+            fileSize: file!.size,
+            fileLastModified: file!.lastModified,
+            uploadedParts: Object.keys(snap.completedParts).length,
+            totalParts: snap.parts.length,
+            percent: Math.min(99, Math.max(0, Math.round(percent))),
+            lastErrorReason,
+            updatedAt: Date.now(),
+          };
+          savePersistedUploadMeta(meta);
+          setPersistedUploadMeta(meta);
+        };
+
+        const keptCount = Object.keys(activeSession.completedParts).length;
+        const keptBytes = activeSession.parts.reduce((sum, p) => {
+          if (!activeSession.completedParts[p.partNumber]) return sum;
+          const start = (p.partNumber - 1) * activeSession.partSize;
+          const end = Math.min(file!.size, start + activeSession.partSize);
+          return sum + Math.max(0, end - start);
+        }, 0);
+        const initialPct = Math.min(
+          99,
+          Math.round((keptBytes / Math.max(1, file.size)) * 100),
+        );
+        setResumeUploadPercent(initialPct);
+        setResumeUploadBytesSent(keptBytes);
+        setResumeUploadTotalBytes(file.size);
+        setResumeUploadEtaState("calculating");
+        setResumeUploadEtaLabel("Calculating...");
+        setResumeUploadStatusText(
+          keptCount > 0
+            ? `Resuming (${keptCount}/${activeSession.parts.length} parts kept)...`
+            : "Uploading your video...",
+        );
+        persistSnapshot(activeSession, initialPct, null);
+
+        const refreshPartUrl = async (partNumber: number) => {
+          const res = await fetch("/api/uploads/sign-part", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              projectId: activeSession.projectId,
+              uploadId: activeSession.uploadId,
+              partNumber,
+            }),
+          });
+          const data = (await res.json()) as {
+            url?: string;
+            expiresAt?: string;
+            error?: string;
+          };
+          if (!res.ok || !data.url) {
+            throw new Error(data.error || "Failed to refresh upload link");
+          }
+          return { url: data.url, expiresAt: data.expiresAt };
+        };
+
+        let latestPercent = initialPct;
+        const runResult = await runMultipartUpload({
+          file,
+          session: activeSession,
+          refreshPartUrl,
+          maxConcurrency: 2,
+          degradedConcurrency: 1,
+          degradeAfterFailures: 2,
+          maxRetriesPerPart: 5,
+          baseRetryDelayMs: 1500,
+          onProgress: ({
+            percent,
+            bytesSent,
+            totalBytes,
+            etaState,
+            etaLabel,
+            statusText,
+          }) => {
+            latestPercent = percent;
+            setResumeUploadPercent(percent);
+            setResumeUploadBytesSent(bytesSent);
+            setResumeUploadTotalBytes(totalBytes);
+            setResumeUploadEtaState(etaState);
+            setResumeUploadEtaLabel(etaLabel);
+            setResumeUploadStatusText(statusText);
+          },
+          onSessionUpdate: (snapshot) => {
+            persistSnapshot(snapshot, latestPercent, null);
+          },
+        });
+
+        if (!runResult.completedAll) {
+          const reason =
+            runResult.lastErrorMessage || "Network error during chunk upload";
+          const friendlyReason = formatUserFriendlyError(reason, {
+            context: "upload",
+          });
+          const stopReason = `${friendlyReason} (${runResult.uploadedParts}/${runResult.totalParts} parts saved)`;
+          persistSnapshot(runResult.session, latestPercent, stopReason);
+          setResumeUploadError(
+            `${runResult.uploadedParts} of ${runResult.totalParts} parts saved — ${friendlyReason}. Click Resume to finish only the remaining parts.`,
+          );
+          await loadProject();
+          return;
+        }
+
+        const completedParts = Object.entries(runResult.session.completedParts)
+          .map(([pn, etag]) => ({
+            PartNumber: Number(pn),
+            ETag: etag,
+          }))
+          .sort((a, b) => a.PartNumber - b.PartNumber);
+
+        setResumeUploadStatusText("Finishing upload...");
+        const completeRes = await fetch("/api/uploads/complete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            projectId: runResult.session.projectId,
+            uploadId: runResult.session.uploadId,
+            parts: completedParts,
+          }),
+        });
+        if (!completeRes.ok) {
+          const errData = (await completeRes.json().catch(() => ({}))) as {
+            error?: string;
+          };
+          const errReason =
+            errData.error || "Failed to complete multipart upload";
+          persistSnapshot(runResult.session, latestPercent, errReason);
+          throw new Error(errReason);
+        }
+
+        clearPersistedUploadMeta(projectId);
+        setPersistedUploadMeta(null);
+        setResumePickedFile(null);
+        setResumeUploadPercent(100);
+        setResumeUploadStatusText("Upload complete — starting processing...");
+        await loadProject();
+      } catch (err) {
+        setResumeUploadError(
+          formatUserFriendlyError(
+            err instanceof Error ? err.message : "Failed to resume upload",
+            { context: "upload" },
+          ),
+        );
+      } finally {
+        setResumingUpload(false);
+      }
+    },
+    [resumingUpload, project, projectId, persistedUploadMeta, resumePickedFile, loadProject],
+  );
 
   const activeSegments = useMemo(
     () =>
@@ -3577,7 +3923,205 @@ export default function ProjectStudioPage() {
           {/* Live Pipeline Stepper Banner */}
           {project && project.status !== "ready" && (
             <div className="glass-card mt-5 rounded-2xl p-5">
-              {project.status === "failed" ? (
+              <input
+                ref={resumeFileInputRef}
+                type="file"
+                accept="video/mp4,video/quicktime,video/x-matroska,video/webm,.mp4,.mov,.mkv,.webm"
+                className="hidden"
+                onChange={(e) => {
+                  const picked = e.target.files?.[0];
+                  e.target.value = "";
+                  if (picked) {
+                    void handleResumeProjectUpload(picked, {
+                      restart: resumeModeRef.current === "restart",
+                    });
+                  }
+                }}
+              />
+              {project.status === "uploading" ? (
+                (() => {
+                  const isExpired =
+                    resumeSessionExpired || Boolean(project.upload_session_expired);
+                  const savedParts =
+                    typeof project.upload_uploaded_parts === "number"
+                      ? project.upload_uploaded_parts
+                      : persistedUploadMeta?.uploadedParts ?? null;
+                  const totalParts =
+                    typeof project.upload_total_parts === "number"
+                      ? project.upload_total_parts
+                      : persistedUploadMeta?.totalParts ?? null;
+                  const savedPercent = isExpired
+                    ? 0
+                    : Math.min(
+                        99,
+                        Math.max(
+                          0,
+                          typeof project.progress_percent === "number" &&
+                            Number.isFinite(project.progress_percent)
+                            ? Math.round(project.progress_percent)
+                            : persistedUploadMeta?.percent ?? 0,
+                        ),
+                      );
+                  const expectedFileName =
+                    project.upload_file_name ??
+                    persistedUploadMeta?.fileName ??
+                    null;
+                  const expectedFileSize =
+                    project.upload_file_size ??
+                    persistedUploadMeta?.fileSize ??
+                    null;
+
+                  if (resumingUpload) {
+                    return (
+                      <div>
+                        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
+                            <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-[#f2503f]" />
+                            <span className="font-geist font-semibold text-[#111111]">
+                              Uploading
+                            </span>
+                            <span className="truncate text-[#6f6f6d]">
+                              — {resumeUploadStatusText || "Uploading remaining chunks..."}
+                            </span>
+                          </div>
+                          <span className="font-mono-tech text-sm font-bold text-[#f2503f]">
+                            {resumeUploadPercent}%
+                          </span>
+                        </div>
+                        <div className="h-2.5 w-full overflow-hidden rounded-full bg-black/10">
+                          <div
+                            className="h-full rounded-full bg-[#f2503f] transition-all duration-300"
+                            style={{ width: `${Math.max(resumeUploadPercent, 2)}%` }}
+                          />
+                        </div>
+                        {resumeUploadTotalBytes > 0 && (
+                          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#6f6f6d]">
+                            <span className="font-mono-tech">
+                              {formatUploadMb(resumeUploadBytesSent)} /{" "}
+                              {formatUploadMb(resumeUploadTotalBytes)} sent
+                            </span>
+                            <span
+                              className={
+                                resumeUploadEtaState === "stalled" ||
+                                resumeUploadEtaState === "retrying"
+                                  ? "font-medium text-amber-600"
+                                  : ""
+                              }
+                            >
+                              {resumeUploadEtaLabel || "Calculating..."}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div>
+                      <div className="flex flex-wrap items-start justify-between gap-4">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono-tech inline-flex items-center gap-1.5 rounded-full border border-amber-300/70 bg-amber-50 px-2.5 py-0.5 text-[10px] font-bold uppercase text-amber-800">
+                              <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                              {isExpired
+                                ? "Upload session expired"
+                                : "Upload stopped"}
+                            </span>
+                            {!isExpired && (
+                              <span className="font-mono-tech text-xs font-bold text-[#111111]">
+                                {savedPercent}% saved
+                                {savedParts !== null && totalParts
+                                  ? ` (${savedParts}/${totalParts} chunks)`
+                                  : ""}
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-2 text-xs text-[#6f6f6d]">
+                            {isExpired
+                              ? "The previous upload session has expired in storage. Start a fresh upload to continue — no credits were charged."
+                              : persistedUploadMeta?.lastErrorReason ||
+                                project.error_message ||
+                                "Upload was interrupted before finishing. Select the original video file to continue from the chunks already stored."}
+                          </p>
+                          {expectedFileName && (
+                            <p className="mt-1 text-[11px] text-[#6f6f6d]">
+                              Original file:{" "}
+                              <span className="font-medium text-[#111111]">
+                                {expectedFileName}
+                              </span>
+                              {expectedFileSize
+                                ? ` (${formatBytes(expectedFileSize)})`
+                                : ""}
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex shrink-0 flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleResumeProjectUpload(undefined, {
+                                restart: isExpired,
+                              })
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-full bg-[#f2503f] px-4 py-2 text-xs font-semibold text-white transition hover:bg-[#d93a2a]"
+                          >
+                            <Icon
+                              icon={
+                                isExpired
+                                  ? "solar:restart-linear"
+                                  : "solar:play-linear"
+                              }
+                              className="h-3.5 w-3.5"
+                            />
+                            {isExpired ? "Restart upload" : "Resume"}
+                          </button>
+                          {!isExpired && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleResumeProjectUpload(undefined, {
+                                  restart: true,
+                                })
+                              }
+                              className="inline-flex items-center gap-1.5 rounded-full border border-black/15 px-3.5 py-2 text-xs font-medium text-[#111111] transition hover:border-[#f2503f]"
+                            >
+                              Restart from 0%
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {!isExpired && (
+                        <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-black/10">
+                          <div
+                            className="h-full rounded-full bg-amber-500 transition-all duration-300"
+                            style={{ width: `${savedPercent}%` }}
+                          />
+                        </div>
+                      )}
+
+                      {resumeUploadError && (
+                        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
+                          <span>{resumeUploadError}</span>
+                          {isExpired && resumePickedFile && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleResumeProjectUpload(resumePickedFile, {
+                                  restart: true,
+                                })
+                              }
+                              className="shrink-0 rounded-full bg-[#111111] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[#222222]"
+                            >
+                              Restart upload now
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()
+              ) : project.status === "failed" ? (
                 <div className="flex flex-wrap items-center gap-3 text-red-700">
                   <Icon
                     icon="solar:danger-triangle-bold"
@@ -7112,9 +7656,11 @@ export default function ProjectStudioPage() {
                                         : "Export notice"}
                                     </p>
                                     <p className="mt-0.5">
-                                      {clipActionError[clip.id] ||
-                                        clip.error_message ||
-                                        "Export stopped before finishing. Click Retry to try again."}
+                                      {formatUserFriendlyError(
+                                        clipActionError[clip.id] ||
+                                          clip.error_message,
+                                        { context: "export" },
+                                      )}
                                     </p>
                                   </div>
                                 )}

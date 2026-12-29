@@ -48,11 +48,81 @@ export interface PersistedUploadMeta {
   fileKey: string;
   fileName: string;
   fileSize: number;
+  fileLastModified?: number | null;
   uploadedParts: number;
   totalParts: number;
   percent: number;
   lastErrorReason: string | null;
   updatedAt: number;
+}
+
+export interface ExpectedUploadFileIdentity {
+  fileName?: string | null;
+  fileSize?: number | null;
+  fileLastModified?: number | null;
+}
+
+export type ResumeFileMismatchField = "name" | "size" | "lastModified";
+
+export type ResumeFileMatchResult =
+  | { ok: true }
+  | {
+      ok: false;
+      mismatchFields: ResumeFileMismatchField[];
+      reason: string;
+    };
+
+/**
+ * Verifies that a file chosen to resume an interrupted upload matches the
+ * original file's identity (name, size, and lastModified when recorded).
+ */
+export function validateResumeFileMatch(
+  picked: { name: string; size: number; lastModified: number },
+  expected: ExpectedUploadFileIdentity | null | undefined,
+): ResumeFileMatchResult {
+  if (!expected) return { ok: true };
+
+  const mismatchFields: ResumeFileMismatchField[] = [];
+  if (
+    typeof expected.fileName === "string" &&
+    expected.fileName.trim().length > 0 &&
+    picked.name !== expected.fileName
+  ) {
+    mismatchFields.push("name");
+  }
+  if (
+    typeof expected.fileSize === "number" &&
+    Number.isFinite(expected.fileSize) &&
+    expected.fileSize > 0 &&
+    picked.size !== expected.fileSize
+  ) {
+    mismatchFields.push("size");
+  }
+  if (
+    typeof expected.fileLastModified === "number" &&
+    Number.isFinite(expected.fileLastModified) &&
+    expected.fileLastModified > 0 &&
+    picked.lastModified !== expected.fileLastModified
+  ) {
+    mismatchFields.push("lastModified");
+  }
+
+  if (mismatchFields.length === 0) {
+    return { ok: true };
+  }
+
+  const labelMap: Record<ResumeFileMismatchField, string> = {
+    name: "file name",
+    size: "file size",
+    lastModified: "last modified time",
+  };
+  const labels = mismatchFields.map((f) => labelMap[f]).join(", ");
+  const expectedNameHint = expected.fileName ? ` ("${expected.fileName}")` : "";
+  return {
+    ok: false,
+    mismatchFields,
+    reason: `Selected file doesn't match the original upload${expectedNameHint} — different ${labels}. Please select the exact same file to resume.`,
+  };
 }
 
 const RESUMABLE_UPLOADS_STORAGE_KEY = "clipstack.resumableUploads.v1";

@@ -40,6 +40,7 @@ export async function POST(request: Request) {
       filename,
       mimeType,
       sizeBytes,
+      lastModified,
       title,
       lens,
       customPrompt,
@@ -161,6 +162,8 @@ export async function POST(request: Request) {
           upload_part_size: partSize,
           upload_file_name: filename,
           upload_file_size: sizeBytes,
+          upload_file_last_modified:
+            typeof lastModified === "number" ? lastModified : null,
           updated_at: nowIso(),
         });
       parts = await Promise.all(

@@ -1,6 +1,7 @@
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { UnrecoverableError } from "bullmq";
 import {
   type AspectRatio,
   type BrandKit,
@@ -15,6 +16,7 @@ import {
   DEFAULT_BRAND_KIT,
   type EditTimeline,
   type ExportResolution,
+  formatUserFriendlyError,
   generateAssCaptions,
   generateSrtCaptions,
   getPlanConfig,
@@ -22,6 +24,7 @@ import {
   getSegmentsTotalDuration,
   getTransitionSettingForJoin,
   hasPlanFeature,
+  isInternalNetworkError,
   isSplitScreenPlanFresh,
   type LayoutMode,
   type LogoOverlayPosition,
@@ -35,7 +38,11 @@ import {
   type SplitScreenShotPlan,
   type WordToken,
 } from "@clipstack/shared";
-import { COLLECTIONS } from "@clipstack/shared/firestore";
+import {
+  COLLECTIONS,
+  isTransientFirestoreError,
+  withFirestoreRetry,
+} from "@clipstack/shared/firestore";
 import {
   downloadObjectToFile,
   getJsonFromS3,
@@ -571,29 +578,66 @@ export function buildRenderCaptions(opts: BuildRenderCaptionsOptions): {
   return { ass, srt };
 }
 
-export async function processRenderJob(payload: RenderJobPayload): Promise<void> {
+export interface ProcessRenderJobOptions {
+  isFinalAttempt?: boolean;
+  attemptNumber?: number;
+  maxAttempts?: number;
+}
+
+function isRetryableRenderError(err: unknown): boolean {
+  if (err instanceof UnrecoverableError) return false;
+  if (isTransientFirestoreError(err)) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return isInternalNetworkError(msg);
+}
+
+export async function processRenderJob(
+  payload: RenderJobPayload,
+  options?: ProcessRenderJobOptions,
+): Promise<void> {
   const { projectId, clipId } = payload;
+  const isFinalAttempt = options?.isFinalAttempt ?? true;
   const workDir = path.join(os.tmpdir(), "jobs", `render-${clipId}`);
 
   try {
-    const clipSnap = await db.collection(COLLECTIONS.clips).doc(clipId).get();
-    const projectSnap = await db.collection(COLLECTIONS.projects).doc(projectId).get();
+    const [clipSnap, projectSnap] = await withFirestoreRetry(
+      () =>
+        Promise.all([
+          db.collection(COLLECTIONS.clips).doc(clipId).get(),
+          db.collection(COLLECTIONS.projects).doc(projectId).get(),
+        ]),
+      { label: `render:load:${clipId}` },
+    );
     if (!clipSnap.exists || !projectSnap.exists) {
-      throw new Error(`Clip ${clipId} not found for project ${projectId}`);
+      throw new UnrecoverableError(
+        `Clip ${clipId} not found for project ${projectId}`,
+      );
     }
     const cData = clipSnap.data() as Record<string, unknown>;
     const pData = projectSnap.data() as Record<string, unknown>;
     if (String(cData.project_id ?? "") !== projectId) {
-      throw new Error(`Clip ${clipId} does not belong to project ${projectId}`);
+      throw new UnrecoverableError(
+        `Clip ${clipId} does not belong to project ${projectId}`,
+      );
     }
 
     const userId = String(pData.user_id ?? "");
     const teamId = typeof pData.team_id === "string" && pData.team_id ? pData.team_id : null;
 
     const [userSnap, teamSnap, transcriptSnap, timelineBlob] = await Promise.all([
-      db.collection(COLLECTIONS.users).doc(userId).get(),
-      teamId ? db.collection(COLLECTIONS.teams).doc(teamId).get() : Promise.resolve(null),
-      db.collection(COLLECTIONS.transcripts).doc(projectId).get(),
+      withFirestoreRetry(() => db.collection(COLLECTIONS.users).doc(userId).get(), {
+        label: `render:user:${clipId}`,
+      }),
+      teamId
+        ? withFirestoreRetry(
+            () => db.collection(COLLECTIONS.teams).doc(teamId).get(),
+            { label: `render:team:${clipId}` },
+          )
+        : Promise.resolve(null),
+      withFirestoreRetry(
+        () => db.collection(COLLECTIONS.transcripts).doc(projectId).get(),
+        { label: `render:transcript:${clipId}` },
+      ),
       payload.timelineClip
         ? Promise.resolve(null)
         : getJsonFromS3<EditTimeline>(pData.edit_timeline_r2_key as string | undefined),
@@ -603,7 +647,14 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
     const tData = (teamSnap?.data() ?? {}) as Record<string, unknown>;
     const teamOwnerSnap =
       teamId && typeof tData.owner_user_id === "string" && tData.owner_user_id
-        ? await db.collection(COLLECTIONS.users).doc(tData.owner_user_id).get()
+        ? await withFirestoreRetry(
+            () =>
+              db
+                .collection(COLLECTIONS.users)
+                .doc(tData.owner_user_id as string)
+                .get(),
+            { label: `render:teamOwner:${clipId}` },
+          )
         : null;
     const billingOwner = (teamOwnerSnap?.data() ?? uData) as Record<string, unknown>;
 
@@ -718,10 +769,49 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
     const xOffsetRatio = Math.min(1, Math.max(0, cropBox.x));
     const yOffsetRatio = Math.min(1, Math.max(0, cropBox.y));
 
-    await db.collection(COLLECTIONS.clips).doc(clipId).update({
-      status: "rendering",
-      error_message: null,
+    const exportSignature = computeClipExportSignature({
+      segments: rawSegments,
+      layout_mode: editData.output.layout_mode,
+      aspect: aspectRatio,
+      resolution,
+      crop: cropBox,
+      auto_track: editData.reframe.auto_track,
+      moving_subject_track: editData.reframe.moving_subject_track,
+      style_id: editData.captions.style_id || row.caption_preset,
+      transitions: editData.transitions,
+      words,
     });
+
+    // Guard against re-rendering already-finished work on retry: if this exact
+    // export signature is already completed and stored in R2, skip FFmpeg.
+    if (
+      cData.status === "completed" &&
+      typeof cData.output_r2_key === "string" &&
+      cData.output_r2_key.trim().length > 0 &&
+      cData.export_signature === exportSignature
+    ) {
+      console.log(
+        `[worker:render] clip=${clipId} already completed with matching export_signature — skipping re-render`,
+      );
+      await publishProjectEventBestEffort({
+        type: "clip.progress",
+        projectId,
+        clipId,
+        status: "completed",
+        percent: 100,
+        timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+
+    await withFirestoreRetry(
+      () =>
+        db.collection(COLLECTIONS.clips).doc(clipId).update({
+          status: "rendering",
+          error_message: null,
+        }),
+      { label: `render:markRendering:${clipId}` },
+    );
     await publishProjectEventBestEffort({
       type: "clip.progress",
       projectId,
@@ -881,22 +971,27 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
             `[worker:render] clip=${clipId} computed split_screen_plan shots=${activeSplitScreenPlan.shots.length} in ${Date.now() - splitStartedAt}ms`,
           );
           const clipRef = db.collection(COLLECTIONS.clips).doc(clipId);
-          await db.runTransaction(async (tx) => {
-            const latest = await tx.get(clipRef);
-            if (!latest.exists) return;
-            const latestData = latest.data() as Record<string, unknown>;
-            const latestEdit = (latestData.edit_data as Partial<ClipEditData> | null) ?? {};
-            const latestReframe = latestEdit.reframe ?? editData.reframe;
-            tx.update(clipRef, {
-              edit_data: {
-                ...latestEdit,
-                reframe: {
-                  ...latestReframe,
-                  split_screen_plan: activeSplitScreenPlan,
-                },
-              },
-            });
-          });
+          await withFirestoreRetry(
+            () =>
+              db.runTransaction(async (tx) => {
+                const latest = await tx.get(clipRef);
+                if (!latest.exists) return;
+                const latestData = latest.data() as Record<string, unknown>;
+                const latestEdit =
+                  (latestData.edit_data as Partial<ClipEditData> | null) ?? {};
+                const latestReframe = latestEdit.reframe ?? editData.reframe;
+                tx.update(clipRef, {
+                  edit_data: {
+                    ...latestEdit,
+                    reframe: {
+                      ...latestReframe,
+                      split_screen_plan: activeSplitScreenPlan,
+                    },
+                  },
+                });
+              }),
+            { label: `render:saveSplitScreen:${clipId}` },
+          );
         } catch (splitErr) {
           console.warn(
             `[worker:render] Smart Split Screen detection failed for clip ${clipId}, falling back to Fit + Blur:`,
@@ -1083,41 +1178,36 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
       uploadFileToS3(srtKey, srtPath, "application/x-subrip"),
     ]);
 
-    const exportSignature = computeClipExportSignature({
-      segments: rawSegments,
-      layout_mode: editData.output.layout_mode,
-      aspect: aspectRatio,
-      resolution,
-      crop: cropBox,
-      auto_track: editData.reframe.auto_track,
-      moving_subject_track: editData.reframe.moving_subject_track,
-      style_id: editData.captions.style_id || row.caption_preset,
-      transitions: editData.transitions,
-      words,
-    });
-
     const clipRef = db.collection(COLLECTIONS.clips).doc(clipId);
-    await db.runTransaction(async (tx) => {
-      const latest = await tx.get(clipRef);
-      const latestData = (latest.exists ? latest.data() : {}) as Record<string, unknown>;
-      const latestEdit = (latestData.edit_data as Partial<ClipEditData> | null) ?? {};
-      const latestReframe = latestEdit.reframe ?? editData.reframe;
-      tx.update(clipRef, {
-        status: "completed",
-        error_message: null,
-        output_r2_key: outputKey,
-        srt_r2_key: srtKey,
-        export_signature: exportSignature,
-        edited_since_export: false,
-        edit_data: {
-          ...latestEdit,
-          reframe: {
-            ...latestReframe,
-            keyframes: renderedReframeKeyframes,
-          },
-        },
-      });
-    });
+    await withFirestoreRetry(
+      () =>
+        db.runTransaction(async (tx) => {
+          const latest = await tx.get(clipRef);
+          const latestData = (latest.exists ? latest.data() : {}) as Record<
+            string,
+            unknown
+          >;
+          const latestEdit =
+            (latestData.edit_data as Partial<ClipEditData> | null) ?? {};
+          const latestReframe = latestEdit.reframe ?? editData.reframe;
+          tx.update(clipRef, {
+            status: "completed",
+            error_message: null,
+            output_r2_key: outputKey,
+            srt_r2_key: srtKey,
+            export_signature: exportSignature,
+            edited_since_export: false,
+            edit_data: {
+              ...latestEdit,
+              reframe: {
+                ...latestReframe,
+                keyframes: renderedReframeKeyframes,
+              },
+            },
+          });
+        }),
+      { label: `render:complete:${clipId}` },
+    );
 
     await publishProjectEventBestEffort({
       type: "clip.progress",
@@ -1128,21 +1218,40 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
       timestamp: new Date().toISOString(),
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    await db
-      .collection(COLLECTIONS.clips)
-      .doc(clipId)
-      .update({ status: "failed", error_message: message.slice(0, 500) })
-      .catch(() => {});
-    await publishProjectEventBestEffort({
-      type: "clip.progress",
-      projectId,
-      clipId,
-      status: "failed",
-      percent: 0,
-      errorMessage: message.slice(0, 500),
-      timestamp: new Date().toISOString(),
-    });
+    const rawMessage = err instanceof Error ? err.message : String(err);
+    const retryable = isRetryableRenderError(err);
+    const willRetry = retryable && !isFinalAttempt;
+    console.error(
+      `[worker:render] clip=${clipId} failed (attempt=${options?.attemptNumber ?? 1}/${options?.maxAttempts ?? 1}, retryable=${retryable}, willRetry=${willRetry}):`,
+      err instanceof Error ? err.stack || err.message : String(err),
+    );
+
+    if (!willRetry) {
+      const userMessage = formatUserFriendlyError(rawMessage, {
+        context: "export",
+      }).slice(0, 500);
+      await withFirestoreRetry(
+        () =>
+          db
+            .collection(COLLECTIONS.clips)
+            .doc(clipId)
+            .update({ status: "failed", error_message: userMessage }),
+        { label: `render:markFailed:${clipId}`, maxAttempts: 3 },
+      ).catch(() => {});
+      await publishProjectEventBestEffort({
+        type: "clip.progress",
+        projectId,
+        clipId,
+        status: "failed",
+        percent: 0,
+        errorMessage: userMessage,
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    if (!retryable && !(err instanceof UnrecoverableError)) {
+      throw new UnrecoverableError(rawMessage);
+    }
     throw err;
   } finally {
     await rm(workDir, { recursive: true, force: true });

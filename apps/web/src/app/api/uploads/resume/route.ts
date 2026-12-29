@@ -1,13 +1,17 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { ALLOWED_VIDEO_MIME_TYPES } from "@clipstack/shared";
+import { nowIso } from "@clipstack/shared/firestore";
 import {
-  findActiveMultipartUploadId,
   getPresignedUploadPartUrl,
-  listMultipartUploadParts,
+  initMultipartUpload,
 } from "@clipstack/shared/storage";
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { COLLECTIONS, db } from "@/lib/db";
+import { validateResumeFileMatch } from "@/lib/multipart-upload";
+import { resolveR2MultipartUploadState } from "@/lib/upload-server";
 import {
+  getUserPlanAndCreditSummary,
   requireProjectRole,
   resolveProjectAccess,
 } from "@/lib/workspace";
@@ -17,41 +21,17 @@ const PART_URL_EXPIRES_IN_SECONDS = 6 * 3600;
 const uploadResumeSchema = z.object({
   projectId: z.string().uuid(),
   uploadId: z.string().min(1).optional(),
+  filename: z.string().trim().min(1).max(255).optional(),
   sizeBytes: z.number().int().positive(),
+  lastModified: z.number().int().nonnegative().optional(),
+  mimeType: z.enum(ALLOWED_VIDEO_MIME_TYPES).optional(),
   partSize: z.number().int().positive().optional(),
+  restart: z.boolean().optional(),
 });
 
-function inferPartSizeBytes(params: {
-  storedPartSize?: unknown;
-  requestedPartSize?: number;
-  uploadedParts: Array<{ partNumber: number; size: number }>;
-  totalSizeBytes: number;
-}): number {
-  if (
-    typeof params.storedPartSize === "number" &&
-    Number.isFinite(params.storedPartSize) &&
-    params.storedPartSize >= 5 * 1024 * 1024
-  ) {
-    return params.storedPartSize;
-  }
-  if (
-    typeof params.requestedPartSize === "number" &&
-    Number.isFinite(params.requestedPartSize) &&
-    params.requestedPartSize >= 5 * 1024 * 1024
-  ) {
-    return params.requestedPartSize;
-  }
-  // Infer from the first non-final uploaded part in R2 (all non-final multipart chunks have equal size)
-  const sorted = [...params.uploadedParts].sort(
-    (a, b) => a.partNumber - b.partNumber,
-  );
-  const fullPart = sorted.find(
-    (p) => p.size >= 5 * 1024 * 1024 && p.size % (1024 * 1024) === 0,
-  );
-  if (fullPart) return fullPart.size;
-  if (params.totalSizeBytes <= 100 * 1024 * 1024) return 8 * 1024 * 1024;
-  if (params.totalSizeBytes <= 500 * 1024 * 1024) return 16 * 1024 * 1024;
-  return 32 * 1024 * 1024;
+function chooseRestartPartSizeBytes(sizeBytes: number): number {
+  if (sizeBytes <= 500 * 1024 * 1024) return 8 * 1024 * 1024;
+  return 16 * 1024 * 1024;
 }
 
 export async function POST(request: Request) {
@@ -68,8 +48,16 @@ export async function POST(request: Request) {
       );
     }
 
-    const { projectId, uploadId: requestedUploadId, sizeBytes, partSize: requestedPartSize } =
-      parsed.data;
+    const {
+      projectId,
+      uploadId: requestedUploadId,
+      filename,
+      sizeBytes,
+      lastModified,
+      mimeType,
+      partSize: requestedPartSize,
+      restart,
+    } = parsed.data;
 
     const access = await resolveProjectAccess(auth.user.id, projectId);
     if (!access) {
@@ -88,84 +76,171 @@ export async function POST(request: Request) {
       );
     }
 
-    const projSnap = await db.collection(COLLECTIONS.projects).doc(projectId).get();
+    const projRef = db.collection(COLLECTIONS.projects).doc(projectId);
+    const projSnap = await projRef.get();
     const projData = (projSnap.data() ?? {}) as Record<string, unknown>;
+
+    const storedName =
+      typeof projData.upload_file_name === "string" && projData.upload_file_name.trim()
+        ? projData.upload_file_name
+        : null;
     const storedSize =
-      typeof projData.upload_file_size === "number"
+      typeof projData.upload_file_size === "number" &&
+      Number.isFinite(projData.upload_file_size)
         ? projData.upload_file_size
         : null;
-    if (storedSize !== null && storedSize !== sizeBytes) {
+    const storedLastModified =
+      typeof projData.upload_file_last_modified === "number" &&
+      Number.isFinite(projData.upload_file_last_modified)
+        ? projData.upload_file_last_modified
+        : null;
+    const storedUploadId =
+      typeof projData.upload_id === "string" && projData.upload_id.trim()
+        ? projData.upload_id.trim()
+        : null;
+    const storedPartSize =
+      typeof projData.upload_part_size === "number" &&
+      Number.isFinite(projData.upload_part_size)
+        ? projData.upload_part_size
+        : null;
+
+    if (restart) {
+      const summary = await getUserPlanAndCreditSummary(
+        auth.user.id,
+        access.project.team_id ?? null,
+      );
+      if (sizeBytes > summary.planConfig.maxImportFileSizeBytes) {
+        const maxGiB = (
+          summary.planConfig.maxImportFileSizeBytes /
+          (1024 * 1024 * 1024)
+        ).toFixed(1);
+        return NextResponse.json(
+          {
+            error: `File exceeds the ${maxGiB} GiB upload limit on the ${summary.planConfig.label} plan.`,
+          },
+          { status: 413 },
+        );
+      }
+
+      const partSize = chooseRestartPartSizeBytes(sizeBytes);
+      const totalParts = Math.max(1, Math.ceil(sizeBytes / partSize));
+      const newUploadId = await initMultipartUpload(
+        access.project.source_r2_key,
+        mimeType || "video/mp4",
+      );
+      await projRef.update({
+        upload_id: newUploadId,
+        upload_part_size: partSize,
+        upload_file_name: filename ?? storedName ?? null,
+        upload_file_size: sizeBytes,
+        upload_file_last_modified:
+          typeof lastModified === "number" ? lastModified : null,
+        progress_percent: 0,
+        progress_label: null,
+        error_message: null,
+        updated_at: nowIso(),
+      });
+
+      const expiresAt = new Date(
+        Date.now() + PART_URL_EXPIRES_IN_SECONDS * 1000,
+      ).toISOString();
+      const parts = await Promise.all(
+        Array.from({ length: totalParts }, async (_, idx) => {
+          const partNumber = idx + 1;
+          const url = await getPresignedUploadPartUrl(
+            access.project.source_r2_key!,
+            newUploadId,
+            partNumber,
+            PART_URL_EXPIRES_IN_SECONDS,
+          );
+          return { partNumber, url };
+        }),
+      );
+
+      return NextResponse.json({
+        projectId,
+        uploadId: newUploadId,
+        key: access.project.source_r2_key,
+        partSize,
+        totalParts,
+        completedParts: {},
+        uploadedPartsCount: 0,
+        uploadedBytes: 0,
+        percent: 0,
+        parts,
+        expiresAt,
+        restarted: true,
+      });
+    }
+
+    // Verify file identity (name, size, lastModified) against the original upload
+    const match = validateResumeFileMatch(
+      {
+        name: filename ?? storedName ?? "",
+        size: sizeBytes,
+        lastModified:
+          typeof lastModified === "number"
+            ? lastModified
+            : storedLastModified ?? 0,
+      },
+      {
+        fileName: filename ? storedName : null,
+        fileSize: storedSize,
+        fileLastModified:
+          typeof lastModified === "number" ? storedLastModified : null,
+      },
+    );
+    if (!match.ok) {
       return NextResponse.json(
         {
-          error:
-            "The selected file size does not match the original upload. Please select the exact same video file to resume.",
+          error: match.reason,
+          code: "FILE_MISMATCH",
+          mismatchFields: match.mismatchFields,
         },
         { status: 400 },
       );
     }
 
-    let uploadId =
-      (typeof projData.upload_id === "string" && projData.upload_id.trim()) ||
-      requestedUploadId?.trim() ||
-      null;
+    const r2State = await resolveR2MultipartUploadState({
+      sourceKey: access.project.source_r2_key,
+      storedUploadId,
+      requestedUploadId,
+      fileSizeBytes: sizeBytes,
+      storedPartSize,
+      requestedPartSize,
+    });
 
-    if (!uploadId) {
-      uploadId = await findActiveMultipartUploadId(access.project.source_r2_key);
-    }
-
-    if (!uploadId) {
+    if (!r2State.active || !r2State.uploadId || !r2State.partSize || !r2State.totalParts) {
       return NextResponse.json(
         {
           error:
-            "The previous upload session has expired in storage. Please start a fresh upload.",
+            "The previous upload session has expired in storage. Start a fresh upload to continue.",
           code: "UPLOAD_SESSION_EXPIRED",
         },
         { status: 410 },
       );
     }
 
-    let uploadedParts: Array<{ partNumber: number; etag: string; size: number }>;
-    try {
-      uploadedParts = await listMultipartUploadParts(
-        access.project.source_r2_key,
-        uploadId,
-      );
-    } catch (err) {
-      const code = (err as { name?: string; Code?: string })?.name ??
-        (err as { Code?: string })?.Code;
-      if (code === "NoSuchUpload") {
-        return NextResponse.json(
-          {
-            error:
-              "The previous upload session has expired in storage. Please start a fresh upload.",
-            code: "UPLOAD_SESSION_EXPIRED",
-          },
-          { status: 410 },
-        );
-      }
-      throw err;
+    // Persist discovered uploadId / missing file metadata so subsequent checks stay in sync
+    const syncPatch: Record<string, unknown> = {};
+    if (r2State.uploadId !== storedUploadId) {
+      syncPatch.upload_id = r2State.uploadId;
     }
-
-    const partSize = inferPartSizeBytes({
-      storedPartSize: projData.upload_part_size,
-      requestedPartSize,
-      uploadedParts,
-      totalSizeBytes: sizeBytes,
-    });
-    const totalParts = Math.max(1, Math.ceil(sizeBytes / partSize));
-
-    const completedParts: Record<number, string> = {};
-    for (const part of uploadedParts) {
-      const expectedStart = (part.partNumber - 1) * partSize;
-      const expectedSize = Math.min(partSize, Math.max(0, sizeBytes - expectedStart));
-      // Only trust parts whose size matches the selected file's exact byte slice
-      if (
-        part.partNumber >= 1 &&
-        part.partNumber <= totalParts &&
-        part.size === expectedSize
-      ) {
-        completedParts[part.partNumber] = part.etag;
-      }
+    if (!storedPartSize && r2State.partSize) {
+      syncPatch.upload_part_size = r2State.partSize;
+    }
+    if (!storedName && filename) {
+      syncPatch.upload_file_name = filename;
+    }
+    if (!storedSize) {
+      syncPatch.upload_file_size = sizeBytes;
+    }
+    if (!storedLastModified && typeof lastModified === "number" && lastModified > 0) {
+      syncPatch.upload_file_last_modified = lastModified;
+    }
+    if (Object.keys(syncPatch).length > 0) {
+      syncPatch.updated_at = nowIso();
+      await projRef.update(syncPatch).catch(() => {});
     }
 
     const expiresAt = new Date(
@@ -173,14 +248,14 @@ export async function POST(request: Request) {
     ).toISOString();
 
     const parts = await Promise.all(
-      Array.from({ length: totalParts }, async (_, idx) => {
+      Array.from({ length: r2State.totalParts }, async (_, idx) => {
         const partNumber = idx + 1;
-        if (completedParts[partNumber]) {
+        if (r2State.completedParts[partNumber]) {
           return { partNumber, url: "" };
         }
         const url = await getPresignedUploadPartUrl(
           access.project.source_r2_key!,
-          uploadId!,
+          r2State.uploadId!,
           partNumber,
           PART_URL_EXPIRES_IN_SECONDS,
         );
@@ -190,21 +265,22 @@ export async function POST(request: Request) {
 
     return NextResponse.json({
       projectId,
-      uploadId,
+      uploadId: r2State.uploadId,
       key: access.project.source_r2_key,
-      partSize,
-      totalParts,
-      completedParts,
+      partSize: r2State.partSize,
+      totalParts: r2State.totalParts,
+      completedParts: r2State.completedParts,
+      uploadedPartsCount: r2State.uploadedPartsCount,
+      uploadedBytes: r2State.uploadedBytes,
+      percent: r2State.percent ?? 0,
       parts,
       expiresAt,
+      restarted: false,
     });
   } catch (err) {
     console.error("[POST /api/uploads/resume]", err);
     return NextResponse.json(
-      {
-        error:
-          err instanceof Error ? err.message : "Failed to resume upload session",
-      },
+      { error: err instanceof Error ? err.message : "Failed to resume upload" },
       { status: 500 },
     );
   }

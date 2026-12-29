@@ -4,7 +4,7 @@ const INTERNAL_HOST_OR_STACK_RE =
   /r2\.cloudflarestorage\.com|amazonaws\.com|redis\.io|upstash\.io|neon\.tech|firestore\.googleapis\.com|firebaseio\.com|securetoken\.googleapis\.com|\n\s+at\s+\S+/i;
 
 const NETWORK_ERROR_RE =
-  /\baborted\b|ECONNRESET|ECONNABORTED|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE|TIMEOUTERROR|NETWORKINGERROR|socket hang up|premature close|fetch failed|failed to fetch|network(?: error)?|timeout|timed out|terminated|offline|stream isn't writeable|enableofflinequeue|cors request did not succeed|status code:\s*\(null\)|getaddrinfo|connection (?:reset|refused|lost|dropped|closed|error)/i;
+  /\baborted\b|14\s+unavailable|\bunavailable\b|deadline[ _]?exceeded|no connection established|ECONNRESET|ECONNABORTED|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE|TIMEOUTERROR|NETWORKINGERROR|socket hang up|premature close|fetch failed|failed to fetch|network(?: error)?|timeout|timed out|terminated|offline|stream isn't writeable|enableofflinequeue|cors request did not succeed|status code:\s*\(null\)|getaddrinfo|connection (?:reset|refused|lost|dropped|closed|error)/i;
 
 const MISSING_FILE_RE = /specified key does not exist|NoSuchKey|key not found/i;
 
@@ -60,9 +60,9 @@ export function formatUserFriendlyError(
       return "Your internet connection dropped while uploading. Check your connection and click Retry to continue.";
     }
     if (context === "export") {
-      return "A temporary connection issue interrupted export. Click Try again to export your clip.";
+      return "Connection problem, please retry";
     }
-    return "A temporary connection issue interrupted processing. Your video is saved — click Try again to restart.";
+    return "Connection problem, please retry";
   }
 
   if (MISSING_FILE_RE.test(raw)) {
@@ -90,12 +90,15 @@ export function formatUserFriendlyError(
       return "Upload couldn't finish. Check your internet connection and click Retry to continue.";
     }
     if (context === "export") {
-      return "Export couldn't finish due to a temporary issue. Click Try again to export your clip.";
+      return "Connection problem, please retry";
     }
-    return "Processing ran into a temporary issue. Your video is saved — click Try again to restart.";
+    return "Connection problem, please retry";
   }
+
+  // Strip any empty trailing gRPC "Resolution note:" suffix if a message falls through
+  const cleaned = raw.replace(/\s*\.?\s*Resolution note:\s*$/i, "").trim();
 
   // Keep already-friendly product messages (e.g. credit balance, duration limit,
   // rights checks, or preview validation messages).
-  return raw;
+  return cleaned || "Connection problem, please retry";
 }

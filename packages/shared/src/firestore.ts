@@ -209,7 +209,9 @@ export async function batchDeleteRefs(
     for (const ref of chunk) {
       batch.delete(ref);
     }
-    await batch.commit();
+    await withFirestoreRetry(() => batch.commit(), {
+      label: "firestore:batchDeleteRefs",
+    });
     deleted += chunk.length;
   }
   return deleted;
@@ -217,19 +219,75 @@ export async function batchDeleteRefs(
 
 /**
  * Returns `true` if an error looks like a transient Firestore/gRPC error
- * (unavailable, deadline exceeded, aborted transaction).
+ * (unavailable, deadline exceeded, aborted transaction, resource exhausted,
+ * or transient socket/DNS timeout).
  */
 export function isTransientFirestoreError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   const code = (err as { code?: unknown }).code;
-  if (code === 14 || code === 4 || code === 10) return true; // UNAVAILABLE, DEADLINE_EXCEEDED, ABORTED
+  if (
+    code === 14 ||
+    code === 4 ||
+    code === 10 ||
+    code === 8 ||
+    code === "UNAVAILABLE" ||
+    code === "DEADLINE_EXCEEDED" ||
+    code === "ABORTED" ||
+    code === "RESOURCE_EXHAUSTED"
+  ) {
+    return true;
+  }
   const msg =
     err instanceof Error
       ? err.message
       : String((err as { message?: unknown }).message ?? "");
-  return /unavailable|deadline exceeded|econnreset|etimedout|socket hang up|aborted/i.test(
+  return /14\s+unavailable|unavailable|deadline[ _]?exceeded|no connection established|econnreset|econnrefused|etimedout|epipe|eai_again|enotfound|socket hang up|aborted/i.test(
     msg,
   );
+}
+
+export interface RetryWithBackoffOptions {
+  label?: string;
+  maxAttempts?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/**
+ * Retries a Firestore operation with exponential backoff + jitter on transient
+ * gRPC / network errors (e.g. `14 UNAVAILABLE`, `ETIMEDOUT`, `DEADLINE_EXCEEDED`).
+ */
+export async function withFirestoreRetry<T>(
+  operation: () => Promise<T>,
+  opts?: RetryWithBackoffOptions,
+): Promise<T> {
+  const maxAttempts = Math.max(1, opts?.maxAttempts ?? 5);
+  const baseDelayMs = Math.max(50, opts?.baseDelayMs ?? 1000);
+  const maxDelayMs = Math.max(baseDelayMs, opts?.maxDelayMs ?? 15_000);
+  const label = opts?.label ?? "firestore";
+  const sleep =
+    opts?.sleep ??
+    ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+
+  let attempt = 0;
+  while (true) {
+    attempt += 1;
+    try {
+      return await operation();
+    } catch (err) {
+      if (attempt >= maxAttempts || !isTransientFirestoreError(err)) {
+        throw err;
+      }
+      const expDelay = Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1));
+      const jitter = Math.floor(Math.random() * Math.min(500, expDelay * 0.25));
+      const delay = expDelay + jitter;
+      console.warn(
+        `[${label}] Transient Firestore error (${err instanceof Error ? err.message : String(err)}); retrying attempt ${attempt + 1}/${maxAttempts} in ${delay}ms...`,
+      );
+      await sleep(delay);
+    }
+  }
 }
 
 /**
@@ -249,7 +307,9 @@ export async function getDocsByIds<T = Record<string, unknown>>(
   const col = db.collection(collectionName);
   for (const chunk of chunkArray(uniqueIds, 200)) {
     const refs = chunk.map((id) => col.doc(id));
-    const snaps = await db.getAll(...refs);
+    const snaps = await withFirestoreRetry(() => db.getAll(...refs), {
+      label: "firestore:getDocsByIds",
+    });
     for (const snap of snaps) {
       if (snap.exists) {
         result.set(snap.id, { id: snap.id, ...(snap.data() as Record<string, unknown>) } as T);
