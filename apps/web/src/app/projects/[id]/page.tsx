@@ -38,6 +38,7 @@ import {
   hasPlanFeature,
   inspectTranscriptTiming,
   interpolateTrackX,
+  isClipPatchRenderAffecting,
   isFillerWord,
   isSplitScreenPlanFresh,
   type LayoutMode,
@@ -137,6 +138,7 @@ interface ClipItem {
   status: ClipStatus;
   error_message?: string | null;
   export_signature?: string | null;
+  edited_since_export?: boolean;
   output_url: string | null;
   preview_url: string | null;
   srt_url: string | null;
@@ -295,6 +297,11 @@ function applyOptimisticClipPatch(clip: ClipItem, patch: ClipPatch): ClipItem {
       }
     : edit;
 
+  const renderAffectingEdit = isClipPatchRenderAffecting(patch);
+  const nextEditedSinceExport =
+    clip.edited_since_export === true ||
+    (Boolean(clip.output_url) && renderAffectingEdit);
+
   return {
     ...clip,
     title: patch.title ?? clip.title,
@@ -308,6 +315,7 @@ function applyOptimisticClipPatch(clip: ClipItem, patch: ClipPatch): ClipItem {
     },
     caption_preset: nextCaptionPreset,
     edit_data: nextEdit,
+    ...(clip.output_url ? { edited_since_export: nextEditedSinceExport } : {}),
   };
 }
 
@@ -1941,6 +1949,17 @@ export default function ProjectStudioPage() {
         body: JSON.stringify({ words: nextWords }),
       });
       if (res.ok) {
+        const data = (await res.json()) as {
+          edited_clip_ids?: string[];
+        };
+        if (Array.isArray(data.edited_clip_ids) && data.edited_clip_ids.length > 0) {
+          const editedSet = new Set(data.edited_clip_ids);
+          setClips((prev) =>
+            prev.map((c) =>
+              editedSet.has(c.id) ? { ...c, edited_since_export: true } : c,
+            ),
+          );
+        }
         setTranscriptSaveState("saved");
       } else {
         setTranscriptSaveState("idle");
@@ -2807,7 +2826,11 @@ export default function ProjectStudioPage() {
     isMovingTrack || activeClip?.crop_config?.autoTrack === true;
   const activeExportKeyframes = activeClip?.edit_data?.reframe?.keyframes;
   const activeClipMatchesExport = useMemo(() => {
-    if (!activeClip?.export_signature || !activeExportKeyframes?.length) {
+    if (
+      !activeClip?.export_signature ||
+      !activeExportKeyframes?.length ||
+      activeClip.edited_since_export === true
+    ) {
       return false;
     }
     const sig = computeClipExportSignature({
@@ -2826,6 +2849,7 @@ export default function ProjectStudioPage() {
       style_id:
         activeClip.edit_data?.captions?.style_id ?? activeClip.caption_preset,
       transitions: activeClip.edit_data?.transitions,
+      words,
     });
     return sig === activeClip.export_signature;
   }, [
@@ -2837,6 +2861,7 @@ export default function ProjectStudioPage() {
     xOffsetRatio,
     isMovingTrack,
     activeExportKeyframes,
+    words,
   ]);
   const activeCutIndex = useMemo(() => {
     if (activeSegments.length === 0) return 0;
@@ -3224,7 +3249,7 @@ export default function ProjectStudioPage() {
     <div className="relative min-h-screen bg-[#ececea] text-[#111111]">
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-x-0 top-0 h-72 bg-gradient-to-b from-[#e3e3e1]/80 to-transparent"
+        className="studio-header-fade pointer-events-none absolute inset-x-0 top-0 h-72 bg-gradient-to-b from-[#e3e3e1]/80 to-transparent dark:hidden"
       />
 
       <div className="relative z-10 flex min-h-screen flex-col">
@@ -6701,11 +6726,13 @@ export default function ProjectStudioPage() {
                                       moving_subject_track: clipMovingTrack,
                                       style_id: clipStyleId,
                                       transitions: clip.edit_data?.transitions,
+                                      words,
                                     });
                                     const editedSinceExport =
                                       hasExportedFile &&
-                                      Boolean(clip.export_signature) &&
-                                      clip.export_signature !== currentExportSig;
+                                      (clip.edited_since_export === true ||
+                                        (Boolean(clip.export_signature) &&
+                                          clip.export_signature !== currentExportSig));
                                     const isFailed = clip.status === "failed";
                                     const isExportedUnchanged =
                                       clip.status === "completed" &&

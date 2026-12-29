@@ -5,6 +5,7 @@ import Link from "next/link";
 import { Icon } from "@iconify/react";
 import { getImportConfig, isAdminEmail } from "@clipstack/shared";
 import { useAuth } from "@/components/AuthProvider";
+import { LogoMark } from "@/components/LogoMark";
 import { ThemeToggle } from "@/components/ThemeToggle";
 
 export default function ReportContentPage() {
@@ -61,12 +62,7 @@ export default function ReportContentPage() {
   return (
     <div className="min-h-screen bg-[#ececea] text-[#111111]">
       <header className="mx-auto flex max-w-[884px] items-center justify-between px-5 py-6">
-        <Link
-          href="/"
-          className="text-xl font-semibold tracking-tight text-[#f2503f]"
-        >
-          ClipStack<span className="text-[#111111]">.</span>
-        </Link>
+        <LogoMark href="/" heightClass="h-[22px] sm:h-[26px]" />
         <div className="flex items-center gap-3 text-sm text-[#6f6f6d]">
           <ThemeToggle compact />
           <Link href="/terms" className="hover:text-[#111111]">
@@ -192,7 +188,7 @@ export default function ReportContentPage() {
           </section>
 
           <aside className="space-y-4 md:col-span-5">
-            <div className="rounded-[28px] bg-[#111111] p-7 text-white">
+            <div className="dark-surface-stay rounded-[28px] bg-[#111111] p-7 text-white">
               <p className="font-mono-tech text-[10px] uppercase tracking-wider text-white/50">
                 Direct Rights Contact
               </p>

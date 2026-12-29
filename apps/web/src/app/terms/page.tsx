@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { getImportConfig, PLAN_CONFIG } from "@clipstack/shared";
+import { LogoMark } from "@/components/LogoMark";
 import { ThemeToggle } from "@/components/ThemeToggle";
 
 export default function TermsPage() {
@@ -8,12 +9,7 @@ export default function TermsPage() {
   return (
     <div className="min-h-screen bg-[#ececea] text-[#111111]">
       <header className="mx-auto flex max-w-[884px] items-center justify-between px-5 py-6">
-        <Link
-          href="/"
-          className="text-xl font-semibold tracking-tight text-[#f2503f]"
-        >
-          ClipStack<span className="text-[#111111]">.</span>
-        </Link>
+        <LogoMark href="/" heightClass="h-[22px] sm:h-[26px]" />
         <div className="flex items-center gap-4 text-sm text-[#6f6f6d]">
           <ThemeToggle compact />
           <Link href="/report" className="hover:text-[#111111]">

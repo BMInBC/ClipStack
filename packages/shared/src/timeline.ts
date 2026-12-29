@@ -488,6 +488,36 @@ export function buildProjectEditTimeline(input: {
   };
 }
 
+function computeCaptionTextHash(
+  words: WordToken[] | undefined,
+  segments: ClipSegment[],
+): string {
+  if (!Array.isArray(words) || words.length === 0 || segments.length === 0) {
+    return "";
+  }
+  let h = 2166136261; // FNV-1a 32-bit offset basis
+  for (const seg of segments) {
+    const startSec = seg.start_sec;
+    const endSec = seg.end_sec;
+    for (let i = 0; i < words.length; i++) {
+      if (typeof seg.start_word_idx === "number" && i < seg.start_word_idx) continue;
+      if (typeof seg.end_word_idx === "number" && i > seg.end_word_idx) continue;
+      const t = words[i]!;
+      if (t.e <= startSec || t.s >= endSec) continue;
+      const text = t.w.trim();
+      for (let c = 0; c < text.length; c++) {
+        h ^= text.charCodeAt(c);
+        h = Math.imul(h, 16777619);
+      }
+      h ^= 32; // word separator
+      h = Math.imul(h, 16777619);
+    }
+    h ^= 124; // segment separator '|'
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
 /**
  * Deterministic signature of all render-affecting clip settings.
  * Stored on render completion so the studio UI can distinguish
@@ -503,6 +533,7 @@ export function computeClipExportSignature(input: {
   moving_subject_track?: boolean;
   style_id?: string;
   transitions?: CutTransitionSetting[];
+  words?: WordToken[];
 }): string {
   const aspect: AspectRatio = input.aspect ?? "9:16";
   const segs = input.segments.map((s) => [toMs(s.start_sec), toMs(s.end_sec)]);
@@ -511,6 +542,10 @@ export function computeClipExportSignature(input: {
   const transitions = normalizeCutTransitions(input.transitions, segs.length).map(
     (t) => [t.cut_index, t.mode, t.crossfade_ms ?? 0],
   );
+  const captionHash =
+    input.words !== undefined
+      ? computeCaptionTextHash(input.words, input.segments)
+      : undefined;
   return JSON.stringify({
     v: 1,
     s: segs,
@@ -522,5 +557,46 @@ export function computeClipExportSignature(input: {
     mt: Boolean(input.moving_subject_track),
     cs: (input.style_id ?? "karaoke_lime").trim(),
     tr: transitions,
+    ...(captionHash !== undefined ? { tw: captionHash } : {}),
   });
+}
+
+/**
+ * Returns true if a clip patch touches any setting that changes the rendered MP4.
+ * Title-only renames and metadata updates return false.
+ */
+export function isClipPatchRenderAffecting(patch: {
+  segments?: unknown;
+  start_sec?: unknown;
+  end_sec?: unknown;
+  start_ms?: unknown;
+  end_ms?: unknown;
+  reset_boundaries?: boolean;
+  layout_mode?: unknown;
+  aspect_ratio?: unknown;
+  resolution?: unknown;
+  crop_config?: unknown;
+  crop_by_aspect?: unknown;
+  moving_subject_track?: unknown;
+  caption_preset?: unknown;
+  style_id?: unknown;
+  transitions?: unknown;
+}): boolean {
+  return Boolean(
+    patch.segments !== undefined ||
+      patch.start_sec !== undefined ||
+      patch.end_sec !== undefined ||
+      patch.start_ms !== undefined ||
+      patch.end_ms !== undefined ||
+      patch.reset_boundaries === true ||
+      patch.layout_mode !== undefined ||
+      patch.aspect_ratio !== undefined ||
+      patch.resolution !== undefined ||
+      patch.crop_config !== undefined ||
+      patch.crop_by_aspect !== undefined ||
+      patch.moving_subject_track !== undefined ||
+      patch.caption_preset !== undefined ||
+      patch.style_id !== undefined ||
+      patch.transitions !== undefined,
+  );
 }

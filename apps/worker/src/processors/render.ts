@@ -1093,6 +1093,7 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
       moving_subject_track: editData.reframe.moving_subject_track,
       style_id: editData.captions.style_id || row.caption_preset,
       transitions: editData.transitions,
+      words,
     });
 
     const clipRef = db.collection(COLLECTIONS.clips).doc(clipId);
@@ -1107,6 +1108,7 @@ export async function processRenderJob(payload: RenderJobPayload): Promise<void>
         output_r2_key: outputKey,
         srt_r2_key: srtKey,
         export_signature: exportSignature,
+        edited_since_export: false,
         edit_data: {
           ...latestEdit,
           reframe: {

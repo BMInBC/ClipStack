@@ -413,7 +413,7 @@ export default function AdminReportsPage() {
 
             {/* KPI Summary Cards */}
             <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-              <div className="rounded-[24px] bg-[#111111] p-5 text-white">
+              <div className="dark-surface-stay rounded-[24px] bg-[#111111] p-5 text-white">
                 <p className="font-mono-tech text-[10px] uppercase tracking-wider text-white/55">
                   Total Users
                 </p>

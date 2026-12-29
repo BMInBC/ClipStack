@@ -1183,7 +1183,7 @@ export default function DashboardPage() {
 
               {/* Progress / Error */}
               {(uploading || hasResumableSession) && (
-                <div className="mt-5 rounded-xl border border-black/10 bg-[#111111] p-4 text-white">
+                <div className="dark-surface-stay mt-5 rounded-xl border border-black/10 bg-[#111111] p-4 text-white">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium">
                     <span className="text-white/85">{uploadStatusText}</span>
                     <span className="font-mono-tech font-bold text-[#f2503f]">

@@ -6,6 +6,7 @@ import {
   type ClipEditData,
   type ClipSegment,
   clipUpdateSchema,
+  computeClipExportSignature,
   extractClipOwnText,
   getPlanConfig,
   hasPlanFeature,
@@ -406,6 +407,47 @@ export async function PATCH(
       }
     }
 
+    const hasExportedFile = Boolean(cData.output_r2_key);
+    const prevEditData = normalizeClipEditData({
+      raw: current.edit_data,
+      startSec: currentStartSec,
+      endSec: currentEndSec,
+      segments: currentSegments,
+      layoutMode: current.layout_mode,
+      xOffsetRatio: current.crop_config?.xOffsetRatio,
+      autoTrack: current.crop_config?.autoTrack,
+      captionPreset: current.caption_preset,
+    });
+    const prevAspect = prevEditData.output.aspect;
+    const prevExportSig = computeClipExportSignature({
+      segments: currentSegments,
+      layout_mode: current.layout_mode,
+      aspect: prevAspect,
+      resolution: prevEditData.output.resolution,
+      crop: prevEditData.reframe.crops[prevAspect] ?? {
+        x: current.crop_config?.xOffsetRatio ?? 0.5,
+        y: 0.5,
+      },
+      auto_track: prevEditData.reframe.auto_track,
+      moving_subject_track: prevEditData.reframe.moving_subject_track,
+      style_id: prevEditData.captions.style_id || current.caption_preset,
+      transitions: prevEditData.transitions,
+    });
+    const nextExportSig = computeClipExportSignature({
+      segments: nextSegments,
+      layout_mode: nextLayoutMode,
+      aspect: nextAspect,
+      resolution: nextResolution,
+      crop: mergedCrops[nextAspect] ?? { x: nextCropConfig.xOffsetRatio, y: 0.5 },
+      auto_track: nextCropConfig.autoTrack,
+      moving_subject_track: nextMovingTrack,
+      style_id: nextCaptionPreset,
+      transitions: nextEditData.transitions,
+    });
+    const nextEditedSinceExport =
+      hasExportedFile &&
+      (cData.edited_since_export === true || prevExportSig !== nextExportSig);
+
     const clipRef = db.collection(COLLECTIONS.clips).doc(id);
     await clipRef.update({
       title: nextTitle,
@@ -416,6 +458,9 @@ export async function PATCH(
       crop_config: nextCropConfig,
       caption_preset: nextCaptionPreset,
       edit_data: nextEditData,
+      ...(hasExportedFile
+        ? { edited_since_export: nextEditedSinceExport }
+        : {}),
     });
     const updatedSnap = await clipRef.get();
     const clip: Record<string, unknown> | null = updatedSnap.exists
