@@ -20,9 +20,13 @@ import { StudioNav } from "@/components/StudioNav";
 import { YoutubeFileHelpPanel } from "@/components/YoutubeFileHelpPanel";
 import { formatBytes, formatTimecode } from "@/lib/format";
 import {
+  clearPersistedUploadMeta,
   makeUploadFileKey,
+  type PersistedUploadMeta,
+  readPersistedUploadMetas,
   type ResumableUploadSession,
   runMultipartUpload,
+  savePersistedUploadMeta,
 } from "@/lib/multipart-upload";
 import { consumePendingUploadFile } from "@/lib/pending-upload";
 
@@ -241,6 +245,13 @@ export default function DashboardPage() {
   const [uploadStatusText, setUploadStatusText] = useState("");
   const [uploadSession, setUploadSession] =
     useState<ResumableUploadSession | null>(null);
+  const [persistedUploads, setPersistedUploads] = useState<
+    Record<string, PersistedUploadMeta>
+  >({});
+  const [resumeTargetProjectId, setResumeTargetProjectId] = useState<
+    string | null
+  >(null);
+  const resumeFileInputRef = useRef<HTMLInputElement | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [planSummary, setPlanSummary] = useState<DashboardPlanSummary | null>(null);
   const [selectedTeamId, setSelectedTeamId] = useState<string>("");
@@ -265,21 +276,33 @@ export default function DashboardPage() {
         planSummary?: DashboardPlanSummary;
       };
       const storedUploads = readStoredUploadProgress();
+      const persistedMap = readPersistedUploadMetas();
+      setPersistedUploads(persistedMap);
       const mergedProjects = (data.projects || []).map((proj) => {
         if (proj.status === "uploading") {
           const saved = storedUploads[proj.id];
-          if (saved && Date.now() - saved.updatedAt < 6 * 3600 * 1000) {
+          const persisted = persistedMap[proj.id];
+          const bestPct = Math.max(
+            proj.progress_percent ?? 0,
+            saved && Date.now() - saved.updatedAt < 6 * 3600 * 1000
+              ? saved.percent
+              : 0,
+            persisted ? persisted.percent : 0,
+          );
+          if (bestPct > 0 || saved || persisted) {
             return {
               ...proj,
-              progress_percent: Math.max(
-                proj.progress_percent ?? 0,
-                saved.percent,
-              ),
-              progress_label: saved.label || proj.progress_label || null,
+              progress_percent: bestPct > 0 ? bestPct : proj.progress_percent,
+              progress_label:
+                persisted?.lastErrorReason ||
+                saved?.label ||
+                proj.progress_label ||
+                null,
             };
           }
-        } else if (storedUploads[proj.id]) {
-          clearStoredUploadProgress(proj.id);
+        } else {
+          if (storedUploads[proj.id]) clearStoredUploadProgress(proj.id);
+          if (persistedMap[proj.id]) clearPersistedUploadMeta(proj.id);
         }
         return proj;
       });
@@ -547,6 +570,326 @@ export default function DashboardPage() {
     }
   };
 
+  // Warn before closing or refreshing the tab while an upload is actively running
+  useEffect(() => {
+    if (!uploading) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue =
+        "Your video is still uploading. Leaving this tab will pause the upload.";
+      return e.returnValue;
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [uploading]);
+
+  const executeMultipartUpload = async (
+    fileToUpload: File,
+    activeSession: ResumableUploadSession,
+  ) => {
+    const fileKey = makeUploadFileKey(fileToUpload);
+    const persistSnapshot = (
+      snap: ResumableUploadSession,
+      percent: number,
+      lastErrorReason: string | null,
+    ) => {
+      const meta: PersistedUploadMeta = {
+        projectId: snap.projectId,
+        uploadId: snap.uploadId,
+        partSize: snap.partSize,
+        fileKey,
+        fileName: fileToUpload.name,
+        fileSize: fileToUpload.size,
+        uploadedParts: Object.keys(snap.completedParts).length,
+        totalParts: snap.parts.length,
+        percent: Math.min(99, Math.max(0, Math.round(percent))),
+        lastErrorReason,
+        updatedAt: Date.now(),
+      };
+      savePersistedUploadMeta(meta);
+      setPersistedUploads((prev) => ({ ...prev, [snap.projectId]: meta }));
+    };
+
+    const keptCount = Object.keys(activeSession.completedParts).length;
+    const keptBytes = activeSession.parts.reduce((sum, p) => {
+      if (!activeSession.completedParts[p.partNumber]) return sum;
+      const start = (p.partNumber - 1) * activeSession.partSize;
+      const end = Math.min(fileToUpload.size, start + activeSession.partSize);
+      return sum + Math.max(0, end - start);
+    }, 0);
+    const initialPct = Math.min(
+      99,
+      Math.round((keptBytes / Math.max(1, fileToUpload.size)) * 100),
+    );
+    activeSession.highestPercent = Math.max(
+      activeSession.highestPercent ?? 0,
+      initialPct,
+    );
+    setUploadPercent(initialPct);
+    setUploadBytesSent(keptBytes);
+    setUploadTotalBytes(fileToUpload.size);
+    setUploadEtaState("calculating");
+    setUploadEtaLabel("Calculating...");
+    setUploadStatusText(
+      keptCount > 0
+        ? `Resuming (${keptCount}/${activeSession.parts.length} parts kept)...`
+        : "Uploading your video...",
+    );
+    setUploadSession(activeSession);
+    persistSnapshot(activeSession, initialPct, null);
+
+    const refreshPartUrl = async (partNumber: number) => {
+      const res = await fetch("/api/uploads/sign-part", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          projectId: activeSession.projectId,
+          uploadId: activeSession.uploadId,
+          partNumber,
+        }),
+      });
+      const data = (await res.json()) as {
+        url?: string;
+        expiresAt?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.url) {
+        throw new Error(data.error || "Failed to refresh upload link");
+      }
+      return { url: data.url, expiresAt: data.expiresAt };
+    };
+
+    let latestPercent = initialPct;
+    const runResult = await runMultipartUpload({
+      file: fileToUpload,
+      session: activeSession,
+      refreshPartUrl,
+      maxConcurrency: 2,
+      degradedConcurrency: 1,
+      degradeAfterFailures: 2,
+      maxRetriesPerPart: 5,
+      baseRetryDelayMs: 1500,
+      onProgress: ({
+        percent,
+        bytesSent,
+        totalBytes,
+        etaState,
+        etaLabel,
+        statusText,
+      }) => {
+        latestPercent = percent;
+        setUploadPercent(percent);
+        setUploadBytesSent(bytesSent);
+        setUploadTotalBytes(totalBytes);
+        setUploadEtaState(etaState);
+        setUploadEtaLabel(etaLabel);
+        setUploadStatusText(statusText);
+        const rowLabel = etaLabel || statusText;
+        writeStoredUploadProgress(activeSession.projectId, percent, rowLabel);
+        setProjects((prev) =>
+          prev.map((item) =>
+            item.id === activeSession.projectId
+              ? {
+                  ...item,
+                  status: "uploading",
+                  progress_percent: Math.min(
+                    100,
+                    Math.max(0, Math.round(percent)),
+                  ),
+                  progress_label: rowLabel,
+                }
+              : item,
+          ),
+        );
+      },
+      onSessionUpdate: (snapshot) => {
+        setUploadSession(snapshot);
+        persistSnapshot(snapshot, latestPercent, null);
+      },
+    });
+
+    const finalSession: ResumableUploadSession = {
+      ...runResult.session,
+      completedParts: { ...runResult.session.completedParts },
+      failedPartNumbers: [...runResult.failedPartNumbers],
+    };
+    setUploadSession(finalSession);
+
+    if (!runResult.completedAll) {
+      const reason =
+        runResult.lastErrorMessage || "Network error during chunk upload";
+      const friendlyReason = formatUserFriendlyError(reason, {
+        context: "upload",
+      });
+      const stopReason = `${friendlyReason} (${runResult.uploadedParts}/${runResult.totalParts} parts saved)`;
+      persistSnapshot(finalSession, latestPercent, stopReason);
+      writeStoredUploadProgress(
+        finalSession.projectId,
+        latestPercent,
+        stopReason,
+      );
+      setUploadStatusText(
+        `${runResult.uploadedParts}/${runResult.totalParts} parts uploaded`,
+      );
+      setErrorMsg(
+        isInternalNetworkError(reason)
+          ? `${runResult.uploadedParts} of ${runResult.totalParts} parts uploaded. ${friendlyReason} Click Resume to finish only the remaining parts.`
+          : `${runResult.uploadedParts} of ${runResult.totalParts} parts uploaded — ${runResult.failedPartNumbers.length} failed (${friendlyReason}). Click Resume to upload only the remaining parts.`,
+      );
+      return;
+    }
+
+    const completedParts = Object.entries(runResult.session.completedParts)
+      .map(([pn, etag]) => ({
+        PartNumber: Number(pn),
+        ETag: etag,
+      }))
+      .sort((a, b) => a.PartNumber - b.PartNumber);
+
+    setUploadStatusText("Finishing upload...");
+    const completeRes = await fetch("/api/uploads/complete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        projectId: runResult.session.projectId,
+        uploadId: runResult.session.uploadId,
+        parts: completedParts,
+      }),
+    });
+
+    if (!completeRes.ok) {
+      const errData = (await completeRes.json()) as { error?: string };
+      const errReason =
+        errData.error || "Failed to complete multipart upload";
+      persistSnapshot(finalSession, latestPercent, errReason);
+      throw new Error(errReason);
+    }
+
+    setUploadPercent(100);
+    setUploadBytesSent(fileToUpload.size);
+    setUploadTotalBytes(fileToUpload.size);
+    setUploadEtaState("finishing");
+    setUploadEtaLabel("Finishing upload...");
+    clearStoredUploadProgress(runResult.session.projectId);
+    clearPersistedUploadMeta(runResult.session.projectId);
+    setPersistedUploads((prev) => {
+      const next = { ...prev };
+      delete next[runResult.session.projectId];
+      return next;
+    });
+    setUploadSession(null);
+    setSelectedFile(null);
+    setTitle("");
+    setRightsConfirmed(false);
+    await fetchProjects();
+    router.push(`/projects/${runResult.session.projectId}`);
+  };
+
+  const handleResumeStoppedProject = async (
+    projectId: string,
+    file?: File,
+  ) => {
+    if (uploading) return;
+    // Fast path: the exact file & session are still in memory
+    if (
+      !file &&
+      selectedFile &&
+      uploadSession &&
+      uploadSession.projectId === projectId
+    ) {
+      setErrorMsg(null);
+      setUploading(true);
+      try {
+        await executeMultipartUpload(selectedFile, {
+          ...uploadSession,
+          parts: uploadSession.parts.map((p) => ({ ...p })),
+          completedParts: { ...uploadSession.completedParts },
+          failedPartNumbers: [],
+        });
+      } catch (err) {
+        setErrorMsg(
+          formatUserFriendlyError(
+            err instanceof Error ? err.message : "Upload resume failed",
+            { context: "upload" },
+          ),
+        );
+      } finally {
+        setUploading(false);
+      }
+      return;
+    }
+
+    // After a page refresh: prompt the user to re-select the local video file
+    if (!file) {
+      setResumeTargetProjectId(projectId);
+      resumeFileInputRef.current?.click();
+      return;
+    }
+
+    setErrorMsg(null);
+    setUploading(true);
+    setSelectedFile(file);
+    try {
+      const persisted = persistedUploads[projectId];
+      const resumeRes = await fetch("/api/uploads/resume", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          projectId,
+          uploadId: persisted?.uploadId,
+          sizeBytes: file.size,
+          partSize: persisted?.partSize,
+        }),
+      });
+      const resumeData = (await resumeRes.json()) as {
+        error?: string;
+        projectId?: string;
+        uploadId?: string;
+        partSize?: number;
+        completedParts?: Record<number, string>;
+        parts?: Array<{ partNumber: number; url: string }>;
+        expiresAt?: string;
+      };
+      if (
+        !resumeRes.ok ||
+        !resumeData.projectId ||
+        !resumeData.uploadId ||
+        !resumeData.partSize ||
+        !resumeData.parts
+      ) {
+        throw new Error(resumeData.error || "Could not resume upload session");
+      }
+
+      const parsedExpiry = resumeData.expiresAt
+        ? Date.parse(resumeData.expiresAt)
+        : NaN;
+      const resumedSession: ResumableUploadSession = {
+        fileKey: makeUploadFileKey(file),
+        projectId: resumeData.projectId,
+        uploadId: resumeData.uploadId,
+        partSize: resumeData.partSize,
+        parts: resumeData.parts,
+        urlExpiresAtMs: Number.isFinite(parsedExpiry)
+          ? parsedExpiry
+          : Date.now() + 6 * 3600 * 1000,
+        completedParts: resumeData.completedParts ?? {},
+        failedPartNumbers: [],
+        highestPercent: persisted?.percent ?? 0,
+      };
+      await executeMultipartUpload(file, resumedSession);
+    } catch (err) {
+      setErrorMsg(
+        formatUserFriendlyError(
+          err instanceof Error ? err.message : "Failed to resume upload",
+          { context: "upload" },
+        ),
+      );
+    } finally {
+      setUploading(false);
+      setResumeTargetProjectId(null);
+    }
+  };
+
   const handleStartUpload = async () => {
     if (!selectedFile || uploading) return;
     if (!rightsConfirmed) {
@@ -569,26 +912,12 @@ export default function DashboardPage() {
       let activeSession: ResumableUploadSession;
 
       if (uploadSession && uploadSession.fileKey === fileKey) {
-        // Resume existing upload session so already-uploaded parts are never re-sent
         activeSession = {
           ...uploadSession,
           parts: uploadSession.parts.map((p) => ({ ...p })),
           completedParts: { ...uploadSession.completedParts },
           failedPartNumbers: [],
         };
-        const keptBytes = activeSession.parts.reduce((sum, p) => {
-          if (!activeSession.completedParts[p.partNumber]) return sum;
-          const start = (p.partNumber - 1) * activeSession.partSize;
-          const end = Math.min(selectedFile.size, start + activeSession.partSize);
-          return sum + Math.max(0, end - start);
-        }, 0);
-        setUploadBytesSent(keptBytes);
-        setUploadTotalBytes(selectedFile.size);
-        setUploadEtaState("calculating");
-        setUploadEtaLabel("Calculating...");
-        setUploadStatusText(
-          `Resuming (${Object.keys(activeSession.completedParts).length}/${activeSession.parts.length} parts kept)...`,
-        );
       } else {
         setUploadPercent(0);
         setUploadBytesSent(0);
@@ -652,130 +981,7 @@ export default function DashboardPage() {
         void fetchProjects();
       }
 
-      const refreshPartUrl = async (partNumber: number) => {
-        const res = await fetch("/api/uploads/sign-part", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            projectId: activeSession.projectId,
-            uploadId: activeSession.uploadId,
-            partNumber,
-          }),
-        });
-        const data = (await res.json()) as {
-          url?: string;
-          expiresAt?: string;
-          error?: string;
-        };
-        if (!res.ok || !data.url) {
-          throw new Error(data.error || "Failed to refresh upload link");
-        }
-        return { url: data.url, expiresAt: data.expiresAt };
-      };
-
-      const runResult = await runMultipartUpload({
-        file: selectedFile,
-        session: activeSession,
-        refreshPartUrl,
-        maxConcurrency: 2,
-        degradedConcurrency: 1,
-        degradeAfterFailures: 2,
-        maxRetriesPerPart: 5,
-        baseRetryDelayMs: 1500,
-        onProgress: ({
-          percent,
-          bytesSent,
-          totalBytes,
-          etaState,
-          etaLabel,
-          statusText,
-        }) => {
-          setUploadPercent(percent);
-          setUploadBytesSent(bytesSent);
-          setUploadTotalBytes(totalBytes);
-          setUploadEtaState(etaState);
-          setUploadEtaLabel(etaLabel);
-          setUploadStatusText(statusText);
-          const rowLabel = etaLabel || statusText;
-          writeStoredUploadProgress(activeSession.projectId, percent, rowLabel);
-          setProjects((prev) =>
-            prev.map((item) =>
-              item.id === activeSession.projectId
-                ? {
-                    ...item,
-                    status: "uploading",
-                    progress_percent: Math.min(
-                      100,
-                      Math.max(0, Math.round(percent)),
-                    ),
-                    progress_label: rowLabel,
-                  }
-                : item,
-            ),
-          );
-        },
-        onSessionUpdate: (snapshot) => {
-          setUploadSession(snapshot);
-        },
-      });
-
-      setUploadSession({
-        ...runResult.session,
-        completedParts: { ...runResult.session.completedParts },
-        failedPartNumbers: [...runResult.failedPartNumbers],
-      });
-
-      if (!runResult.completedAll) {
-        const reason = runResult.lastErrorMessage || "Network error during chunk upload";
-        const friendlyReason = formatUserFriendlyError(reason, {
-          context: "upload",
-        });
-        setUploadStatusText(
-          `${runResult.uploadedParts}/${runResult.totalParts} parts uploaded`,
-        );
-        setErrorMsg(
-          isInternalNetworkError(reason)
-            ? `${runResult.uploadedParts} of ${runResult.totalParts} parts uploaded. ${friendlyReason}`
-            : `${runResult.uploadedParts} of ${runResult.totalParts} parts uploaded — ${runResult.failedPartNumbers.length} failed (${friendlyReason}). Click Retry to upload only the remaining parts.`,
-        );
-        return;
-      }
-
-      const completedParts = Object.entries(runResult.session.completedParts)
-        .map(([pn, etag]) => ({
-          PartNumber: Number(pn),
-          ETag: etag,
-        }))
-        .sort((a, b) => a.PartNumber - b.PartNumber);
-
-      setUploadStatusText("Finishing upload...");
-      const completeRes = await fetch("/api/uploads/complete", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          projectId: runResult.session.projectId,
-          uploadId: runResult.session.uploadId,
-          parts: completedParts,
-        }),
-      });
-
-      if (!completeRes.ok) {
-        const errData = (await completeRes.json()) as { error?: string };
-        throw new Error(errData.error || "Failed to complete multipart upload");
-      }
-
-      setUploadPercent(100);
-      setUploadBytesSent(selectedFile.size);
-      setUploadTotalBytes(selectedFile.size);
-      setUploadEtaState("finishing");
-      setUploadEtaLabel("Finishing upload...");
-      clearStoredUploadProgress(runResult.session.projectId);
-      setUploadSession(null);
-      setSelectedFile(null);
-      setTitle("");
-      setRightsConfirmed(false);
-      await fetchProjects();
-      router.push(`/projects/${runResult.session.projectId}`);
+      await executeMultipartUpload(selectedFile, activeSession);
     } catch (err) {
       setErrorMsg(
         formatUserFriendlyError(
@@ -877,7 +1083,20 @@ export default function DashboardPage() {
   return (
     <div className="relative min-h-screen bg-[#ececea] text-[#111111]">
       <div className="relative z-10 flex min-h-screen flex-col">
-        <StudioNav />
+        <input
+        ref={resumeFileInputRef}
+        type="file"
+        accept="video/*"
+        className="hidden"
+        onChange={(e) => {
+          const picked = e.target.files?.[0];
+          e.target.value = "";
+          if (picked && resumeTargetProjectId) {
+            void handleResumeStoppedProject(resumeTargetProjectId, picked);
+          }
+        }}
+      />
+      <StudioNav />
 
         <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-8 sm:px-6 lg:px-8">
           {isAccountSuspended && (
@@ -1556,16 +1775,52 @@ export default function DashboardPage() {
                               proj.progress_label?.trim() || null;
 
                             if (isUploadStopped) {
+                              const persisted = persistedUploads[proj.id];
+                              const stopReason =
+                                persisted?.lastErrorReason ||
+                                proj.error_message ||
+                                (pct !== null
+                                  ? `Stopped at ${pct}% — connection interrupted`
+                                  : "Connection interrupted before upload finished");
+                              const hasInMemoryFile = Boolean(
+                                selectedFile &&
+                                  uploadSession?.projectId === proj.id,
+                              );
                               return (
-                                <div className="min-w-[140px] lg:min-w-0">
-                                  <span className="font-mono-tech inline-flex items-center gap-1.5 rounded-full border border-amber-300/70 bg-amber-50 px-2.5 py-0.5 text-[10px] font-bold uppercase text-amber-800">
-                                    <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-                                    Upload stopped
-                                  </span>
-                                  <p className="mt-1 truncate text-[10px] text-[#6f6f6d]">
-                                    {pct !== null
-                                      ? `Stopped at ${pct}% · re-upload or delete`
-                                      : "Re-upload or delete"}
+                                <div className="min-w-[160px] lg:min-w-0">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-mono-tech inline-flex items-center gap-1.5 rounded-full border border-amber-300/70 bg-amber-50 px-2.5 py-0.5 text-[10px] font-bold uppercase text-amber-800">
+                                      <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                                      Upload stopped
+                                    </span>
+                                    <button
+                                      type="button"
+                                      disabled={uploading}
+                                      title={
+                                        hasInMemoryFile
+                                          ? "Resume uploading remaining chunks"
+                                          : persisted?.fileName
+                                            ? `Select "${persisted.fileName}" to resume from ${persisted.uploadedParts}/${persisted.totalParts} saved chunks`
+                                            : "Select the original video file to resume from the last completed chunk"
+                                      }
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void handleResumeStoppedProject(proj.id);
+                                      }}
+                                      className="inline-flex items-center gap-1 rounded-full bg-[#111111] px-2.5 py-0.5 text-[10px] font-semibold text-white transition hover:bg-[#222222] disabled:opacity-50"
+                                    >
+                                      <Icon
+                                        icon="solar:play-linear"
+                                        className="h-3 w-3"
+                                      />
+                                      Resume
+                                    </button>
+                                  </div>
+                                  <p
+                                    className="mt-1 line-clamp-2 text-[10px] text-[#6f6f6d]"
+                                    title={stopReason}
+                                  >
+                                    {stopReason}
                                   </p>
                                 </div>
                               );

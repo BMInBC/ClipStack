@@ -17,9 +17,8 @@ import {
 } from "@/lib/workspace";
 
 function choosePartSizeBytes(sizeBytes: number): number {
-  if (sizeBytes <= 100 * 1024 * 1024) return 8 * 1024 * 1024;
-  if (sizeBytes <= 500 * 1024 * 1024) return 16 * 1024 * 1024;
-  return 32 * 1024 * 1024;
+  if (sizeBytes <= 500 * 1024 * 1024) return 8 * 1024 * 1024;
+  return 16 * 1024 * 1024;
 }
 
 export async function POST(request: Request) {
@@ -154,6 +153,16 @@ export async function POST(request: Request) {
     try {
       uploadId = await initMultipartUpload(key, mimeType);
       const totalParts = Math.max(1, Math.ceil(sizeBytes / partSize));
+      await db
+        .collection(COLLECTIONS.projects)
+        .doc(projectId)
+        .update({
+          upload_id: uploadId,
+          upload_part_size: partSize,
+          upload_file_name: filename,
+          upload_file_size: sizeBytes,
+          updated_at: nowIso(),
+        });
       parts = await Promise.all(
         Array.from({ length: totalParts }, async (_, idx) => {
           const partNumber = idx + 1;

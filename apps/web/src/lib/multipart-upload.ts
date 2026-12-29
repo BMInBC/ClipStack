@@ -41,6 +41,66 @@ export class PartUploadError extends Error {
   }
 }
 
+export interface PersistedUploadMeta {
+  projectId: string;
+  uploadId: string;
+  partSize: number;
+  fileKey: string;
+  fileName: string;
+  fileSize: number;
+  uploadedParts: number;
+  totalParts: number;
+  percent: number;
+  lastErrorReason: string | null;
+  updatedAt: number;
+}
+
+const RESUMABLE_UPLOADS_STORAGE_KEY = "clipstack.resumableUploads.v1";
+const RESUMABLE_UPLOAD_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+export function readPersistedUploadMetas(): Record<string, PersistedUploadMeta> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(RESUMABLE_UPLOADS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object") return {};
+    const now = Date.now();
+    const cleaned: Record<string, PersistedUploadMeta> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, PersistedUploadMeta>)) {
+      if (v && typeof v.updatedAt === "number" && now - v.updatedAt < RESUMABLE_UPLOAD_MAX_AGE_MS) {
+        cleaned[k] = v;
+      }
+    }
+    return cleaned;
+  } catch {
+    return {};
+  }
+}
+
+export function savePersistedUploadMeta(meta: PersistedUploadMeta): void {
+  if (typeof window === "undefined") return;
+  try {
+    const map = readPersistedUploadMetas();
+    map[meta.projectId] = meta;
+    window.localStorage.setItem(RESUMABLE_UPLOADS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota/privacy errors
+  }
+}
+
+export function clearPersistedUploadMeta(projectId: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    const map = readPersistedUploadMetas();
+    if (!(projectId in map)) return;
+    delete map[projectId];
+    window.localStorage.setItem(RESUMABLE_UPLOADS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function makeUploadFileKey(file: {
   name: string;
   size: number;
@@ -246,6 +306,8 @@ export interface RunMultipartUploadParams {
   baseRetryDelayMs?: number;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
+  isOnline?: () => boolean;
+  waitForOnline?: (timeoutMs: number) => Promise<boolean>;
   stallTimeoutMs?: number;
   onProgress?: (info: MultipartUploadProgress) => void;
   onSessionUpdate?: (session: ResumableUploadSession) => void;
@@ -294,6 +356,26 @@ export async function runMultipartUpload(
     baseRetryDelayMs = 1500,
     sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
     now = () => Date.now(),
+    isOnline = () =>
+      typeof navigator === "undefined" ? true : navigator.onLine !== false,
+    waitForOnline = (timeoutMs: number) =>
+      new Promise<boolean>((resolve) => {
+        if (typeof window === "undefined" || (typeof navigator !== "undefined" && navigator.onLine)) {
+          resolve(true);
+          return;
+        }
+        let settled = false;
+        const done = (online: boolean) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          window.removeEventListener("online", onOnline);
+          resolve(online);
+        };
+        const onOnline = () => done(true);
+        const timer = setTimeout(() => done(false), timeoutMs);
+        window.addEventListener("online", onOnline, { once: true });
+      }),
     stallTimeoutMs,
     onProgress,
     onSessionUpdate,
@@ -501,13 +583,30 @@ export async function runMultipartUpload(
         }
 
         const info = classifyRetryable(err);
-        lastErrorMessage = info.message;
+        lastErrorMessage = !isOnline()
+          ? "Internet connection lost while uploading"
+          : info.message;
 
         if (!info.retryable || retriesUsed >= maxRetriesPerPart) {
           retryingParts.delete(part.partNumber);
           // Record failure and keep all other parts running
           failedPartNumbers.push(part.partNumber);
           return;
+        }
+
+        // If the browser went offline, wait for connectivity to return before
+        // burning retry attempts against a disconnected network.
+        if (!isOnline()) {
+          retryingParts.add(part.partNumber);
+          emitProgress("Connection offline — waiting to reconnect...");
+          releaseOnce();
+          const backOnline = await waitForOnline(60_000);
+          if (!backOnline && !isOnline()) {
+            retryingParts.delete(part.partNumber);
+            lastErrorMessage = "Internet connection lost while uploading";
+            failedPartNumbers.push(part.partNumber);
+            return;
+          }
         }
 
         const shouldRefresh = info.isExpired || retriesUsed >= 2;
@@ -522,7 +621,8 @@ export async function runMultipartUpload(
           }
         }
 
-        const delayMs = baseRetryDelayMs * 2 ** retriesUsed;
+        const jitterMs = Math.round(Math.random() * Math.min(500, baseRetryDelayMs * 0.25));
+        const delayMs = baseRetryDelayMs * 2 ** retriesUsed + jitterMs;
         retriesUsed += 1;
         retryingParts.add(part.partNumber);
         emitProgress(

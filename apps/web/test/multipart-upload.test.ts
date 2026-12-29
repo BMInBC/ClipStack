@@ -96,7 +96,13 @@ describe("Resumable Multipart Upload", () => {
     assert.equal(inFlightAfterFailures, 1);
     assert.equal(attemptsByPart.get(2), 6); // 1 initial + 5 retries
     assert.equal(retryDelays.length, 5);
-    assert.deepEqual(retryDelays, [100, 200, 400, 800, 1600]);
+    const expectedBases = [100, 200, 400, 800, 1600];
+    expectedBases.forEach((base, i) => {
+      assert.ok(
+        retryDelays[i]! >= base && retryDelays[i]! <= base + 25,
+        `Expected delay[${i}] in [${base}, ${base + 25}], got ${retryDelays[i]}`,
+      );
+    });
   });
 
   it("refreshes presigned URL when a part returns expired (403) or when the link is near expiry", async () => {
@@ -262,5 +268,97 @@ describe("Resumable Multipart Upload", () => {
     } finally {
       (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = origXhr;
     }
+  });
+
+  it("handles a mid-upload network cut, stops with clear reason, and resumes after refresh uploading only missing chunks", async () => {
+    const { file, session } = make93MbSession();
+    // Simulate a network cut after parts 1..7 complete (parts 8..12 fail offline)
+    let networkCut = false;
+    const uploadedInRun1: number[] = [];
+    const serverParts = new Map<number, string>();
+
+    const firstRun = await runMultipartUpload({
+      file,
+      session,
+      maxConcurrency: 2,
+      maxRetriesPerPart: 3,
+      baseRetryDelayMs: 10,
+      sleep: async () => undefined,
+      isOnline: () => !networkCut,
+      waitForOnline: async () => false, // network stays offline during run 1
+      refreshPartUrl: async (pn) => ({
+        url: `https://r2.example.com/bucket/key?partNumber=${pn}&v=2`,
+        expiresAt: new Date(Date.now() + 6 * 3600 * 1000).toISOString(),
+      }),
+      uploadPart: async (url) => {
+        const pn = Number(url.match(/partNumber=(\d+)/)![1]);
+        if (pn >= 8) {
+          networkCut = true;
+          throw new PartUploadError("network", "Network error during chunk upload", {
+            status: 0,
+            retryable: true,
+          });
+        }
+        uploadedInRun1.push(pn);
+        const etag = `"etag-r1-${pn}"`;
+        serverParts.set(pn, etag);
+        return etag;
+      },
+    });
+
+    assert.equal(firstRun.completedAll, false);
+    assert.equal(firstRun.uploadedParts, 7);
+    assert.deepEqual(firstRun.failedPartNumbers, [8, 9, 10, 11, 12]);
+    assert.match(firstRun.lastErrorMessage ?? "", /Internet connection lost/i);
+
+    // Simulate a full page refresh: discard in-memory session and reconstruct
+    // from server-side ListParts (`serverParts`) + fresh presigned URLs for missing chunks
+    networkCut = false;
+    const resumedSession: ResumableUploadSession = {
+      fileKey: makeUploadFileKey(file),
+      projectId: session.projectId,
+      uploadId: session.uploadId,
+      partSize: session.partSize,
+      parts: session.parts.map((p) => ({
+        partNumber: p.partNumber,
+        url: serverParts.has(p.partNumber)
+          ? ""
+          : `https://r2.example.com/bucket/key?partNumber=${p.partNumber}&v=resumed`,
+      })),
+      urlExpiresAtMs: Date.now() + 6 * 3600 * 1000,
+      completedParts: Object.fromEntries(serverParts.entries()),
+      failedPartNumbers: [],
+      highestPercent: 58,
+    };
+
+    const uploadedInRun2: number[] = [];
+    const secondRun = await runMultipartUpload({
+      file,
+      session: resumedSession,
+      maxConcurrency: 2,
+      maxRetriesPerPart: 3,
+      baseRetryDelayMs: 10,
+      sleep: async () => undefined,
+      isOnline: () => true,
+      refreshPartUrl: async (pn) => ({
+        url: `https://r2.example.com/bucket/key?partNumber=${pn}&v=fresh`,
+        expiresAt: new Date(Date.now() + 6 * 3600 * 1000).toISOString(),
+      }),
+      uploadPart: async (url) => {
+        const pn = Number(url.match(/partNumber=(\d+)/)![1]);
+        uploadedInRun2.push(pn);
+        return `"etag-r2-${pn}"`;
+      },
+    });
+
+    assert.equal(secondRun.completedAll, true);
+    assert.equal(secondRun.uploadedParts, 12);
+    // Only the 5 missing parts were uploaded on resume — parts 1..7 were never re-sent!
+    assert.deepEqual(
+      uploadedInRun2.sort((a, b) => a - b),
+      [8, 9, 10, 11, 12],
+    );
+    assert.equal(secondRun.session.completedParts[1], '"etag-r1-1"');
+    assert.equal(secondRun.session.completedParts[12], '"etag-r2-12"');
   });
 });

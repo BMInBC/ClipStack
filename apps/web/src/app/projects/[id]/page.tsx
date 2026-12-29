@@ -66,6 +66,12 @@ import {
 } from "@/components/ClipShowcaseViews";
 import { StudioNav } from "@/components/StudioNav";
 import { SplitScreenPreviewCanvas } from "@/components/SplitScreenPreviewCanvas";
+import {
+  computePreviewCaptionStyle,
+  isClipExportStale,
+  resolveDefaultPlayerMode,
+  shouldPreserveStableMediaUrl,
+} from "@/lib/studio-player";
 import { formatTimecode } from "@/lib/format";
 
 const CAPTION_PREVIEW_LEAD_SEC = 0.12;
@@ -356,6 +362,8 @@ export default function ProjectStudioPage() {
   const projectId = params.id;
   const primaryVideoRef = useRef<HTMLVideoElement | null>(null);
   const standbyVideoRef = useRef<HTMLVideoElement | null>(null);
+  const renderedVideoRef = useRef<HTMLVideoElement | null>(null);
+  const [isBuffering, setIsBuffering] = useState(false);
   const activeDeckRef = useRef<0 | 1>(0);
   const [activeDeck, setActiveDeck] = useState<0 | 1>(0);
   const [primaryReady, setPrimaryReady] = useState(false);
@@ -653,7 +661,10 @@ export default function ProjectStudioPage() {
       setProject((prev) => ({
         ...data.project,
         proxy_url:
-          prev && prev.id === data.project.id && prev.proxy_url
+          prev &&
+          prev.id === data.project.id &&
+          !videoError &&
+          shouldPreserveStableMediaUrl(prev.proxy_url, data.project.proxy_url)
             ? prev.proxy_url
             : data.project.proxy_url,
       }));
@@ -669,7 +680,19 @@ export default function ProjectStudioPage() {
           (data.transcript?.words?.length ? "word" : "none"),
       );
       const loadedClips = data.clips ?? [];
-      setClips(loadedClips);
+      setClips((prevClips) => {
+        const prevById = new Map(prevClips.map((c) => [c.id, c]));
+        return loadedClips.map((incoming) => {
+          const prev = prevById.get(incoming.id);
+          if (
+            prev &&
+            shouldPreserveStableMediaUrl(prev.preview_url, incoming.preview_url)
+          ) {
+            return { ...incoming, preview_url: prev.preview_url };
+          }
+          return incoming;
+        });
+      });
 
       if (knownClipIdsRef.current) {
         const addedClips = loadedClips.filter(
@@ -1239,6 +1262,15 @@ export default function ProjectStudioPage() {
       ? "rendered"
       : "proxy";
 
+  const resolvedMaxExportRes = getPlanConfig(
+    studioAccess?.effectivePlanTier ?? "free",
+  ).maxExportResolution;
+
+  const activeClipExportStale = useMemo(
+    () => isClipExportStale(activeClip, words, resolvedMaxExportRes),
+    [activeClip, words, resolvedMaxExportRes],
+  );
+
   const handleProxyVideoError = useCallback(
     (deck: 0 | 1) => {
       if (effectivePlayerMode !== "proxy" || activeDeckRef.current !== deck) {
@@ -1267,7 +1299,7 @@ export default function ProjectStudioPage() {
       : project?.proxy_url ?? null;
 
   const getActiveVideo = useCallback(() => {
-    if (effectivePlayerMode === "rendered") return primaryVideoRef.current;
+    if (effectivePlayerMode === "rendered") return renderedVideoRef.current;
     return activeDeckRef.current === 0
       ? primaryVideoRef.current
       : standbyVideoRef.current;
@@ -1442,11 +1474,22 @@ export default function ProjectStudioPage() {
     ],
   );
 
-  // Reset primaryReady when videoSrc changes so standby never contends on initial load
+  // Reset primaryReady only when the proxy URL itself changes (never on mode switch)
   useEffect(() => {
     setPrimaryReady(false);
     setVideoError(false);
-  }, [videoSrc]);
+  }, [project?.proxy_url]);
+
+  // Pause inactive decks whenever switching between proxy and rendered modes
+  useEffect(() => {
+    if (effectivePlayerMode === "rendered") {
+      primaryVideoRef.current?.pause();
+      standbyVideoRef.current?.pause();
+    } else {
+      renderedVideoRef.current?.pause();
+    }
+    setIsBuffering(false);
+  }, [effectivePlayerMode]);
 
   // Never leave the hidden standby deck active once a clip has <= 1 segment
   useEffect(() => {
@@ -1669,16 +1712,19 @@ export default function ProjectStudioPage() {
       const clampedIdx = Math.min(Math.max(0, segmentIndex), segs.length - 1);
       const targetSeg = segs[clampedIdx]!;
       activeSegmentIndexRef.current = clampedIdx;
+      setTrackedSegmentIndex(clampedIdx);
       seekingTargetRef.current = null;
 
       const targetMode =
         modeOverride ??
-        (clip.status === "completed" && clip.preview_url ? "rendered" : "proxy");
+        resolveDefaultPlayerMode(clip, words, resolvedMaxExportRes);
 
       scrollTranscriptToTime(targetSeg.start_sec);
 
       if (targetMode === "rendered" && clip.preview_url) {
-        const renderedVideo = primaryVideoRef.current;
+        primaryVideoRef.current?.pause();
+        standbyVideoRef.current?.pause();
+        const renderedVideo = renderedVideoRef.current;
         if (
           effectivePlayerMode === "rendered" &&
           renderedVideo &&
@@ -1686,35 +1732,66 @@ export default function ProjectStudioPage() {
         ) {
           renderedVideo.currentTime = 0;
           setCurrentTime(0);
-          void renderedVideo.play().catch(() => {});
+          if (renderedVideo.readyState < 3) setIsBuffering(true);
+          void renderedVideo.play().catch(() => {
+            if (renderedVideo.paused) setIsPlaying(false);
+            setIsBuffering(false);
+          });
         } else {
           pendingSeekRef.current = { time: 0, autoPlay: true };
           setPlayerMode("rendered");
           setCurrentTime(0);
+          setIsBuffering(true);
         }
         return;
       }
 
+      renderedVideoRef.current?.pause();
       setClipBoundedMode(true);
-      const activeVideo = getActiveVideo();
-      const standbyVideo = getStandbyVideo();
+      setPlayerMode("proxy");
+      const activeProxy =
+        activeDeckRef.current === 0
+          ? primaryVideoRef.current
+          : standbyVideoRef.current;
+      const standbyProxy =
+        activeDeckRef.current === 0
+          ? standbyVideoRef.current
+          : primaryVideoRef.current;
       if (
-        effectivePlayerMode === "proxy" &&
-        ((activeVideo && activeVideo.readyState >= 1) ||
-          (standbyVideo && standbyVideo.readyState >= 2))
+        (activeProxy && activeProxy.readyState >= 1) ||
+        (standbyProxy && standbyProxy.readyState >= 2)
       ) {
-        seekProxyToSegment(clampedIdx, targetSeg.start_sec, true);
+        if (activeProxy && activeProxy.readyState < 3) {
+          setIsBuffering(true);
+        }
+        // Seek the persistent proxy deck immediately to the clip's start
+        if (activeProxy && effectivePlayerMode !== "proxy") {
+          activeProxy.muted = isMuted;
+          activeProxy.currentTime = targetSeg.start_sec;
+          setCurrentTime(targetSeg.start_sec);
+          isPlayingRef.current = true;
+          void activeProxy.play().catch(() => {
+            if (activeProxy.paused) {
+              isPlayingRef.current = false;
+              setIsPlaying(false);
+            }
+            setIsBuffering(false);
+          });
+        } else {
+          seekProxyToSegment(clampedIdx, targetSeg.start_sec, true);
+        }
       } else {
         pendingSeekRef.current = { time: targetSeg.start_sec, autoPlay: true };
-        setPlayerMode("proxy");
         setCurrentTime(targetSeg.start_sec);
+        setIsBuffering(true);
       }
     },
     [
       effectivePlayerMode,
       activeClip?.id,
-      getActiveVideo,
-      getStandbyVideo,
+      words,
+      resolvedMaxExportRes,
+      isMuted,
       scrollTranscriptToTime,
       seekProxyToSegment,
     ],
@@ -1731,7 +1808,10 @@ export default function ProjectStudioPage() {
     if (nextView === "grid") {
       primaryVideoRef.current?.pause();
       standbyVideoRef.current?.pause();
+      renderedVideoRef.current?.pause();
+      isPlayingRef.current = false;
       setIsPlaying(false);
+      setIsBuffering(false);
     }
     setClipsViewMode(nextView);
   }, []);
@@ -1748,23 +1828,28 @@ export default function ProjectStudioPage() {
             target.segments,
           ).length > 1;
         setRightTab(isRemix ? "remixed" : "single");
+        setClipsViewMode("list");
+        // Immediately load the clicked grid clip in the left player at its start
+        handlePreviewClip(target);
+        return;
       }
       setClipsViewMode("list");
     },
-    [],
+    [handlePreviewClip],
   );
 
   const handleTogglePlayClip = useCallback(() => {
     const video = getActiveVideo();
     if (!video || !activeClip) return;
     if (!video.paused) {
-      video.pause();
+      primaryVideoRef.current?.pause();
+      standbyVideoRef.current?.pause();
+      renderedVideoRef.current?.pause();
       isPlayingRef.current = false;
       setIsPlaying(false);
+      setIsBuffering(false);
       return;
     }
-    setIsPlaying(true);
-    isPlayingRef.current = true;
     // Unlock autoplay on the standby deck inside the user's click gesture
     const standby = getStandbyVideo();
     if (standby && standby !== video && standby.paused) {
@@ -1790,6 +1875,7 @@ export default function ProjectStudioPage() {
         curIdx === activeSegments.length - 1 &&
         video.currentTime >= lastSeg.end_sec - 0.08;
       if (atClipEnd) {
+        if (video.readyState < 3) setIsBuffering(true);
         seekProxyToSegment(0, activeSegments[0]!.start_sec, true);
         return;
       }
@@ -1797,19 +1883,44 @@ export default function ProjectStudioPage() {
         video.currentTime < curSeg.start_sec - 0.15 ||
         video.currentTime >= curSeg.end_sec - 0.05
       ) {
+        if (video.readyState < 3) setIsBuffering(true);
         seekProxyToSegment(curIdx, curSeg.start_sec, true);
         return;
       }
       preloadStandbyAt(getNextPreloadTime(curIdx));
     }
-    void video.play().catch(() => {
-      if (video.paused) setIsPlaying(false);
-    });
+    if (video.readyState < 3) {
+      setIsBuffering(true);
+    }
+    isPlayingRef.current = true;
+    const playPromise = video.play();
+    if (playPromise && typeof playPromise.then === "function") {
+      void playPromise
+        .then(() => {
+          if (getActiveVideo() === video) {
+            setIsPlaying(!video.paused);
+            if (!video.paused && video.readyState >= 3) {
+              setIsBuffering(false);
+            }
+          }
+        })
+        .catch((err: unknown) => {
+          const name = (err as { name?: string })?.name;
+          if (name !== "AbortError") {
+            isPlayingRef.current = false;
+            setIsPlaying(false);
+            setIsBuffering(false);
+          }
+        });
+    } else {
+      setIsPlaying(!video.paused);
+    }
   }, [
     activeClip,
     activeSegments,
     effectivePlayerMode,
     getActiveVideo,
+    getStandbyVideo,
     getNextPreloadTime,
     preloadStandbyAt,
     seekProxyToSegment,
@@ -1846,6 +1957,35 @@ export default function ProjectStudioPage() {
       setClips((prev) =>
         prev.map((c) => (c.id === clipId ? optimistic : c)),
       );
+      // Immediately switch back to live proxy preview when editing an exported clip
+      if (
+        activeClip?.id === clipId &&
+        effectivePlayerMode === "rendered" &&
+        isClipPatchRenderAffecting(patch)
+      ) {
+        renderedVideoRef.current?.pause();
+        setPlayerMode("proxy");
+        setIsPlaying(false);
+        const segs = normalizeClipSegments(
+          optimistic.start_sec,
+          optimistic.end_sec,
+          optimistic.segments,
+        );
+        if (segs[0]) {
+          activeSegmentIndexRef.current = 0;
+          setTrackedSegmentIndex(0);
+          const activeProxy =
+            activeDeckRef.current === 0
+              ? primaryVideoRef.current
+              : standbyVideoRef.current;
+          if (activeProxy && activeProxy.readyState >= 1) {
+            activeProxy.currentTime = segs[0].start_sec;
+            setCurrentTime(segs[0].start_sec);
+          } else {
+            pendingSeekRef.current = { time: segs[0].start_sec, autoPlay: false };
+          }
+        }
+      }
     }
 
     const isBoundaryPatch =
@@ -1959,6 +2099,11 @@ export default function ProjectStudioPage() {
               editedSet.has(c.id) ? { ...c, edited_since_export: true } : c,
             ),
           );
+          if (activeClip && editedSet.has(activeClip.id) && effectivePlayerMode === "rendered") {
+            renderedVideoRef.current?.pause();
+            setPlayerMode("proxy");
+            setIsPlaying(false);
+          }
         }
         setTranscriptSaveState("saved");
       } else {
@@ -3197,25 +3342,36 @@ export default function ProjectStudioPage() {
   const renderCaptionPreview = (placement?: SplitScreenCaptionPlacement) => {
     if (activeCaptionLine.length === 0) return null;
     const captionTime = currentTime + CAPTION_PREVIEW_LEAD_SEC;
-    const isUppercase = "uppercase" in activePreset && Boolean(activePreset.uppercase);
-    const hasPop = "popAnimation" in activePreset && Boolean(activePreset.popAnimation);
-    const positionClass =
+    const isUppercase =
+      "uppercase" in activePreset && Boolean(activePreset.uppercase);
+    const hasPop =
+      "popAnimation" in activePreset && Boolean(activePreset.popAnimation);
+    const visual = computePreviewCaptionStyle({
+      borderStyle: activePreset.borderStyle,
+      outlineHex: activePreset.outlineHex,
+      brandKit,
+      aspect: activeAspect,
+    });
+    const positionStyle =
       placement === "seam"
-        ? "top-1/2 -translate-y-1/2"
+        ? { top: "50%", transform: "translateY(-50%)" }
         : placement === "top"
-          ? "top-8"
-          : "bottom-12";
+          ? { top: "8%" }
+          : { bottom: `${visual.bottomPct}%` };
     return (
-      <div className={`absolute inset-x-2 ${positionClass} text-center font-bold leading-snug`}>
+      <div
+        className="pointer-events-none absolute inset-x-2 z-[6] text-center font-bold leading-snug"
+        style={positionStyle}
+      >
         <span
-          className={`inline-block rounded-lg px-2.5 py-1 text-xs sm:text-sm ${
-            activePreset.borderStyle === 3 ? "bg-[#0a0a0a]/90" : ""
-          } ${isUppercase ? "uppercase tracking-wide font-extrabold" : ""}`}
+          className={`inline-block rounded-lg px-2.5 py-1 ${
+            isUppercase ? "uppercase tracking-wide font-extrabold" : ""
+          }`}
           style={{
-            textShadow:
-              activePreset.borderStyle === 1
-                ? `0 2px 0 ${activePreset.outlineHex}, 0 -2px 0 ${activePreset.outlineHex}, 2px 0 0 ${activePreset.outlineHex}, -2px 0 0 ${activePreset.outlineHex}`
-                : undefined,
+            fontFamily: visual.fontFamily,
+            fontSize: `${visual.fontSizePx}px`,
+            backgroundColor: visual.backgroundColor,
+            textShadow: visual.textShadow,
           }}
         >
           {activeCaptionLine.map((word, wIdx) => {
@@ -3585,39 +3741,67 @@ export default function ProjectStudioPage() {
                     <div className="flex flex-wrap items-center gap-2">
                       {activeClip?.status === "completed" &&
                       activeClip.preview_url ? (
-                        <div className="flex items-center gap-1 rounded-full border border-[#deded9] bg-[#ececea] p-0.5">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              activeClip &&
-                              handlePreviewClip(activeClip, "proxy")
-                            }
-                            className={`font-geist rounded-full px-3 py-1 text-xs font-semibold transition ${
-                              effectivePlayerMode === "proxy"
-                                ? "bg-[#111111] text-white"
-                                : "text-[#6f6f6d] hover:text-[#111111]"
-                            }`}
-                          >
-                            480p Proxy Preview
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              activeClip &&
-                              handlePreviewClip(activeClip, "rendered")
-                            }
-                            className={`font-geist rounded-full px-3 py-1 text-xs font-semibold transition ${
-                              effectivePlayerMode === "rendered"
-                                ? "bg-[#111111] text-white"
-                                : "text-[#6f6f6d] hover:text-[#111111]"
-                            }`}
-                          >
-                            Exported {activeAspect} Video
-                          </button>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <div className="flex items-center gap-1 rounded-full border border-[#deded9] bg-[#ececea] p-0.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                activeClip &&
+                                handlePreviewClip(activeClip, "proxy")
+                              }
+                              className={`font-geist rounded-full px-3 py-1 text-xs font-semibold transition ${
+                                effectivePlayerMode === "proxy"
+                                  ? "bg-[#111111] text-white"
+                                  : "text-[#6f6f6d] hover:text-[#111111]"
+                              }`}
+                            >
+                              Live Preview
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                activeClip &&
+                                handlePreviewClip(activeClip, "rendered")
+                              }
+                              className={`font-geist inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold transition ${
+                                effectivePlayerMode === "rendered"
+                                  ? "bg-[#111111] text-white"
+                                  : "text-[#6f6f6d] hover:text-[#111111]"
+                              }`}
+                            >
+                              {activeClipExportStale && (
+                                <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                              )}
+                              {activeClipExportStale
+                                ? "Previous export"
+                                : `Exported ${activeAspect} Video`}
+                            </button>
+                          </div>
+                          {activeClipExportStale && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                activeClip &&
+                                void handleTriggerRender(activeClip.id, {
+                                  resolution:
+                                    activeClip.edit_data?.output?.resolution ??
+                                    effectivePlanConfig.maxExportResolution,
+                                  aspectRatio: activeAspect,
+                                })
+                              }
+                              className="font-geist inline-flex items-center gap-1 rounded-full bg-[#f2503f] px-3 py-1 text-xs font-semibold text-white transition hover:bg-[#d93a2a]"
+                            >
+                              <Icon
+                                icon="solar:export-linear"
+                                className="h-3.5 w-3.5"
+                              />
+                              Re-export
+                            </button>
+                          )}
                         </div>
                       ) : (
                         <span className="font-geist rounded-full bg-[#ececea] px-3 py-1 text-xs font-semibold text-[#111111]">
-                          480p Proxy Preview
+                          Live Preview
                         </span>
                       )}
 
@@ -3639,216 +3823,321 @@ export default function ProjectStudioPage() {
                   </div>
 
                   <div className="relative overflow-hidden rounded-2xl bg-[#0a0a0a]">
-                    {videoSrc ? (
-                      <div className="relative">
-                        <video
-                          key={
+                    {project?.proxy_url || (effectivePlayerMode === "rendered" && activeClip?.preview_url) ? (
+                      <div className="relative flex aspect-video w-full items-center justify-center bg-[#0a0a0a]">
+                        {/* WYSIWYG Target-Aspect Preview Frame (Proxy Mode) */}
+                        <div
+                          className={`relative overflow-hidden bg-black ${
                             effectivePlayerMode === "rendered"
-                              ? `rendered-${activeClip?.id ?? "none"}`
-                              : `proxy-a-${project?.id ?? "none"}`
-                          }
-                          ref={primaryVideoRef}
-                          src={videoSrc}
-                          crossOrigin="anonymous"
-                          preload="auto"
-                          playsInline
-                          muted={
-                            effectivePlayerMode === "rendered" || activeDeck === 0
-                              ? isMuted
-                              : true
-                          }
-                          controls={
-                            effectivePlayerMode === "rendered" ||
-                            (!clipBoundedMode && activeDeck === 0)
-                          }
-                          onClick={
-                            effectivePlayerMode === "proxy" &&
-                            clipBoundedMode &&
-                            activeDeck === 0
-                              ? handleTogglePlayClip
-                              : undefined
-                          }
-                          onCanPlay={() => {
-                            setPrimaryReady(true);
-                            if (activeDeckRef.current === 0) {
-                              videoRetryCountRef.current = 0;
-                              setVideoError(false);
-                            }
-                          }}
-                          onError={() => handleProxyVideoError(0)}
-                          onLoadedMetadata={(e) => {
-                            const v = e.currentTarget;
-                            if (effectivePlayerMode === "rendered") {
-                              setRenderedDuration(v.duration || 0);
-                            }
-                            if (effectivePlayerMode === "proxy" && activeDeckRef.current !== 0) {
-                              if (standbyTargetRef.current !== null) {
-                                v.muted = true;
-                                v.currentTime = standbyTargetRef.current;
-                              }
-                              return;
-                            }
-                            if (pendingSeekRef.current) {
-                              const pending = pendingSeekRef.current;
-                              pendingSeekRef.current = null;
-                              const segMatchIdx = Math.max(
-                                0,
-                                activeSegments.findIndex(
-                                  (s) =>
-                                    pending.time >= s.start_sec - 0.05 &&
-                                    pending.time <= s.end_sec + 0.05,
-                                ),
-                              );
-                              seekProxyToSegment(
-                                segMatchIdx,
-                                pending.time,
-                                pending.autoPlay,
-                              );
-                            } else if (
-                              effectivePlayerMode === "proxy" &&
-                              activeSegments.length > 0
-                            ) {
-                              seekProxyToSegment(
-                                0,
-                                activeSegments[0]!.start_sec,
-                                false,
-                              );
-                            }
-                          }}
-                          onPlay={(e) => {
-                            if (e.currentTarget !== getActiveVideo()) return;
-                            isPlayingRef.current = true;
-                            setIsPlaying(true);
-                          }}
-                          onPause={(e) => {
-                            if (e.currentTarget !== getActiveVideo()) return;
-                            setIsPlaying(false);
-                          }}
-                          onEnded={(e) => {
-                            if (e.currentTarget !== getActiveVideo()) return;
-                            setIsPlaying(false);
-                          }}
-                          className={`aspect-video w-full object-contain ${
-                            effectivePlayerMode === "rendered" || activeDeck === 0
-                              ? "relative z-[1] opacity-100"
-                              : "relative z-0 opacity-0 pointer-events-none"
-                          } ${
-                            effectivePlayerMode === "proxy" && clipBoundedMode
-                              ? "cursor-pointer"
-                              : ""
+                              ? "pointer-events-none absolute inset-0 opacity-0"
+                              : activeClip && activeAspect === "9:16"
+                                ? "h-full aspect-[9/16]"
+                                : activeClip && activeAspect === "1:1"
+                                  ? "h-full aspect-square"
+                                  : "h-full w-full"
                           }`}
-                        />
+                        >
+                          {/* Blurred full-bleed background for Fit + Blur parity with FFmpeg export */}
+                          {effectivePlayerMode === "proxy" &&
+                            activeClip?.layout_mode === "fit_blur" &&
+                            project?.proxy_url && (
+                              <div
+                                aria-hidden="true"
+                                className="pointer-events-none absolute inset-0 z-0 overflow-hidden"
+                              >
+                                <video
+                                  src={project.proxy_url}
+                                  muted
+                                  playsInline
+                                  preload="none"
+                                  ref={(el) => {
+                                    const main = getActiveVideo();
+                                    if (el && main && Math.abs(el.currentTime - main.currentTime) > 0.35) {
+                                      try {
+                                        el.currentTime = main.currentTime;
+                                      } catch {
+                                        // ignore while loading
+                                      }
+                                    }
+                                  }}
+                                  className="h-full w-full scale-125 object-cover opacity-75 blur-xl brightness-75"
+                                />
+                              </div>
+                            )}
 
-                        {effectivePlayerMode === "proxy" &&
-                          primaryReady &&
-                          activeSegments.length > 1 && (
-                          <video
-                            key={`proxy-b-${project?.id ?? "none"}`}
-                            ref={standbyVideoRef}
-                            src={videoSrc}
-                            crossOrigin="anonymous"
-                            preload="auto"
-                            playsInline
-                            muted={activeDeck === 1 ? isMuted : true}
-                            controls={!clipBoundedMode && activeDeck === 1}
-                            onClick={
-                              clipBoundedMode && activeDeck === 1
-                                ? handleTogglePlayClip
-                                : undefined
-                            }
-                            onLoadedMetadata={(e) => {
-                              const v = e.currentTarget;
-                              if (activeDeckRef.current !== 1) {
-                                if (standbyTargetRef.current !== null) {
-                                  v.muted = true;
-                                  v.currentTime = standbyTargetRef.current;
+                          {project?.proxy_url && (
+                            <video
+                              key={`proxy-a-${project.id}`}
+                              ref={primaryVideoRef}
+                              src={project.proxy_url}
+                              crossOrigin="anonymous"
+                              preload="auto"
+                              playsInline
+                              muted={
+                                effectivePlayerMode === "proxy" && activeDeck === 0
+                                  ? isMuted
+                                  : true
+                              }
+                              controls={
+                                effectivePlayerMode === "proxy" &&
+                                !clipBoundedMode &&
+                                activeDeck === 0
+                              }
+                              onClick={
+                                effectivePlayerMode === "proxy" &&
+                                clipBoundedMode &&
+                                activeDeck === 0
+                                  ? handleTogglePlayClip
+                                  : undefined
+                              }
+                              onLoadStart={() => {
+                                if (effectivePlayerMode === "proxy" && activeDeckRef.current === 0) {
+                                  setIsBuffering(true);
                                 }
-                                return;
+                              }}
+                              onWaiting={() => {
+                                if (effectivePlayerMode === "proxy" && activeDeckRef.current === 0) {
+                                  setIsBuffering(true);
+                                }
+                              }}
+                              onStalled={() => {
+                                if (effectivePlayerMode === "proxy" && activeDeckRef.current === 0) {
+                                  setIsBuffering(true);
+                                }
+                              }}
+                              onSeeking={() => {
+                                if (effectivePlayerMode === "proxy" && activeDeckRef.current === 0) {
+                                  setIsBuffering(true);
+                                }
+                              }}
+                              onSeeked={() => {
+                                if (effectivePlayerMode === "proxy" && activeDeckRef.current === 0) {
+                                  setIsBuffering(false);
+                                }
+                              }}
+                              onCanPlay={() => {
+                                setPrimaryReady(true);
+                                if (effectivePlayerMode === "proxy" && activeDeckRef.current === 0) {
+                                  videoRetryCountRef.current = 0;
+                                  setVideoError(false);
+                                  setIsBuffering(false);
+                                }
+                              }}
+                              onError={() => handleProxyVideoError(0)}
+                              onLoadedMetadata={(e) => {
+                                const v = e.currentTarget;
+                                if (effectivePlayerMode !== "proxy" || activeDeckRef.current !== 0) {
+                                  if (standbyTargetRef.current !== null) {
+                                    v.muted = true;
+                                    v.currentTime = standbyTargetRef.current;
+                                  }
+                                  return;
+                                }
+                                if (pendingSeekRef.current) {
+                                  const pending = pendingSeekRef.current;
+                                  pendingSeekRef.current = null;
+                                  const segMatchIdx = Math.max(
+                                    0,
+                                    activeSegments.findIndex(
+                                      (s) =>
+                                        pending.time >= s.start_sec - 0.05 &&
+                                        pending.time <= s.end_sec + 0.05,
+                                    ),
+                                  );
+                                  seekProxyToSegment(
+                                    segMatchIdx,
+                                    pending.time,
+                                    pending.autoPlay,
+                                  );
+                                } else if (activeSegments.length > 0) {
+                                  seekProxyToSegment(
+                                    0,
+                                    activeSegments[0]!.start_sec,
+                                    false,
+                                  );
+                                }
+                              }}
+                              onPlay={(e) => {
+                                if (effectivePlayerMode !== "proxy" || e.currentTarget !== getActiveVideo()) return;
+                                isPlayingRef.current = true;
+                                setIsPlaying(true);
+                              }}
+                              onPlaying={(e) => {
+                                if (effectivePlayerMode !== "proxy" || e.currentTarget !== getActiveVideo()) return;
+                                isPlayingRef.current = true;
+                                setIsPlaying(true);
+                                setIsBuffering(false);
+                              }}
+                              onPause={(e) => {
+                                if (effectivePlayerMode !== "proxy" || e.currentTarget !== getActiveVideo()) return;
+                                isPlayingRef.current = false;
+                                setIsPlaying(false);
+                                setIsBuffering(false);
+                              }}
+                              onEnded={(e) => {
+                                if (effectivePlayerMode !== "proxy" || e.currentTarget !== getActiveVideo()) return;
+                                isPlayingRef.current = false;
+                                setIsPlaying(false);
+                                setIsBuffering(false);
+                              }}
+                              style={
+                                activeClip?.layout_mode === "crop_9_16"
+                                  ? {
+                                      objectPosition: `${Math.round(effectiveXOffsetRatio * 1000) / 10}% 50%`,
+                                    }
+                                  : undefined
                               }
-                              if (pendingSeekRef.current) {
-                                const pending = pendingSeekRef.current;
-                                pendingSeekRef.current = null;
-                                const segMatchIdx = Math.max(
-                                  0,
-                                  activeSegments.findIndex(
-                                    (s) =>
-                                      pending.time >= s.start_sec - 0.05 &&
-                                      pending.time <= s.end_sec + 0.05,
-                                  ),
-                                );
-                                seekProxyToSegment(
-                                  segMatchIdx,
-                                  pending.time,
-                                  pending.autoPlay,
-                                );
-                              }
-                            }}
-                            onPlay={(e) => {
-                              if (e.currentTarget !== getActiveVideo()) return;
-                              isPlayingRef.current = true;
-                              setIsPlaying(true);
-                            }}
-                            onPause={(e) => {
-                              if (e.currentTarget !== getActiveVideo()) return;
-                              setIsPlaying(false);
-                            }}
-                            onEnded={(e) => {
-                              if (e.currentTarget !== getActiveVideo()) return;
-                              setIsPlaying(false);
-                            }}
-                            onCanPlay={() => {
-                              if (activeDeckRef.current === 1) {
-                                videoRetryCountRef.current = 0;
-                                setVideoError(false);
-                              }
-                            }}
-                            onError={() => handleProxyVideoError(1)}
-                            className={`absolute inset-0 h-full w-full object-contain ${
-                              activeDeck === 1
-                                ? "z-[1] opacity-100"
-                                : "z-0 opacity-0 pointer-events-none"
-                            } ${clipBoundedMode ? "cursor-pointer" : ""}`}
-                          />
-                        )}
-
-                        {effectivePlayerMode === "proxy" &&
-                          clipBoundedMode &&
-                          !isPlaying &&
-                          activeClip && (
-                            <button
-                              type="button"
-                              onClick={handleTogglePlayClip}
-                              aria-label="Play active clip"
-                              className="group absolute left-1/2 top-1/2 z-10 flex h-14 w-14 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-white/40 bg-[#111111]/65 text-white shadow-lg backdrop-blur-sm transition hover:scale-105 hover:bg-[#111111]/90"
-                            >
-                              <Icon
-                                icon="solar:play-bold"
-                                className="ml-0.5 h-6 w-6"
-                              />
-                            </button>
+                              className={`h-full w-full ${
+                                activeClip?.layout_mode === "crop_9_16"
+                                  ? "object-cover"
+                                  : "object-contain"
+                              } ${
+                                activeDeck === 0
+                                  ? "relative z-[1] opacity-100"
+                                  : "relative z-0 opacity-0 pointer-events-none"
+                              } ${
+                                clipBoundedMode ? "cursor-pointer" : ""
+                              }`}
+                            />
                           )}
 
-                        {/* 9:16 Framing & Live Karaoke Caption Preview Overlay (Proxy Mode) */}
-                        {effectivePlayerMode === "proxy" &&
-                          activeClip &&
-                          activeClip.layout_mode === "crop_9_16" && (
-                            <div className="pointer-events-none absolute inset-0 z-[5]">
-                                <div
-                                  className="absolute inset-y-0 border-2 border-[#f2503f] shadow-[0_0_0_9999px_rgba(11,10,12,0.62)] transition-all duration-75"
-                                  style={{
-                                    left: `${cropOverlayLeftPct}%`,
-                                    width: `${cropOverlayWidthPct}%`,
-                                  }}
-                                >
-                                  <span className="font-mono-tech absolute left-2 top-2 rounded bg-[#f2503f] px-1.5 py-0.5 text-[10px] font-bold text-white">
-                                    {isMovingTrack
+                          {project?.proxy_url && primaryReady && (
+                            <video
+                              key={`proxy-b-${project.id}`}
+                              ref={standbyVideoRef}
+                              src={project.proxy_url}
+                              crossOrigin="anonymous"
+                              preload="auto"
+                              playsInline
+                              muted={
+                                effectivePlayerMode === "proxy" && activeDeck === 1
+                                  ? isMuted
+                                  : true
+                              }
+                              controls={
+                                effectivePlayerMode === "proxy" &&
+                                !clipBoundedMode &&
+                                activeDeck === 1
+                              }
+                              onClick={
+                                effectivePlayerMode === "proxy" &&
+                                clipBoundedMode &&
+                                activeDeck === 1
+                                  ? handleTogglePlayClip
+                                  : undefined
+                              }
+                              onWaiting={() => {
+                                if (effectivePlayerMode === "proxy" && activeDeckRef.current === 1) {
+                                  setIsBuffering(true);
+                                }
+                              }}
+                              onStalled={() => {
+                                if (effectivePlayerMode === "proxy" && activeDeckRef.current === 1) {
+                                  setIsBuffering(true);
+                                }
+                              }}
+                              onSeeking={() => {
+                                if (effectivePlayerMode === "proxy" && activeDeckRef.current === 1) {
+                                  setIsBuffering(true);
+                                }
+                              }}
+                              onSeeked={() => {
+                                if (effectivePlayerMode === "proxy" && activeDeckRef.current === 1) {
+                                  setIsBuffering(false);
+                                }
+                              }}
+                              onLoadedMetadata={(e) => {
+                                const v = e.currentTarget;
+                                if (effectivePlayerMode !== "proxy" || activeDeckRef.current !== 1) {
+                                  if (standbyTargetRef.current !== null) {
+                                    v.muted = true;
+                                    v.currentTime = standbyTargetRef.current;
+                                  }
+                                  return;
+                                }
+                                if (pendingSeekRef.current) {
+                                  const pending = pendingSeekRef.current;
+                                  pendingSeekRef.current = null;
+                                  const segMatchIdx = Math.max(
+                                    0,
+                                    activeSegments.findIndex(
+                                      (s) =>
+                                        pending.time >= s.start_sec - 0.05 &&
+                                        pending.time <= s.end_sec + 0.05,
+                                    ),
+                                  );
+                                  seekProxyToSegment(
+                                    segMatchIdx,
+                                    pending.time,
+                                    pending.autoPlay,
+                                  );
+                                }
+                              }}
+                              onPlay={(e) => {
+                                if (effectivePlayerMode !== "proxy" || e.currentTarget !== getActiveVideo()) return;
+                                isPlayingRef.current = true;
+                                setIsPlaying(true);
+                              }}
+                              onPlaying={(e) => {
+                                if (effectivePlayerMode !== "proxy" || e.currentTarget !== getActiveVideo()) return;
+                                isPlayingRef.current = true;
+                                setIsPlaying(true);
+                                setIsBuffering(false);
+                              }}
+                              onPause={(e) => {
+                                if (effectivePlayerMode !== "proxy" || e.currentTarget !== getActiveVideo()) return;
+                                isPlayingRef.current = false;
+                                setIsPlaying(false);
+                                setIsBuffering(false);
+                              }}
+                              onEnded={(e) => {
+                                if (effectivePlayerMode !== "proxy" || e.currentTarget !== getActiveVideo()) return;
+                                isPlayingRef.current = false;
+                                setIsPlaying(false);
+                                setIsBuffering(false);
+                              }}
+                              onCanPlay={() => {
+                                if (effectivePlayerMode === "proxy" && activeDeckRef.current === 1) {
+                                  videoRetryCountRef.current = 0;
+                                  setVideoError(false);
+                                  setIsBuffering(false);
+                                }
+                              }}
+                              onError={() => handleProxyVideoError(1)}
+                              style={
+                                activeClip?.layout_mode === "crop_9_16"
+                                  ? {
+                                      objectPosition: `${Math.round(effectiveXOffsetRatio * 1000) / 10}% 50%`,
+                                    }
+                                  : undefined
+                              }
+                              className={`absolute inset-0 h-full w-full ${
+                                activeClip?.layout_mode === "crop_9_16"
+                                  ? "object-cover"
+                                  : "object-contain"
+                              } ${
+                                activeDeck === 1
+                                  ? "z-[1] opacity-100"
+                                  : "z-0 opacity-0 pointer-events-none"
+                              } ${clipBoundedMode ? "cursor-pointer" : ""}`}
+                            />
+                          )}
+
+                          {/* Framing Badge + Live Karaoke Captions (Crop & Fit + Blur) */}
+                          {effectivePlayerMode === "proxy" &&
+                            activeClip &&
+                            activeClip.layout_mode !== "split_screen" && (
+                              <div className="pointer-events-none absolute inset-0 z-[5]">
+                                <span className="font-mono-tech absolute left-2 top-2 rounded bg-[#f2503f]/90 px-1.5 py-0.5 text-[10px] font-bold text-white shadow-sm">
+                                  {activeClip.layout_mode === "fit_blur"
+                                    ? `${activeAspect} FIT + BLUR`
+                                    : isMovingTrack
                                       ? `${activeAspect} MOVING TRACK`
                                       : isAutoTrack
                                         ? `${activeAspect} SPEAKER TRACK`
                                         : `${activeAspect} CROP`}
-                                  </span>
-                                  {renderCaptionPreview()}
-                                </div>
+                                </span>
+                                {renderCaptionPreview()}
                               </div>
                             )}
 
@@ -3879,27 +4168,90 @@ export default function ProjectStudioPage() {
                                 )}
                               </SplitScreenPreviewCanvas>
                             )}
+                        </div>
 
-                          {effectivePlayerMode === "proxy" &&
-                            activeClip &&
-                            activeClip.layout_mode === "fit_blur" && (
-                              <div className="pointer-events-none absolute inset-0 z-[5] flex items-center justify-center">
-                                <div
-                                  className={`relative flex h-full items-center justify-center border-2 border-dashed border-[#f2503f]/80 bg-black/20 ${
-                                    activeAspect === "1:1"
-                                      ? "aspect-square"
-                                      : activeAspect === "16:9"
-                                        ? "aspect-video"
-                                        : "aspect-[9/16]"
-                                  }`}
-                                >
-                                  <span className="font-mono-tech rounded bg-[#f2503f]/90 px-2 py-0.5 text-[10px] font-bold text-white">
-                                    {activeAspect} FIT + BLUR
-                                  </span>
-                                  {renderCaptionPreview()}
-                                </div>
-                              </div>
-                            )}
+                        {/* Dedicated Rendered Export Video (mounted only when viewing an export) */}
+                        {effectivePlayerMode === "rendered" && activeClip?.preview_url && (
+                          <video
+                            key={`rendered-${activeClip.id}`}
+                            ref={renderedVideoRef}
+                            src={activeClip.preview_url}
+                            crossOrigin="anonymous"
+                            preload="metadata"
+                            playsInline
+                            muted={isMuted}
+                            controls
+                            onLoadStart={() => setIsBuffering(true)}
+                            onWaiting={() => setIsBuffering(true)}
+                            onStalled={() => setIsBuffering(true)}
+                            onSeeking={() => setIsBuffering(true)}
+                            onSeeked={() => setIsBuffering(false)}
+                            onCanPlay={() => setIsBuffering(false)}
+                            onLoadedMetadata={(e) => {
+                              const v = e.currentTarget;
+                              setRenderedDuration(v.duration || 0);
+                              if (pendingSeekRef.current) {
+                                const pending = pendingSeekRef.current;
+                                pendingSeekRef.current = null;
+                                v.currentTime = pending.time;
+                                if (pending.autoPlay) {
+                                  void v.play().catch(() => {
+                                    if (v.paused) setIsPlaying(false);
+                                    setIsBuffering(false);
+                                  });
+                                }
+                              }
+                            }}
+                            onPlay={() => {
+                              isPlayingRef.current = true;
+                              setIsPlaying(true);
+                            }}
+                            onPlaying={() => {
+                              isPlayingRef.current = true;
+                              setIsPlaying(true);
+                              setIsBuffering(false);
+                            }}
+                            onPause={() => {
+                              isPlayingRef.current = false;
+                              setIsPlaying(false);
+                              setIsBuffering(false);
+                            }}
+                            onEnded={() => {
+                              isPlayingRef.current = false;
+                              setIsPlaying(false);
+                              setIsBuffering(false);
+                            }}
+                            className="relative z-[2] h-full w-full object-contain"
+                          />
+                        )}
+
+                        {/* Buffering Spinner Overlay */}
+                        {isBuffering && (
+                          <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-black/35 backdrop-blur-[1px]">
+                            <div className="flex items-center gap-2 rounded-full border border-white/20 bg-black/75 px-3.5 py-2 text-xs font-medium text-white shadow-lg">
+                              <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/30 border-t-[#f2503f]" />
+                              <span>Loading video...</span>
+                            </div>
+                          </div>
+                        )}
+
+                        {effectivePlayerMode === "proxy" &&
+                          clipBoundedMode &&
+                          !isPlaying &&
+                          !isBuffering &&
+                          activeClip && (
+                            <button
+                              type="button"
+                              onClick={handleTogglePlayClip}
+                              aria-label="Play active clip"
+                              className="group absolute left-1/2 top-1/2 z-10 flex h-14 w-14 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-white/40 bg-[#111111]/65 text-white shadow-lg backdrop-blur-sm transition hover:scale-105 hover:bg-[#111111]/90"
+                            >
+                              <Icon
+                                icon="solar:play-bold"
+                                className="ml-0.5 h-6 w-6"
+                              />
+                            </button>
+                          )}
                       </div>
                     ) : (
                       <div className="flex aspect-video items-center justify-center px-6 text-center text-sm text-[#e8e3df]">

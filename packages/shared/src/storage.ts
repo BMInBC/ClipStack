@@ -7,6 +7,8 @@ import {
   DeleteObjectCommand,
   GetObjectCommand,
   HeadBucketCommand,
+  ListMultipartUploadsCommand,
+  ListPartsCommand,
   PutBucketCorsCommand,
   PutObjectCommand,
   S3Client,
@@ -245,6 +247,83 @@ export async function abortMultipartUpload(
     }),
     30_000,
   );
+}
+
+export interface UploadedMultipartPart {
+  partNumber: number;
+  etag: string;
+  size: number;
+}
+
+export async function listMultipartUploadParts(
+  key: string,
+  uploadId: string,
+): Promise<UploadedMultipartPart[]> {
+  const client = getS3Client();
+  const bucket = getS3Bucket();
+  const results: UploadedMultipartPart[] = [];
+  let partNumberMarker: string | undefined;
+
+  while (true) {
+    const res = await withS3Retry(() =>
+      sendWithTimeout<{
+        Parts?: Array<{ PartNumber?: number; ETag?: string; Size?: number }>;
+        IsTruncated?: boolean;
+        NextPartNumberMarker?: string;
+      }>(
+        client,
+        new ListPartsCommand({
+          Bucket: bucket,
+          Key: key,
+          UploadId: uploadId,
+          PartNumberMarker: partNumberMarker,
+        }),
+        30_000,
+      ),
+    );
+    for (const part of res.Parts ?? []) {
+      if (typeof part.PartNumber === "number" && part.ETag) {
+        results.push({
+          partNumber: part.PartNumber,
+          etag: part.ETag.trim(),
+          size: Number(part.Size ?? 0) || 0,
+        });
+      }
+    }
+    if (!res.IsTruncated || !res.NextPartNumberMarker) {
+      break;
+    }
+    partNumberMarker = res.NextPartNumberMarker;
+  }
+
+  results.sort((a, b) => a.partNumber - b.partNumber);
+  return results;
+}
+
+export async function findActiveMultipartUploadId(
+  key: string,
+): Promise<string | null> {
+  const client = getS3Client();
+  const bucket = getS3Bucket();
+  const res = await withS3Retry(() =>
+    sendWithTimeout<{
+      Uploads?: Array<{ Key?: string; UploadId?: string; Initiated?: Date }>;
+    }>(
+      client,
+      new ListMultipartUploadsCommand({
+        Bucket: bucket,
+        Prefix: key,
+      }),
+      30_000,
+    ),
+  );
+  const matches = (res.Uploads ?? [])
+    .filter((u) => u.Key === key && Boolean(u.UploadId))
+    .sort(
+      (a, b) =>
+        (b.Initiated?.getTime() ?? 0) - (a.Initiated?.getTime() ?? 0),
+    );
+  return matches[0]?.UploadId ?? null;
 }
 
 export async function getPresignedGetUrl(
