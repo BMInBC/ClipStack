@@ -49,7 +49,7 @@ export function resolvePublicAppOrigin(request?: Request): string {
 
 export function buildTeamInviteUrl(token: string, request?: Request): string {
   const origin = resolvePublicAppOrigin(request);
-  return `${origin}/team?invite=${encodeURIComponent(token)}`;
+  return `${origin}/invite/${encodeURIComponent(token)}`;
 }
 
 export interface SendTeamInviteEmailParams {
@@ -90,48 +90,81 @@ export async function sendTeamInviteEmail(
     return {
       ok: false,
       error:
-        "Email provider is not configured (RESEND_API_KEY is missing in Vercel). Use Copy invite link to share the invite manually.",
+        "Email provider is not configured (RESEND_API_KEY is missing in Vercel). Use Copy invite to share the invite manually.",
     };
   }
   if (!fromAddress) {
     return {
       ok: false,
       error:
-        "Sender address is not configured (EMAIL_FROM is missing in Vercel). Use Copy invite link to share the invite manually.",
+        "Sender address is not configured (EMAIL_FROM is missing in Vercel). Use Copy invite to share the invite manually.",
     };
   }
 
   const safeTeam = escapeHtml(params.teamName);
   const safeInviter = escapeHtml(params.inviterEmail);
-  const safeRole = escapeHtml(params.role);
+  const roleLabel =
+    params.role.toLowerCase() === "editor"
+      ? "Editor"
+      : params.role.toLowerCase() === "viewer"
+        ? "Viewer"
+        : params.role;
+  const roleArticle = roleLabel === "Editor" ? "an" : "a";
+  const safeRole = escapeHtml(roleLabel);
+  const safeRecipient = escapeHtml(params.to);
   const safeUrl = escapeHtml(params.inviteUrl);
+  let logoUrl = "https://clip-stack-five.vercel.app/icon-192.png";
+  try {
+    logoUrl = `${new URL(params.inviteUrl).origin}/icon-192.png`;
+  } catch {
+    // fallback to default logo URL
+  }
+  const safeLogoUrl = escapeHtml(logoUrl);
 
   const subject = `You're invited to join ${params.teamName} on ClipStack`;
   const text = [
-    `${params.inviterEmail} invited you to join the "${params.teamName}" team workspace on ClipStack as an ${params.role}.`,
+    `You're invited to join ${params.teamName} on ClipStack.`,
     "",
-    `Accept your invite here: ${params.inviteUrl}`,
+    `${params.inviterEmail} invited you to collaborate in the "${params.teamName}" workspace as ${roleArticle} ${roleLabel}.`,
     "",
-    "Sign in with this email address to join the team.",
+    `Accept invite: ${params.inviteUrl}`,
+    "",
+    `Sign in with ${params.to} to accept. This invite link expires in 7 days and can only be used once.`,
   ].join("\n");
 
   const html = `
-    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; color: #111111;">
-      <h2 style="margin: 0 0 12px; font-size: 20px;">Join ${safeTeam} on ClipStack</h2>
-      <p style="margin: 0 0 16px; font-size: 14px; line-height: 1.5; color: #444444;">
-        <strong>${safeInviter}</strong> invited you to join <strong>${safeTeam}</strong> as a <strong>${safeRole}</strong>.
-      </p>
-      <p style="margin: 0 0 20px;">
-        <a href="${safeUrl}" style="display: inline-block; background: #f2503f; color: #ffffff; text-decoration: none; font-weight: 600; font-size: 14px; padding: 11px 22px; border-radius: 999px;">
-          Accept Invite
-        </a>
-      </p>
-      <p style="margin: 0 0 8px; font-size: 12px; color: #666666;">
-        Or paste this link into your browser:
-      </p>
-      <p style="margin: 0; font-size: 12px; word-break: break-all; color: #111111;">
-        <a href="${safeUrl}" style="color: #f2503f;">${safeUrl}</a>
-      </p>
+    <div style="background: #f5f5f3; padding: 32px 16px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #111111;">
+      <div style="max-width: 520px; margin: 0 auto; background: #ffffff; border: 1px solid #e3e3e1; border-radius: 20px; overflow: hidden;">
+        <div style="height: 4px; background: #f2503f;"></div>
+        <div style="padding: 28px 28px 24px;">
+          <div style="display: flex; align-items: center; margin-bottom: 20px;">
+            <img src="${safeLogoUrl}" alt="ClipStack" width="32" height="32" style="border-radius: 8px; vertical-align: middle; margin-right: 10px;" />
+            <span style="font-size: 18px; font-weight: 700; letter-spacing: -0.02em; color: #111111; vertical-align: middle;">ClipStack.</span>
+          </div>
+          <p style="margin: 0 0 6px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: #f2503f;">
+            Team Invitation
+          </p>
+          <h1 style="margin: 0 0 12px; font-size: 22px; line-height: 1.25; font-weight: 700; color: #111111;">
+            You're invited to join ${safeTeam} on ClipStack
+          </h1>
+          <p style="margin: 0 0 20px; font-size: 14px; line-height: 1.6; color: #555553;">
+            <strong>${safeInviter}</strong> invited you to join <strong>${safeTeam}</strong> as ${roleArticle} <strong>${safeRole}</strong> so you can collaborate on AI video clips, edits, and exports in one shared workspace.
+          </p>
+          <p style="margin: 0 0 22px;">
+            <a href="${safeUrl}" style="display: inline-block; background: #f2503f; color: #ffffff; text-decoration: none; font-weight: 600; font-size: 14px; padding: 12px 24px; border-radius: 999px;">
+              Accept invite
+            </a>
+          </p>
+          <div style="border-top: 1px solid #ececea; padding-top: 16px; font-size: 12px; line-height: 1.5; color: #6f6f6d;">
+            <p style="margin: 0 0 8px;">
+              Sign in with <strong style="color: #111111;">${safeRecipient}</strong> to accept this invite. This link expires in 7 days and can only be used once.
+            </p>
+            <p style="margin: 0; word-break: break-all;">
+              Direct link: <a href="${safeUrl}" style="color: #f2503f; text-decoration: underline;">${safeUrl}</a>
+            </p>
+          </div>
+        </div>
+      </div>
     </div>
   `.trim();
 

@@ -39,8 +39,33 @@ export async function POST(request: Request) {
       }
       const invDoc = invSnap.docs[0]!;
       const invite = invDoc.data() as Record<string, unknown>;
+      if (invite.status === "accepted") {
+        return {
+          status: 409 as const,
+          code: "INVITE_USED" as const,
+          error: "This invite has already been used.",
+        };
+      }
+      if (invite.status === "revoked") {
+        return {
+          status: 410 as const,
+          code: "INVITE_REVOKED" as const,
+          error: "This invite was revoked by the team owner.",
+        };
+      }
+      if (invite.status === "expired") {
+        return {
+          status: 410 as const,
+          code: "INVITE_EXPIRED" as const,
+          error: "This invite has expired. Ask your team owner to send a new invite.",
+        };
+      }
       if (invite.status !== "pending") {
-        return { status: 404 as const, error: "Invite not found or no longer pending" };
+        return {
+          status: 404 as const,
+          code: "INVITE_NOT_FOUND" as const,
+          error: "Invite not found or no longer pending.",
+        };
       }
       if (isTeamInviteExpired(invite)) {
         tx.update(invDoc.ref, { status: "expired" });

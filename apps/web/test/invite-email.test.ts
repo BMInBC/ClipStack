@@ -7,7 +7,9 @@ import {
 } from "../src/lib/email.js";
 import {
   computeInviteExpiresAtIso,
+  formatTeamInviteMessage,
   isTeamInviteExpired,
+  maskEmailForPreview,
   TEAM_INVITE_TTL_MS,
 } from "../src/lib/team-invites.js";
 
@@ -25,9 +27,10 @@ describe("Team Invite Email & Live URL Resolution", () => {
         },
       });
       assert.equal(resolvePublicAppOrigin(req), "https://clip-stack-five.vercel.app");
+      const fullToken = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6";
       assert.equal(
-        buildTeamInviteUrl("abc123", req),
-        "https://clip-stack-five.vercel.app/team?invite=abc123",
+        buildTeamInviteUrl(fullToken, req),
+        `https://clip-stack-five.vercel.app/invite/${fullToken}`,
       );
     } finally {
       if (prevVercel === undefined) delete process.env.VERCEL;
@@ -70,20 +73,39 @@ describe("Team Invite Email & Live URL Resolution", () => {
       process.env.RESEND_API_KEY = "re_test_dummy_key";
       process.env.EMAIL_FROM = "ClipStack <invites@clipstack.app>";
 
-      globalThis.fetch = (async () =>
-        new Response(JSON.stringify({ id: "email_123" }), {
+      const sentPayloads: Array<{ subject?: string; html?: string; text?: string }> = [];
+      globalThis.fetch = (async (_url, init) => {
+        if (typeof init?.body === "string") {
+          sentPayloads.push(
+            JSON.parse(init.body) as {
+              subject?: string;
+              html?: string;
+              text?: string;
+            },
+          );
+        }
+        return new Response(JSON.stringify({ id: "email_123" }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
-        })) as typeof fetch;
+        });
+      }) as typeof fetch;
 
       const okRes = await sendTeamInviteEmail({
         to: "teammate@example.com",
         teamName: "Acme Studio",
         inviterEmail: "owner@example.com",
         role: "editor",
-        inviteUrl: "https://clip-stack-five.vercel.app/team?invite=tok123",
+        inviteUrl: "https://clip-stack-five.vercel.app/invite/tok123",
       });
       assert.deepEqual(okRes, { ok: true, messageId: "email_123" });
+      const sentPayload = sentPayloads[0];
+      assert.equal(
+        sentPayload?.subject,
+        "You're invited to join Acme Studio on ClipStack",
+      );
+      assert.match(sentPayload?.html ?? "", /icon-192\.png/);
+      assert.match(sentPayload?.html ?? "", /Accept invite/);
+      assert.match(sentPayload?.text ?? "", /Sign in with teammate@example\.com/);
 
       globalThis.fetch = (async () =>
         new Response(
@@ -142,5 +164,19 @@ describe("Team Invite Email & Live URL Resolution", () => {
       ),
       false,
     );
+  });
+
+  it("formats a clean shareable invite message and masks preview emails", () => {
+    const msg = formatTeamInviteMessage({
+      teamName: "Success Team",
+      inviteUrl: "https://clip-stack-five.vercel.app/invite/tok_full_48chars",
+      invitedEmail: "teammate@example.com",
+      role: "editor",
+    });
+    assert.match(msg, /Success Team/);
+    assert.match(msg, /https:\/\/clip-stack-five\.vercel\.app\/invite\/tok_full_48chars/);
+    assert.match(msg, /Sign in with teammate@example\.com/);
+    assert.equal(maskEmailForPreview("fawazadekanmbi11@gmail.com"), "fa***@gmail.com");
+    assert.equal(maskEmailForPreview("a@b.co"), "a***@b.co");
   });
 });

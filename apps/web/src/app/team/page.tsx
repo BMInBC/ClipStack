@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
 import { Icon } from "@iconify/react";
 import {
   EXTRA_SEAT_CONFIG,
@@ -9,6 +10,7 @@ import {
 } from "@clipstack/shared";
 import { StudioNav } from "@/components/StudioNav";
 import { useAuth } from "@/components/AuthProvider";
+import { formatTeamInviteMessage } from "@/lib/team-invites";
 
 interface TeamMemberRow {
   id: string;
@@ -59,6 +61,7 @@ interface TeamApiResponse {
 }
 
 export default function TeamPage() {
+  const router = useRouter();
   const { refreshSession } = useAuth();
   const [data, setData] = useState<TeamApiResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -70,7 +73,7 @@ export default function TeamPage() {
   const [inviteRole, setInviteRole] = useState<"editor" | "viewer">("editor");
   const [busy, setBusy] = useState(false);
   const [resendingInviteId, setResendingInviteId] = useState<string | null>(null);
-  const [copiedInviteId, setCopiedInviteId] = useState<string | null>(null);
+  const [copiedInviteKey, setCopiedInviteKey] = useState<string | null>(null);
   const [urlInviteToken, setUrlInviteToken] = useState<string | null>(null);
 
   useEffect(() => {
@@ -79,8 +82,10 @@ export default function TeamPage() {
     const tok = sp.get("invite")?.trim();
     if (tok) {
       setUrlInviteToken(tok);
+      // Keep legacy /team?invite=<token> links working by routing to the dedicated invite page.
+      router.replace(`/invite/${encodeURIComponent(tok)}`);
     }
-  }, []);
+  }, [router]);
 
   const loadTeam = useCallback(async () => {
     try {
@@ -151,7 +156,7 @@ export default function TeamPage() {
       } else {
         setErrorMsg(
           json.emailError ||
-            "Invite was saved, but the email could not be sent. Use Copy invite link to share it manually.",
+            "Invite was saved, but the email could not be sent. Use Copy invite to share it manually.",
         );
       }
       await loadTeam();
@@ -188,15 +193,33 @@ export default function TeamPage() {
     }
   };
 
-  const handleCopyInviteLink = async (inv: TeamInviteRow) => {
+  const handleCopyInvite = async (
+    inv: TeamInviteRow,
+    mode: "message" | "link",
+  ) => {
     if (typeof window === "undefined") return;
-    const url = `${window.location.origin}/team?invite=${encodeURIComponent(inv.token)}`;
+    const url = `${window.location.origin}/invite/${encodeURIComponent(inv.token)}`;
+    const teamLabel = data?.planSummary.team?.name || "our team";
+    const textToCopy =
+      mode === "link"
+        ? url
+        : formatTeamInviteMessage({
+            teamName: teamLabel,
+            inviteUrl: url,
+            invitedEmail: inv.email,
+            role: inv.role,
+          });
+    const key = `${inv.id}:${mode}`;
     try {
-      await navigator.clipboard.writeText(url);
-      setCopiedInviteId(inv.id);
-      setStatusMsg(`Invite link copied for ${inv.email}.`);
+      await navigator.clipboard.writeText(textToCopy);
+      setCopiedInviteKey(key);
+      setStatusMsg(
+        mode === "link"
+          ? `Invite link copied for ${inv.email}.`
+          : `Invite message copied for ${inv.email}.`,
+      );
       setTimeout(() => {
-        setCopiedInviteId((curr) => (curr === inv.id ? null : curr));
+        setCopiedInviteKey((curr) => (curr === key ? null : curr));
       }, 2500);
     } catch {
       setErrorMsg(`Could not access clipboard. Copy this link: ${url}`);
@@ -616,12 +639,25 @@ export default function TeamPage() {
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => void handleCopyInviteLink(inv)}
+                                  onClick={() =>
+                                    void handleCopyInvite(inv, "message")
+                                  }
                                   className="rounded-full border border-white/20 px-2.5 py-0.5 text-[11px] font-medium text-white transition hover:border-white/50 hover:bg-white/10"
                                 >
-                                  {copiedInviteId === inv.id
+                                  {copiedInviteKey === `${inv.id}:message`
                                     ? "Copied!"
-                                    : "Copy invite link"}
+                                    : "Copy invite"}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleCopyInvite(inv, "link")
+                                  }
+                                  className="rounded-full border border-white/15 px-2 py-0.5 text-[11px] font-medium text-white/75 transition hover:border-white/40 hover:text-white"
+                                >
+                                  {copiedInviteKey === `${inv.id}:link`
+                                    ? "Copied!"
+                                    : "Link only"}
                                 </button>
                                 <button
                                   type="button"
