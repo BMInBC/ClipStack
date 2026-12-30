@@ -122,38 +122,92 @@ export interface PreviewCaptionVisualStyle {
 }
 
 /**
- * Computes CSS caption styling for the live studio preview so it closely
- * matches FFmpeg's ASS renderer (`packages/shared/src/ass-generator.ts`).
+ * Resolves a Brand Kit font name to a CSS `font-family` stack that always loads
+ * the matching sans-serif font (never falling back to browser serif).
+ */
+export function getCaptionFontFamily(fontName?: string | null): string {
+  const cleaned = (fontName || "Inter").trim();
+  switch (cleaned) {
+    case "Inter":
+      return `var(--font-inter), "Inter", system-ui, sans-serif`;
+    case "Geist":
+      return `var(--font-geist-sans), "Geist", system-ui, sans-serif`;
+    case "DejaVu Sans":
+      return `"DejaVu Sans", var(--font-inter), Arial, sans-serif`;
+    case "Liberation Sans":
+      return `"Liberation Sans", Arial, sans-serif`;
+    default:
+      return `"${cleaned}", var(--font-inter), var(--font-urbanist), system-ui, sans-serif`;
+  }
+}
+
+/**
+ * Computes CSS caption styling for the live preview so it closely matches
+ * FFmpeg's ASS renderer (`packages/shared/src/ass-generator.ts`).
  */
 export function computePreviewCaptionStyle(params: {
   borderStyle: 1 | 3;
   outlineHex: string;
+  outlineWidth?: number;
+  shadowDepth?: number;
   brandKit: Pick<BrandKit, "fontName" | "fontSize" | "marginV">;
   aspect: AspectRatio;
   stageHeightPx?: number;
+  allowFullScale?: boolean;
 }): PreviewCaptionVisualStyle {
-  const { borderStyle, outlineHex, brandKit, aspect, stageHeightPx = 380 } =
-    params;
+  const {
+    borderStyle,
+    outlineHex,
+    outlineWidth = 5,
+    shadowDepth = 2,
+    brandKit,
+    aspect,
+    stageHeightPx = 380,
+    allowFullScale = false,
+  } = params;
   const playResY = aspect === "9:16" ? 1920 : 1080;
-  const scale = stageHeightPx / playResY;
-  const rawFontPx = (brandKit.fontSize || 64) * scale;
-  const fontSizePx = Math.max(12, Math.min(26, Math.round(rawFontPx * 1.15)));
-  const rawMarginV = Math.max(40, Math.min(playResY * 0.45, brandKit.marginV || 340));
-  const bottomPct = Math.max(6, Math.min(42, (rawMarginV / playResY) * 100));
+  const scaleFactor = playResY / 1920;
+  const scaledAssFontSize = Math.max(
+    24,
+    Math.round((brandKit.fontSize || 64) * scaleFactor),
+  );
+  const scaledAssMarginV = Math.max(
+    40,
+    Math.round((brandKit.marginV || 340) * Math.min(1.5, scaleFactor)),
+  );
+  const cssScale = stageHeightPx / playResY;
+  const rawFontPx = scaledAssFontSize * cssScale;
+  const fontSizePx = allowFullScale
+    ? Math.max(8, Number((rawFontPx * 0.92).toFixed(2)))
+    : Math.max(12, Math.min(26, Math.round(rawFontPx * 1.15)));
+  const bottomPct = Math.max(
+    2,
+    Math.min(75, (scaledAssMarginV / playResY) * 100),
+  );
 
   const outline = outlineHex || "#000000";
+  const o = allowFullScale
+    ? Math.max(0.6, Number((outlineWidth * cssScale).toFixed(2)))
+    : 2;
+  const od = Number((o * 0.72).toFixed(2));
+  const sh = allowFullScale
+    ? Math.max(0.5, Number((shadowDepth * cssScale).toFixed(2)))
+    : 3;
+
   const textShadow =
     borderStyle === 1
       ? [
-          `0 2px 0 ${outline}`,
-          `0 -2px 0 ${outline}`,
-          `2px 0 0 ${outline}`,
-          `-2px 0 0 ${outline}`,
-          `1.5px 1.5px 0 ${outline}`,
-          `-1.5px 1.5px 0 ${outline}`,
-          `1.5px -1.5px 0 ${outline}`,
-          `-1.5px -1.5px 0 ${outline}`,
-          `0 3px 6px rgba(0,0,0,0.65)`,
+          `0 ${o}px 0 ${outline}`,
+          `0 -${o}px 0 ${outline}`,
+          `${o}px 0 0 ${outline}`,
+          `-${o}px 0 0 ${outline}`,
+          `${od}px ${od}px 0 ${outline}`,
+          `-${od}px ${od}px 0 ${outline}`,
+          `${od}px -${od}px 0 ${outline}`,
+          `-${od}px -${od}px 0 ${outline}`,
+          ...(shadowDepth > 0
+            ? [`0 ${sh}px ${Math.max(1, sh * 1.8).toFixed(1)}px rgba(0,0,0,0.6)`]
+            : []),
         ].join(", ")
       : undefined;
 
@@ -172,9 +226,7 @@ export function computePreviewCaptionStyle(params: {
   }
 
   return {
-    fontFamily: brandKit.fontName
-      ? `"${brandKit.fontName}", var(--font-urbanist), system-ui, sans-serif`
-      : "var(--font-urbanist), system-ui, sans-serif",
+    fontFamily: getCaptionFontFamily(brandKit.fontName),
     fontSizePx,
     bottomPct,
     backgroundColor,

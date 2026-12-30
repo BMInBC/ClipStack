@@ -80,6 +80,21 @@ export async function POST(
         { status: 409 },
       );
     }
+    const MAX_FREE_READY_REPROCESSES = 1;
+    const readyReprocessCount =
+      Number(row.ready_reprocess_count ?? 0) || 0;
+    if (
+      currentStatus === "ready" &&
+      readyReprocessCount >= MAX_FREE_READY_REPROCESSES
+    ) {
+      return NextResponse.json(
+        {
+          error:
+            "This project has already been reprocessed once for free. Upload a new project to run fresh AI analysis.",
+        },
+        { status: 429 },
+      );
+    }
     if (!sourceKey) {
       return NextResponse.json(
         { error: "The original video is missing. Please upload it again." },
@@ -150,6 +165,9 @@ export async function POST(
       pipeline_run_id: runId,
       updated_at: nowIso(),
     };
+    if (currentStatus === "ready") {
+      patch.ready_reprocess_count = readyReprocessCount + 1;
+    }
     if (step === "ingest") {
       patch.proxy_r2_key = null;
       patch.audio_r2_key = null;

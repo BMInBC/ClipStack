@@ -1,7 +1,11 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { ALLOWED_VIDEO_MIME_TYPES } from "@clipstack/shared";
-import { nowIso } from "@clipstack/shared/firestore";
+import {
+  ALLOWED_VIDEO_MIME_TYPES,
+  RIGHTS_CONFIRMATION_TEXT,
+  RIGHTS_CONFIRMATION_VERSION,
+} from "@clipstack/shared";
+import { newId, nowIso } from "@clipstack/shared/firestore";
 import {
   getPresignedUploadPartUrl,
   initMultipartUpload,
@@ -27,6 +31,8 @@ const uploadResumeSchema = z.object({
   mimeType: z.enum(ALLOWED_VIDEO_MIME_TYPES).optional(),
   partSize: z.number().int().positive().optional(),
   restart: z.boolean().optional(),
+  rightsConfirmed: z.boolean().optional(),
+  rightsTextVersion: z.string().trim().min(1).max(64).optional(),
 });
 
 function chooseRestartPartSizeBytes(sizeBytes: number): number {
@@ -57,6 +63,8 @@ export async function POST(request: Request) {
       mimeType,
       partSize: requestedPartSize,
       restart,
+      rightsConfirmed,
+      rightsTextVersion,
     } = parsed.data;
 
     const access = await resolveProjectAccess(auth.user.id, projectId);
@@ -77,7 +85,37 @@ export async function POST(request: Request) {
     }
 
     const projRef = db.collection(COLLECTIONS.projects).doc(projectId);
-    const projSnap = await projRef.get();
+    const [projSnap, rightsSnap] = await Promise.all([
+      projRef.get(),
+      db
+        .collection(COLLECTIONS.rightsConfirmations)
+        .where("project_id", "==", projectId)
+        .limit(1)
+        .get(),
+    ]);
+    const hasEarlierConsent = !rightsSnap.empty;
+    if (!hasEarlierConsent) {
+      if (rightsConfirmed !== true) {
+        return NextResponse.json(
+          {
+            error: `Please check "${RIGHTS_CONFIRMATION_TEXT}" before resuming this upload.`,
+            code: "RIGHTS_CONFIRMATION_REQUIRED",
+          },
+          { status: 400 },
+        );
+      }
+      const confirmId = newId();
+      await db.collection(COLLECTIONS.rightsConfirmations).doc(confirmId).set({
+        id: confirmId,
+        user_id: auth.user.id,
+        project_id: projectId,
+        source_type: "upload",
+        source_url: null,
+        checkbox_text_version: rightsTextVersion || RIGHTS_CONFIRMATION_VERSION,
+        checkbox_text: RIGHTS_CONFIRMATION_TEXT,
+        created_at: nowIso(),
+      });
+    }
     const projData = (projSnap.data() ?? {}) as Record<string, unknown>;
 
     const storedName =

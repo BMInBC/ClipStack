@@ -1,8 +1,9 @@
 import { NextResponse } from "next/server";
-import { isAdminEmail } from "@clipstack/shared";
+import { isAdminEmail, isBillingEventOutOfOrder } from "@clipstack/shared";
 import { normalizeDocId, nowIso } from "@clipstack/shared/firestore";
 import { COLLECTIONS, db } from "@/lib/db";
 import {
+  getPaystackSubscription,
   recordAndApplyPaystackUpgrade,
   resolvePaidPlanTierFromPayload,
   verifyPaystackWebhookSignature,
@@ -16,6 +17,8 @@ interface PaystackWebhookBody {
     amount?: number;
     currency?: string;
     status?: string;
+    paid_at?: string;
+    created_at?: string;
     subscription_code?: string;
     email_token?: string;
     next_payment_date?: string;
@@ -32,6 +35,12 @@ interface PaystackWebhookBody {
       planTier?: string;
     };
   };
+}
+
+function parseValidIso(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 }
 
 async function resolveUserIdFromWebhook(
@@ -108,6 +117,23 @@ export async function POST(request: Request) {
     const emailToken =
       data.email_token || data.subscription?.email_token || null;
     const eventKey = `${event}:${data.reference || subscriptionCode || data.id || Date.now()}`;
+    const eventCreatedAt =
+      parseValidIso(data.paid_at) ?? parseValidIso(data.created_at) ?? nowIso();
+    const eventCreatedMs = Date.parse(eventCreatedAt);
+
+    let nextPaymentDate =
+      parseValidIso(data.next_payment_date) ??
+      parseValidIso(data.subscription?.next_payment_date);
+    if (
+      !nextPaymentDate &&
+      subscriptionCode &&
+      (event === "charge.success" ||
+        event === "subscription.create" ||
+        event === "subscription.not_renew")
+    ) {
+      const sub = await getPaystackSubscription(subscriptionCode);
+      nextPaymentDate = parseValidIso(sub?.next_payment_date);
+    }
 
     if (event === "charge.success" || event === "subscription.create") {
       if (event === "charge.success" && data.status && data.status !== "success") {
@@ -130,9 +156,9 @@ export async function POST(request: Request) {
           customerCode: data.customer?.customer_code ?? null,
           subscriptionCode,
           emailToken,
-          nextPaymentDate:
-            data.next_payment_date || data.subscription?.next_payment_date || null,
+          nextPaymentDate,
           status: "active",
+          eventCreatedAt,
           rawPayload: payload,
         });
       }
@@ -141,9 +167,19 @@ export async function POST(request: Request) {
 
     const docId = normalizeDocId(eventKey);
     const eventRef = db.collection(COLLECTIONS.billingEvents).doc(docId);
-    const existing = await eventRef.get();
-    if (!existing.exists) {
-      await eventRef.set({
+    const userRef = db.collection(COLLECTIONS.users).doc(userId);
+
+    const result = await db.runTransaction(async (tx) => {
+      const [eventSnap, userSnap] = await Promise.all([
+        tx.get(eventRef),
+        tx.get(userRef),
+      ]);
+
+      if (eventSnap.exists) {
+        return { duplicate: true, stale: false };
+      }
+
+      tx.set(eventRef, {
         id: docId,
         provider: "paystack",
         event_key: eventKey,
@@ -157,24 +193,66 @@ export async function POST(request: Request) {
         raw_payload: payload,
         created_at: nowIso(),
       });
-    }
 
-    const userRef = db.collection(COLLECTIONS.users).doc(userId);
-    if (event === "invoice.payment_failed") {
-      await userRef.update({ subscription_status: "past_due" });
-    } else if (event === "subscription.not_renew") {
-      await userRef.update({ subscription_status: "non_renewing" });
-    } else if (event === "subscription.disable") {
-      const userSnap = await userRef.get();
-      const email = userSnap.data()?.email as string | undefined;
+      if (!userSnap.exists) {
+        return { duplicate: false, stale: false };
+      }
+
+      const userData = (userSnap.data() ?? {}) as Record<string, unknown>;
+      if (
+        isBillingEventOutOfOrder({
+          existingLastEventAt: userData.last_billing_event_at,
+          incomingEventAtMs: eventCreatedMs,
+        })
+      ) {
+        return { duplicate: false, stale: true };
+      }
+
+      const email = userData.email as string | undefined;
       const keepPro = isAdminEmail(email);
-      await userRef.update({
-        subscription_status: "cancelled",
-        plan_tier: keepPro ? "pro" : "free",
-      });
-    }
+      const effectivePeriodEnd =
+        nextPaymentDate ??
+        parseValidIso(userData.current_period_end as string | undefined);
+      const periodStillActive =
+        effectivePeriodEnd !== null && Date.parse(effectivePeriodEnd) > Date.now();
 
-    return NextResponse.json({ received: true });
+      if (event === "invoice.payment_failed") {
+        const patch: Record<string, unknown> = {
+          subscription_status: "past_due",
+          last_billing_event_at: eventCreatedAt,
+        };
+        if (userData.subscription_status !== "past_due" || !userData.past_due_since) {
+          patch.past_due_since = eventCreatedAt;
+        }
+        tx.update(userRef, patch);
+      } else if (event === "subscription.not_renew") {
+        const patch: Record<string, unknown> = {
+          subscription_status: "non_renewing",
+          last_billing_event_at: eventCreatedAt,
+          had_paid_plan: true,
+        };
+        if (nextPaymentDate) patch.current_period_end = nextPaymentDate;
+        tx.update(userRef, patch);
+      } else if (event === "subscription.disable") {
+        const patch: Record<string, unknown> = {
+          subscription_status: "cancelled",
+          last_billing_event_at: eventCreatedAt,
+          had_paid_plan: true,
+        };
+        if (nextPaymentDate) patch.current_period_end = nextPaymentDate;
+        if (!periodStillActive || keepPro) {
+          patch.plan_tier = keepPro ? "pro" : "free";
+          if (!keepPro && !userData.downgraded_from_paid_at) {
+            patch.downgraded_from_paid_at = nowIso();
+          }
+        }
+        tx.update(userRef, patch);
+      }
+
+      return { duplicate: false, stale: false };
+    });
+
+    return NextResponse.json({ received: true, ...result });
   } catch (err) {
     console.error("[POST /api/billing/paystack/webhook]", err);
     return NextResponse.json(

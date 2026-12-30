@@ -18,6 +18,13 @@ import {
 import { useAuth } from "@/components/AuthProvider";
 import { StudioNav } from "@/components/StudioNav";
 import { YoutubeFileHelpPanel } from "@/components/YoutubeFileHelpPanel";
+import {
+  beginActiveUpload,
+  confirmCancelActiveUpload,
+  DURING_UPLOAD_MOBILE_NOTICE,
+  DURING_UPLOAD_NOTICE,
+  UPLOAD_COMPLETE_QUEUED_NOTICE,
+} from "@/lib/active-upload-guard";
 import { formatBytes, formatTimecode } from "@/lib/format";
 import {
   clearPersistedUploadMeta,
@@ -50,6 +57,7 @@ interface ProjectSummary {
   upload_uploaded_parts?: number | null;
   upload_total_parts?: number | null;
   upload_session_expired?: boolean;
+  has_rights_confirmation?: boolean;
   analysis_credits_charged?: number;
   team_id?: string | null;
   created_at: string;
@@ -267,6 +275,12 @@ export default function DashboardPage() {
     projectId: string;
     file: File;
   } | null>(null);
+  const [autoResumeProjectId, setAutoResumeProjectId] = useState<string | null>(
+    null,
+  );
+  const [uploadQueuedNotice, setUploadQueuedNotice] = useState<string | null>(
+    null,
+  );
   const resumeFileInputRef = useRef<HTMLInputElement | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [planSummary, setPlanSummary] = useState<DashboardPlanSummary | null>(null);
@@ -586,9 +600,11 @@ export default function DashboardPage() {
     }
   };
 
-  // Warn before closing or refreshing the tab while an upload is actively running
+  // Warn before closing/refreshing the tab or using in-app nav/sign-out while an upload is running,
+  // and remove the guard immediately once the upload finishes or pauses.
   useEffect(() => {
     if (!uploading) return;
+    const releaseGuard = beginActiveUpload();
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
       e.returnValue =
@@ -596,7 +612,10 @@ export default function DashboardPage() {
       return e.returnValue;
     };
     window.addEventListener("beforeunload", handleBeforeUnload);
-    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+    return () => {
+      releaseGuard();
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+    };
   }, [uploading]);
 
   const executeMultipartUpload = async (
@@ -677,6 +696,8 @@ export default function DashboardPage() {
     };
 
     let latestPercent = initialPct;
+    setAutoResumeProjectId(null);
+    setUploadQueuedNotice(null);
     const runResult = await runMultipartUpload({
       file: fileToUpload,
       session: activeSession,
@@ -684,8 +705,9 @@ export default function DashboardPage() {
       maxConcurrency: 2,
       degradedConcurrency: 1,
       degradeAfterFailures: 2,
-      maxRetriesPerPart: 5,
+      maxRetriesPerPart: 4,
       baseRetryDelayMs: 1500,
+      stallTimeoutMs: 30_000,
       onProgress: ({
         percent,
         bytesSent,
@@ -738,7 +760,13 @@ export default function DashboardPage() {
       const friendlyReason = formatUserFriendlyError(reason, {
         context: "upload",
       });
-      const stopReason = `${friendlyReason} (${runResult.uploadedParts}/${runResult.totalParts} parts saved)`;
+      const failedSummary =
+        runResult.failedPartNumbers.length > 0
+          ? `Part${runResult.failedPartNumbers.length === 1 ? "" : "s"} ${runResult.failedPartNumbers.slice(0, 4).join(", ")}${runResult.failedPartNumbers.length > 4 ? "…" : ""} failed`
+          : friendlyReason;
+      const stopReason = runResult.pausedForOffline
+        ? `Offline (${runResult.uploadedParts}/${runResult.totalParts} parts saved) — will resume automatically when internet returns`
+        : `${failedSummary} (${runResult.uploadedParts}/${runResult.totalParts} parts saved) — ${friendlyReason}`;
       persistSnapshot(finalSession, latestPercent, stopReason);
       writeStoredUploadProgress(
         finalSession.projectId,
@@ -746,12 +774,17 @@ export default function DashboardPage() {
         stopReason,
       );
       setUploadStatusText(
-        `${runResult.uploadedParts}/${runResult.totalParts} parts uploaded`,
+        runResult.pausedForOffline
+          ? `Paused offline (${runResult.uploadedParts}/${runResult.totalParts} parts saved) — waiting for internet...`
+          : `Paused (${runResult.uploadedParts}/${runResult.totalParts} parts saved)`,
       );
+      if (runResult.pausedForOffline || (typeof navigator !== "undefined" && !navigator.onLine)) {
+        setAutoResumeProjectId(finalSession.projectId);
+      }
       setErrorMsg(
-        isInternalNetworkError(reason)
-          ? `${runResult.uploadedParts} of ${runResult.totalParts} parts uploaded. ${friendlyReason} Click Resume to finish only the remaining parts.`
-          : `${runResult.uploadedParts} of ${runResult.totalParts} parts uploaded — ${runResult.failedPartNumbers.length} failed (${friendlyReason}). Click Resume to upload only the remaining parts.`,
+        runResult.pausedForOffline
+          ? `${runResult.uploadedParts} of ${runResult.totalParts} parts saved. Internet connection dropped — upload will continue automatically when back online, or click Resume.`
+          : `${runResult.uploadedParts} of ${runResult.totalParts} parts saved — ${failedSummary} (${friendlyReason}). Click Resume to continue from saved parts.`,
       );
       return;
     }
@@ -782,11 +815,20 @@ export default function DashboardPage() {
       throw new Error(errReason);
     }
 
+    const completeData = (await completeRes.json().catch(() => ({}))) as {
+      status?: string;
+      queueState?: string;
+    };
+    const isSafelyQueued =
+      completeData.status === "ingesting" ||
+      (typeof completeData.queueState === "string" &&
+        completeData.queueState !== "none");
+
     setUploadPercent(100);
     setUploadBytesSent(fileToUpload.size);
     setUploadTotalBytes(fileToUpload.size);
     setUploadEtaState("finishing");
-    setUploadEtaLabel("Finishing upload...");
+    setUploadEtaLabel("Upload complete");
     clearStoredUploadProgress(runResult.session.projectId);
     clearPersistedUploadMeta(runResult.session.projectId);
     setPersistedUploads((prev) => {
@@ -798,8 +840,16 @@ export default function DashboardPage() {
     setSelectedFile(null);
     setTitle("");
     setRightsConfirmed(false);
+    setUploading(false);
+    if (isSafelyQueued) {
+      setUploadQueuedNotice(UPLOAD_COMPLETE_QUEUED_NOTICE);
+    }
     await fetchProjects();
-    router.push(`/projects/${runResult.session.projectId}`);
+    router.push(
+      isSafelyQueued
+        ? `/projects/${runResult.session.projectId}?uploaded=1`
+        : `/projects/${runResult.session.projectId}`,
+    );
   };
 
   const handleResumeStoppedProject = async (
@@ -809,6 +859,18 @@ export default function DashboardPage() {
   ) => {
     if (uploading) return;
     const isRestart = opts?.restart === true;
+    const proj = projects.find((p) => p.id === projectId);
+    const hasEarlierConsent = proj?.has_rights_confirmation !== false;
+
+    if (!hasEarlierConsent && !rightsConfirmed) {
+      setErrorMsg(
+        `Please check "${RIGHTS_CONFIRMATION_TEXT}" before resuming this upload.`,
+      );
+      return;
+    }
+    if (hasEarlierConsent && !rightsConfirmed) {
+      setRightsConfirmed(true);
+    }
 
     // Fast path: the exact file & session are still in memory (not restarting)
     if (
@@ -820,6 +882,7 @@ export default function DashboardPage() {
     ) {
       setErrorMsg(null);
       setExpiredResumePrompt(null);
+      setAutoResumeProjectId(null);
       setUploading(true);
       try {
         await executeMultipartUpload(selectedFile, {
@@ -859,7 +922,6 @@ export default function DashboardPage() {
       return;
     }
 
-    const proj = projects.find((p) => p.id === projectId);
     const persisted = persistedUploads[projectId];
 
     // Verify it is the same file (name, size, lastModified) before resuming
@@ -880,6 +942,7 @@ export default function DashboardPage() {
 
     setErrorMsg(null);
     setExpiredResumePrompt(null);
+    setAutoResumeProjectId(null);
     setUploading(true);
     setSelectedFile(file);
     try {
@@ -896,6 +959,8 @@ export default function DashboardPage() {
           mimeType,
           partSize: proj?.upload_part_size ?? persisted?.partSize ?? undefined,
           restart: isRestart,
+          rightsConfirmed: rightsConfirmed || hasEarlierConsent,
+          rightsTextVersion: RIGHTS_CONFIRMATION_VERSION,
         }),
       });
       const resumeData = (await resumeRes.json()) as {
@@ -1159,6 +1224,16 @@ export default function DashboardPage() {
       uploadSession &&
       uploadSession.fileKey === makeUploadFileKey(selectedFile),
   );
+
+  // Automatically continue uploading when internet connectivity returns
+  useEffect(() => {
+    if (!autoResumeProjectId || uploading || !hasResumableSession) return;
+    const onOnline = () => {
+      void handleResumeStoppedProject(autoResumeProjectId);
+    };
+    window.addEventListener("online", onOnline, { once: true });
+    return () => window.removeEventListener("online", onOnline);
+  }, [autoResumeProjectId, uploading, hasResumableSession]);
 
   return (
     <div className="relative min-h-screen bg-[#ececea] text-[#111111]">
@@ -1520,6 +1595,28 @@ export default function DashboardPage() {
                       </span>
                     </div>
                   )}
+                  {uploading && (
+                    <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-200">
+                      <Icon
+                        icon="solar:info-circle-linear"
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300"
+                      />
+                      <div className="space-y-0.5">
+                        <p>{DURING_UPLOAD_NOTICE}</p>
+                        <p className="sm:hidden">{DURING_UPLOAD_MOBILE_NOTICE}</p>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {uploadQueuedNotice && !uploading && (
+                <div className="mt-4 flex items-start gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
+                  <Icon
+                    icon="solar:check-circle-bold"
+                    className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600"
+                  />
+                  <span>{uploadQueuedNotice}</span>
                 </div>
               )}
 
@@ -1549,10 +1646,14 @@ export default function DashboardPage() {
                   ) : hasResumableSession && !uploading ? (
                     <button
                       type="button"
-                      onClick={handleStartUpload}
+                      onClick={() =>
+                        uploadSession
+                          ? void handleResumeStoppedProject(uploadSession.projectId)
+                          : void handleStartUpload()
+                      }
                       className="shrink-0 rounded-full border border-red-300 bg-white px-4 py-1.5 text-xs font-semibold text-red-700 transition hover:bg-red-100"
                     >
-                      Retry
+                      Resume
                     </button>
                   ) : null}
                 </div>
@@ -1819,6 +1920,15 @@ export default function DashboardPage() {
                           <h3 className="truncate text-sm font-medium tracking-tight text-[#111111] group-hover:text-[#f2503f] lg:text-[15px]">
                             <Link
                               href={`/projects/${proj.id}`}
+                              onClick={(e) => {
+                                if (
+                                  !confirmCancelActiveUpload(
+                                    "Opening another project",
+                                  )
+                                ) {
+                                  e.preventDefault();
+                                }
+                              }}
                               className="after:absolute after:inset-0 focus:outline-none"
                             >
                               {proj.title}

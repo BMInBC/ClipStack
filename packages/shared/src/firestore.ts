@@ -25,6 +25,7 @@ export const COLLECTIONS = {
   contentReports: "content_reports",
   billingEvents: "billing_events",
   founderMessages: "founder_messages",
+  adminAuditLogs: "admin_audit_logs",
 } as const;
 
 export function newId(): string {
@@ -37,10 +38,14 @@ export function nowIso(): string {
 
 export function creditCounterKey(
   scope:
+    | { kind: "owner"; ownerUserId: string; periodKey: string }
     | { kind: "team"; teamId: string; periodKey: string }
     | { kind: "team_member"; teamId: string; userId: string; periodKey: string }
     | { kind: "user"; userId: string; periodKey: string },
 ): string {
+  if (scope.kind === "owner") {
+    return `owner_${scope.ownerUserId}_${scope.periodKey}`;
+  }
   if (scope.kind === "team") {
     return `team_${scope.teamId}_${scope.periodKey}`;
   }

@@ -1,17 +1,20 @@
 import { NextResponse } from "next/server";
 import {
-  getCurrentPeriodKey,
   getEffectiveMonthlyCredits,
   getEffectiveSeatCap,
   getPlanConfig,
+  isAdminEmail,
   type PlanDefinition,
   type PlanTier,
-  resolveEffectivePlanTier,
+  resolveCreditPeriodKey,
+  resolveUserSubscriptionEntitlement,
+  type SubscriptionEntitlementResult,
   type TeamRole,
 } from "@clipstack/shared";
 import {
   COLLECTIONS,
   creditCounterKey,
+  nowIso,
 } from "@clipstack/shared/firestore";
 import { getJsonFromS3 } from "@clipstack/shared/storage";
 import { db } from "@/lib/db";
@@ -66,25 +69,148 @@ async function readUsageCounterOrLedger(
   return Math.max(0, sum);
 }
 
+export async function persistSubscriptionDowngradeIfNeeded(
+  userId: string,
+  userData?: Record<string, unknown> | null,
+): Promise<SubscriptionEntitlementResult> {
+  const initial = resolveUserSubscriptionEntitlement(userData);
+  if (!initial.needsDowngrade || !userId) return initial;
+
+  try {
+    return await db.runTransaction(async (tx) => {
+      const ref = db.collection(COLLECTIONS.users).doc(userId);
+      const snap = await tx.get(ref);
+      if (!snap.exists) return initial;
+      const fresh = (snap.data() ?? {}) as Record<string, unknown>;
+      const check = resolveUserSubscriptionEntitlement(fresh);
+      if (!check.needsDowngrade) return check;
+
+      const nextStatus =
+        check.downgradeReason === "cancelled"
+          ? "cancelled"
+          : check.downgradeReason === "past_due_expired"
+            ? "past_due"
+            : "expired";
+
+      const patch: Record<string, unknown> = {
+        plan_tier: "free",
+        subscription_status: nextStatus,
+        had_paid_plan: true,
+      };
+      if (!fresh.downgraded_from_paid_at) {
+        patch.downgraded_from_paid_at = nowIso();
+      }
+      tx.update(ref, patch);
+
+      return resolveUserSubscriptionEntitlement({
+        ...fresh,
+        ...patch,
+      });
+    });
+  } catch (err) {
+    console.warn(
+      `[workspace] Failed to persist subscription downgrade for ${userId}:`,
+      err instanceof Error ? err.message : err,
+    );
+    return initial;
+  }
+}
+
+async function readOwnerPoolUsage(
+  billingOwnerId: string,
+  teamId: string | null,
+  periodKey: string,
+): Promise<number> {
+  const ownerKey = creditCounterKey({
+    kind: "owner",
+    ownerUserId: billingOwnerId,
+    periodKey,
+  });
+  const ownerSnap = await db
+    .collection(COLLECTIONS.creditUsageCounters)
+    .doc(ownerKey)
+    .get();
+  if (ownerSnap.exists) {
+    const val = Number(ownerSnap.data()?.used ?? 0);
+    return Number.isFinite(val) ? Math.max(0, val) : 0;
+  }
+
+  // Fallback for pre-migration counters: combine legacy personal + team counter without double-counting
+  const [legacyUserSnap, legacyTeamSnap] = await Promise.all([
+    db
+      .collection(COLLECTIONS.creditUsageCounters)
+      .doc(creditCounterKey({ kind: "user", userId: billingOwnerId, periodKey }))
+      .get(),
+    teamId
+      ? db
+          .collection(COLLECTIONS.creditUsageCounters)
+          .doc(creditCounterKey({ kind: "team", teamId, periodKey }))
+          .get()
+      : Promise.resolve(null),
+  ]);
+  if (legacyUserSnap.exists || legacyTeamSnap?.exists) {
+    const uVal = legacyUserSnap.exists
+      ? Math.max(0, Number(legacyUserSnap.data()?.used ?? 0) || 0)
+      : 0;
+    const tVal = legacyTeamSnap?.exists
+      ? Math.max(0, Number(legacyTeamSnap.data()?.used ?? 0) || 0)
+      : 0;
+    return uVal + tVal;
+  }
+
+  const [ownerLedgerSnap, personalLedgerSnap, teamLedgerSnap] = await Promise.all([
+    db
+      .collection(COLLECTIONS.creditLedger)
+      .where("billing_owner_id", "==", billingOwnerId)
+      .where("period_key", "==", periodKey)
+      .get(),
+    db
+      .collection(COLLECTIONS.creditLedger)
+      .where("user_id", "==", billingOwnerId)
+      .where("team_id", "==", null)
+      .where("period_key", "==", periodKey)
+      .get(),
+    teamId
+      ? db
+          .collection(COLLECTIONS.creditLedger)
+          .where("team_id", "==", teamId)
+          .where("period_key", "==", periodKey)
+          .get()
+      : Promise.resolve(null),
+  ]);
+
+  const seen = new Set<string>();
+  let sum = 0;
+  for (const snap of [ownerLedgerSnap, personalLedgerSnap, teamLedgerSnap]) {
+    if (!snap) continue;
+    for (const doc of snap.docs) {
+      if (seen.has(doc.id)) continue;
+      seen.add(doc.id);
+      sum += netLedgerDelta(doc.data() as Record<string, unknown>);
+    }
+  }
+  return Math.max(0, sum);
+}
+
 export async function getUserPlanAndCreditSummary(
   userId: string,
   requestedTeamId?: string | null,
 ): Promise<PlanAndCreditSummary> {
-  const periodKey = getCurrentPeriodKey();
-
   const userSnap = await db.collection(COLLECTIONS.users).doc(userId).get();
   if (!userSnap.exists) {
     throw new Error("User not found");
   }
   const userRow = userSnap.data() as Record<string, unknown>;
 
-  const personalPlanTier = resolveEffectivePlanTier(
-    String(userRow.plan_tier ?? "free"),
-    String(userRow.email ?? ""),
+  const personalEntitlement = await persistSubscriptionDowngradeIfNeeded(
+    userSnap.id,
+    userRow,
   );
+  const personalPlanTier = personalEntitlement.effectivePlanTier;
   let planTier = personalPlanTier;
   let extraSeats = Math.max(0, Number(userRow.extra_seats ?? 0) || 0);
   let billingOwnerId = userSnap.id;
+  let billingOwnerRow: Record<string, unknown> = userRow;
   let team: TeamSummary | null = null;
   let memberRole: TeamRole = "owner";
   let memberMonthlyCap: number | null = null;
@@ -134,12 +260,14 @@ export async function getUserPlanAndCreditSummary(
           role,
           monthly_credit_cap: cap !== null && Number.isFinite(cap) ? cap : null,
         };
-        planTier = resolveEffectivePlanTier(
-          String(ownerData.plan_tier ?? "free"),
-          String(ownerData.email ?? ""),
+        const ownerEntitlement = await persistSubscriptionDowngradeIfNeeded(
+          ownerUserId || userSnap.id,
+          ownerData,
         );
+        planTier = ownerEntitlement.effectivePlanTier;
         extraSeats = Math.max(0, Number(ownerData.extra_seats ?? 0) || 0);
         billingOwnerId = ownerUserId || userSnap.id;
+        billingOwnerRow = ownerSnap?.exists ? ownerData : userRow;
         memberRole = role;
         memberMonthlyCap = team.monthly_credit_cap;
       }
@@ -148,19 +276,13 @@ export async function getUserPlanAndCreditSummary(
     }
   }
 
+  const periodKey = resolveCreditPeriodKey(billingOwnerRow);
   let usedCreditsThisMonth = 0;
   let memberUsedThisMonth = 0;
 
   if (team) {
     const [poolUsed, memberUsed] = await Promise.all([
-      readUsageCounterOrLedger(
-        creditCounterKey({ kind: "team", teamId: team.id, periodKey }),
-        () =>
-          db
-            .collection(COLLECTIONS.creditLedger)
-            .where("team_id", "==", team.id)
-            .where("period_key", "==", periodKey),
-      ),
+      readOwnerPoolUsage(billingOwnerId, team.id, periodKey),
       readUsageCounterOrLedger(
         creditCounterKey({
           kind: "team_member",
@@ -179,15 +301,7 @@ export async function getUserPlanAndCreditSummary(
     usedCreditsThisMonth = poolUsed;
     memberUsedThisMonth = memberUsed;
   } else {
-    usedCreditsThisMonth = await readUsageCounterOrLedger(
-      creditCounterKey({ kind: "user", userId, periodKey }),
-      () =>
-        db
-          .collection(COLLECTIONS.creditLedger)
-          .where("user_id", "==", userId)
-          .where("team_id", "==", null)
-          .where("period_key", "==", periodKey),
-    );
+    usedCreditsThisMonth = await readOwnerPoolUsage(billingOwnerId, null, periodKey);
     memberUsedThisMonth = usedCreditsThisMonth;
   }
 
@@ -296,7 +410,13 @@ export async function resolveProjectAccess(
     }
   }
 
-  if (ownerId !== userId && !memberRole) {
+  if (teamId) {
+    // Team projects belong to the team, including ones uploaded by a removed member.
+    if (!memberRole) {
+      return null;
+    }
+  } else if (ownerId !== userId) {
+    // Personal projects belong strictly to their uploader.
     return null;
   }
 
@@ -324,18 +444,15 @@ export async function resolveProjectAccess(
     includeEditTimeline && editTimelineKey ? getJsonFromS3(editTimelineKey) : Promise.resolve(null),
   ]);
 
-  const role: TeamRole =
-    ownerId === userId && !teamId
-      ? "owner"
-      : memberRole ?? (ownerId === userId ? "owner" : "viewer");
+  const role: TeamRole = teamId ? memberRole! : "owner";
 
-  const effectivePlanTier =
-    resolveEffectivePlanTier(null, String(actor.email ?? "")) === "pro"
-      ? "pro"
-      : resolveEffectivePlanTier(
-          String(billingOwner.plan_tier ?? "free"),
-          String(billingOwner.email ?? ""),
-        );
+  const ownerEntitlement = await persistSubscriptionDowngradeIfNeeded(
+    billingOwnerId,
+    billingOwner,
+  );
+  const effectivePlanTier: PlanTier = isAdminEmail(String(actor.email ?? ""))
+    ? "pro"
+    : ownerEntitlement.effectivePlanTier;
 
   return {
     project: {

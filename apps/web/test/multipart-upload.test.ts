@@ -445,4 +445,49 @@ describe("Resumable Multipart Upload", () => {
       { ok: true },
     );
   });
+
+  it("shows attempt numbers during retries, pauses after limited retries with clear reason, and flags pausedForOffline", async () => {
+    const { file, session } = make93MbSession();
+    const seenStatusTexts: string[] = [];
+
+    const res = await runMultipartUpload({
+      file,
+      session,
+      maxConcurrency: 2,
+      maxRetriesPerPart: 3,
+      baseRetryDelayMs: 10,
+      sleep: async () => undefined,
+      isOnline: () => true,
+      refreshPartUrl: async (pn) => ({
+        url: `https://r2.example.com/bucket/key?partNumber=${pn}&v=fresh`,
+      }),
+      onProgress: ({ statusText }) => {
+        seenStatusTexts.push(statusText);
+      },
+      uploadPart: async (url) => {
+        const pn = Number(url.match(/partNumber=(\d+)/)![1]);
+        if (pn === 5) {
+          throw new PartUploadError(
+            "timeout",
+            "Chunk upload stalled with no progress for 30s",
+            { retryable: true },
+          );
+        }
+        return `"etag-${pn}"`;
+      },
+    });
+
+    assert.equal(res.completedAll, false);
+    assert.equal(res.pausedForOffline, false);
+    assert.deepEqual(res.failedPartNumbers, [5]);
+    assert.match(res.lastErrorMessage ?? "", /Part 5:.*stalled/i);
+    assert.ok(
+      seenStatusTexts.some((t) => /Retrying part 5\/12 \(attempt 2\/4\)/i.test(t)),
+      `Expected attempt 2/4 status text, saw: ${seenStatusTexts.join(" | ")}`,
+    );
+    assert.ok(
+      seenStatusTexts.some((t) => /Retrying part 5\/12 \(attempt 4\/4\)/i.test(t)),
+      `Expected attempt 4/4 status text, saw: ${seenStatusTexts.join(" | ")}`,
+    );
+  });
 });

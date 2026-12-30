@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { Caveat, JetBrains_Mono, Urbanist } from "next/font/google";
+import { Caveat, Geist, Inter, JetBrains_Mono, Urbanist } from "next/font/google";
 import { AuthProvider } from "@/components/AuthProvider";
 import { StudioSupportFooter } from "@/components/StudioSupportFooter";
 import { ThemeProvider } from "@/components/ThemeProvider";
@@ -21,6 +21,18 @@ const jetbrainsMono = JetBrains_Mono({
   subsets: ["latin"],
   weight: ["500", "700"],
   variable: "--font-mono",
+});
+
+const inter = Inter({
+  subsets: ["latin"],
+  weight: ["400", "500", "600", "700", "800"],
+  variable: "--font-inter",
+});
+
+const geistSans = Geist({
+  subsets: ["latin"],
+  weight: ["400", "500", "600", "700", "800"],
+  variable: "--font-geist-sans",
 });
 
 export const metadata: Metadata = {
@@ -48,7 +60,7 @@ export default function RootLayout({
     <html
       lang="en"
       suppressHydrationWarning
-      className={`${urbanist.variable} ${caveat.variable} ${jetbrainsMono.variable}`}
+      className={`${urbanist.variable} ${caveat.variable} ${jetbrainsMono.variable} ${inter.variable} ${geistSans.variable}`}
     >
       <head>
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />

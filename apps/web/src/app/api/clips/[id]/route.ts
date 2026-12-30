@@ -1,13 +1,17 @@
 import { NextResponse } from "next/server";
 import {
+  bumpClipFieldVersions,
   canUseAspectRatio,
   canUseExportResolution,
   CAPTION_PRESETS,
+  checkClipFieldVersionConflict,
+  CLIP_CONFLICT_MESSAGE,
   type ClipEditData,
   type ClipSegment,
   clipUpdateSchema,
   computeClipExportSignature,
   extractClipOwnText,
+  getClipPatchDomains,
   getPlanConfig,
   hasPlanFeature,
   isSplitScreenPlanFresh,
@@ -448,27 +452,185 @@ export async function PATCH(
       hasExportedFile &&
       (cData.edited_since_export === true || prevExportSig !== nextExportSig);
 
+    const touchedDomains = getClipPatchDomains(updates);
+    const touchedSet = new Set(touchedDomains);
+
     const clipRef = db.collection(COLLECTIONS.clips).doc(id);
-    await clipRef.update({
-      title: nextTitle,
-      start_sec: nextStartSec,
-      end_sec: nextEndSec,
-      segments: nextSegments,
-      layout_mode: nextLayoutMode,
-      crop_config: nextCropConfig,
-      caption_preset: nextCaptionPreset,
-      edit_data: nextEditData,
-      ...(hasExportedFile
-        ? { edited_since_export: nextEditedSinceExport }
-        : {}),
+    const txOutcome = await db.runTransaction(async (tx) => {
+      const latestSnap = await tx.get(clipRef);
+      if (!latestSnap.exists) {
+        return { kind: "not_found" as const };
+      }
+      const latestData = latestSnap.data() as Record<string, unknown>;
+      const serverVersions =
+        latestData.field_versions && typeof latestData.field_versions === "object"
+          ? (latestData.field_versions as Record<string, number>)
+          : {};
+
+      const conflictCheck = checkClipFieldVersionConflict(
+        serverVersions,
+        updates.expected_field_versions,
+        touchedDomains,
+      );
+      if (conflictCheck.conflict) {
+        return {
+          kind: "conflict" as const,
+          conflictingFields: conflictCheck.conflictingFields,
+          latestClip: { id: latestSnap.id, ...latestData },
+        };
+      }
+
+      // Merge ONLY the touched domains onto the latest server state inside the transaction
+      // so concurrent edits to different fields never overwrite each other.
+      const latestStartSec = Number(latestData.start_sec ?? currentStartSec);
+      const latestEndSec = Number(latestData.end_sec ?? currentEndSec);
+      const latestSegments = normalizeClipSegments(
+        latestStartSec,
+        latestEndSec,
+        Array.isArray(latestData.segments)
+          ? (latestData.segments as ClipSegment[])
+          : null,
+      );
+      const latestLayoutMode =
+        (latestData.layout_mode as LayoutMode) || "crop_9_16";
+      const latestCropConfig =
+        (latestData.crop_config as { xOffsetRatio?: number; autoTrack?: boolean } | null) ??
+        { xOffsetRatio: 0.5, autoTrack: true };
+      const latestCaptionPreset = String(
+        latestData.caption_preset ?? "karaoke_lime",
+      );
+      const latestEditData = normalizeClipEditData({
+        raw: (latestData.edit_data as Partial<ClipEditData> | null) ?? null,
+        startSec: latestStartSec,
+        endSec: latestEndSec,
+        segments: latestSegments,
+        layoutMode: latestLayoutMode,
+        xOffsetRatio: latestCropConfig.xOffsetRatio,
+        autoTrack: latestCropConfig.autoTrack,
+        captionPreset: latestCaptionPreset,
+      });
+
+      const mergedTitle = touchedSet.has("title")
+        ? nextTitle
+        : String(latestData.title ?? nextTitle);
+      const mergedStartSec = touchedSet.has("segments")
+        ? nextStartSec
+        : latestStartSec;
+      const mergedEndSec = touchedSet.has("segments")
+        ? nextEndSec
+        : latestEndSec;
+      const mergedSegments = touchedSet.has("segments")
+        ? nextSegments
+        : latestSegments;
+      const mergedLayoutMode = touchedSet.has("layout")
+        ? nextLayoutMode
+        : latestLayoutMode;
+      const mergedCropConfigFinal = touchedSet.has("layout")
+        ? nextCropConfig
+        : latestCropConfig;
+      const mergedCaptionPreset = touchedSet.has("captions")
+        ? nextCaptionPreset
+        : latestCaptionPreset;
+
+      const mergedEditData: ClipEditData = {
+        ...latestEditData,
+        ...(touchedSet.has("title")
+          ? {
+              title_options: nextEditData.title_options,
+              title_edited: nextEditData.title_edited,
+            }
+          : {}),
+        ...(touchedSet.has("segments")
+          ? {
+              source_range: nextEditData.source_range,
+              segments: nextEditData.segments,
+              transitions: nextEditData.transitions,
+            }
+          : {}),
+        output: {
+          ...latestEditData.output,
+          ...(touchedSet.has("layout")
+            ? {
+                layout_mode: nextEditData.output.layout_mode,
+                aspect: nextEditData.output.aspect,
+                resolution: nextEditData.output.resolution,
+              }
+            : {}),
+        },
+        reframe: {
+          ...latestEditData.reframe,
+          ...(touchedSet.has("layout")
+            ? {
+                crops: nextEditData.reframe.crops,
+                auto_track: nextEditData.reframe.auto_track,
+                moving_subject_track: nextEditData.reframe.moving_subject_track,
+              }
+            : {}),
+        },
+        captions: {
+          ...latestEditData.captions,
+          ...(touchedSet.has("captions")
+            ? { style_id: nextEditData.captions.style_id }
+            : {}),
+        },
+      };
+
+      const nextFieldVersions = bumpClipFieldVersions(
+        serverVersions,
+        touchedDomains,
+      );
+
+      const txPatch: Record<string, unknown> = {
+        field_versions: nextFieldVersions,
+        edit_data: mergedEditData,
+        ...(hasExportedFile
+          ? {
+              edited_since_export:
+                latestData.edited_since_export === true || nextEditedSinceExport,
+            }
+          : {}),
+      };
+      if (touchedSet.has("title")) txPatch.title = mergedTitle;
+      if (touchedSet.has("segments")) {
+        txPatch.start_sec = mergedStartSec;
+        txPatch.end_sec = mergedEndSec;
+        txPatch.segments = mergedSegments;
+      }
+      if (touchedSet.has("layout")) {
+        txPatch.layout_mode = mergedLayoutMode;
+        txPatch.crop_config = mergedCropConfigFinal;
+      }
+      if (touchedSet.has("captions")) {
+        txPatch.caption_preset = mergedCaptionPreset;
+      }
+
+      tx.update(clipRef, txPatch);
+      return {
+        kind: "ok" as const,
+        clip: {
+          id: latestSnap.id,
+          ...latestData,
+          ...txPatch,
+        },
+      };
     });
-    const updatedSnap = await clipRef.get();
-    const clip: Record<string, unknown> | null = updatedSnap.exists
-      ? { id: updatedSnap.id, ...(updatedSnap.data() as Record<string, unknown>) }
-      : null;
-    if (!clip) {
+
+    if (txOutcome.kind === "not_found") {
       return NextResponse.json({ error: "Clip not found" }, { status: 404 });
     }
+    if (txOutcome.kind === "conflict") {
+      return NextResponse.json(
+        {
+          code: "CLIP_CONFLICT",
+          error: CLIP_CONFLICT_MESSAGE,
+          conflicting_fields: txOutcome.conflictingFields,
+          clip: txOutcome.latestClip,
+        },
+        { status: 409 },
+      );
+    }
+
+    const clip: Record<string, unknown> = txOutcome.clip;
 
     await syncWebProjectEditTimeline(current.project_id);
 

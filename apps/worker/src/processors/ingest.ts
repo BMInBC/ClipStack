@@ -12,7 +12,10 @@ import {
   putJsonToS3,
   uploadFileToS3,
 } from "@clipstack/shared/storage";
-import { checkProjectCreditBalanceBeforeAnalysis } from "../credits.js";
+import {
+  checkAndChargeProjectAnalysisCredits,
+  refundProjectAnalysisCredits,
+} from "../credits.js";
 import { db } from "../db.js";
 import { type ProbeMetadata, runFfmpeg, runFfprobe } from "../ffmpeg.js";
 import {
@@ -127,8 +130,9 @@ export async function processIngestJob(
       );
     }
 
-    // Pre-analysis credit balance verification (fail fast before encoding)
-    await checkProjectCreditBalanceBeforeAnalysis(projectId, probe.durationSec);
+    // Atomically reserve credits as soon as server-side duration is known
+    // (before proxy encoding or Whisper runs); refunded automatically on final failure.
+    await checkAndChargeProjectAnalysisCredits(projectId, probe.durationSec);
 
     const proxyKey = `proxies/${projectId}/proxy.mp4`;
     const audioKey = `audio/${projectId}/audio.mp3`;
@@ -373,6 +377,12 @@ export async function processIngestJob(
       await clearStageStart(projectId, runId);
       const message = err instanceof Error ? err.message : String(err);
       await markProjectFailed(projectId, message, { runId });
+      await refundProjectAnalysisCredits(projectId).catch((refundErr) => {
+        console.error(
+          `[worker:ingest] Failed to refund credits for project ${projectId}:`,
+          refundErr instanceof Error ? refundErr.message : String(refundErr),
+        );
+      });
     }
     throw err;
   } finally {

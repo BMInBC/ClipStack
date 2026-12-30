@@ -1,4 +1,8 @@
 import { NextResponse } from "next/server";
+import {
+  getCreditsConfig,
+  resolveUserSubscriptionEntitlement,
+} from "@clipstack/shared";
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { isBachsConfigured } from "@/lib/bachs";
 import { COLLECTIONS, db } from "@/lib/db";
@@ -10,8 +14,11 @@ export async function GET(request: Request) {
     if (auth.response) return auth.response;
     const user = auth.user;
 
-    const [summary, userSnap, eventsSnap] = await Promise.all([
-      getUserPlanAndCreditSummary(user.id),
+    // Resolve summary first so expired subscriptions are downgraded transactionally
+    // before reading the refreshed user record.
+    const summary = await getUserPlanAndCreditSummary(user.id);
+
+    const [userSnap, eventsSnap] = await Promise.all([
       db.collection(COLLECTIONS.users).doc(user.id).get(),
       db
         .collection(COLLECTIONS.billingEvents)
@@ -22,6 +29,7 @@ export async function GET(request: Request) {
     ]);
 
     const uRow = (userSnap.data() ?? {}) as Record<string, unknown>;
+    const entitlement = resolveUserSubscriptionEntitlement(uRow);
     const hasBachsSub = Boolean(uRow.bachs_subscription_id);
     const hasPaystackSub = Boolean(uRow.paystack_subscription_code);
     const hasSubscription = hasBachsSub || hasPaystackSub;
@@ -32,11 +40,12 @@ export async function GET(request: Request) {
         : "bachs";
 
     const canCancel = Boolean(
-      uRow.subscription_status === "active" &&
+      entitlement.status === "active" &&
         (hasBachsSub ||
           (uRow.paystack_subscription_code && uRow.paystack_email_token)),
     );
     const hasPortal = Boolean(uRow.bachs_customer_id);
+    const creditsConfig = getCreditsConfig();
 
     const history = eventsSnap.docs.map((doc) => {
       const d = doc.data() as Record<string, unknown>;
@@ -58,14 +67,27 @@ export async function GET(request: Request) {
     return NextResponse.json({
       bachsConfigured: isBachsConfigured(),
       provider,
+      creditsConfig: {
+        secondsPerCredit: creditsConfig.secondsPerCredit,
+        dailyExportFairUseCap: creditsConfig.dailyExportFairUseCap,
+        daily4kExportFairUseCap: creditsConfig.daily4kExportFairUseCap,
+      },
       subscription: {
         planTier: summary.planTier,
         personalPlanTier: summary.personalPlanTier,
-        status: String(uRow.subscription_status ?? "inactive"),
+        status: entitlement.status,
+        isAdmin: entitlement.isAdmin,
+        isManualGrant: entitlement.isManualGrant,
+        hasActiveSubscription: entitlement.hasActiveSubscription,
+        accessReason: entitlement.accessReason,
+        accessEndsAt: entitlement.accessEndsAt,
+        gracePeriodEndsAt: entitlement.gracePeriodEndsAt,
         currentPeriodEnd:
           typeof uRow.current_period_end === "string"
             ? uRow.current_period_end
             : null,
+        pastDueSince:
+          typeof uRow.past_due_since === "string" ? uRow.past_due_since : null,
         hasSubscription,
         hasPortal,
         canCancel,

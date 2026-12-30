@@ -8,6 +8,11 @@ import {
 import { getDocsByIds, newId, nowIso } from "@clipstack/shared/firestore";
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { COLLECTIONS, db } from "@/lib/db";
+import { buildTeamInviteUrl, sendTeamInviteEmail } from "@/lib/email";
+import {
+  computeInviteExpiresAtIso,
+  isTeamInviteExpired,
+} from "@/lib/team-invites";
 import { getUserPlanAndCreditSummary } from "@/lib/workspace";
 
 export async function POST(request: Request) {
@@ -49,64 +54,105 @@ export async function POST(request: Request) {
     const normalizedEmail = parsed.data.email.trim().toLowerCase();
     const teamId = summary.team.id;
 
-    const [membersSnap, invitesSnap] = await Promise.all([
-      db.collection(COLLECTIONS.teamMembers).where("team_id", "==", teamId).get(),
-      db
-        .collection(COLLECTIONS.teamInvites)
-        .where("team_id", "==", teamId)
-        .where("status", "==", "pending")
-        .get(),
-    ]);
+    const txResult = await db.runTransaction(async (tx) => {
+      const [membersSnap, invitesSnap, ownerSnap] = await Promise.all([
+        tx.get(
+          db.collection(COLLECTIONS.teamMembers).where("team_id", "==", teamId),
+        ),
+        tx.get(
+          db
+            .collection(COLLECTIONS.teamInvites)
+            .where("team_id", "==", teamId)
+            .where("status", "==", "pending"),
+        ),
+        tx.get(db.collection(COLLECTIONS.users).doc(summary.billingOwnerId)),
+      ]);
 
-    const memberUserIds = membersSnap.docs.map((d) => String(d.data().user_id ?? ""));
-    const usersMap = await getDocsByIds<{ email?: string }>(
-      db,
-      COLLECTIONS.users,
-      memberUserIds,
-    );
-
-    const alreadyMember = memberUserIds.some(
-      (uid) => String(usersMap.get(uid)?.email ?? "").toLowerCase() === normalizedEmail,
-    );
-    if (alreadyMember) {
-      return NextResponse.json(
-        { error: "This email is already a member of the team." },
-        { status: 409 },
+      const memberUserIds = membersSnap.docs.map((d) =>
+        String(d.data().user_id ?? ""),
       );
-    }
-
-    const dupInvite = invitesSnap.docs.some(
-      (d) => String(d.data().email ?? "").toLowerCase() === normalizedEmail,
-    );
-    if (dupInvite) {
-      return NextResponse.json(
-        { error: "A pending invite already exists for this email." },
-        { status: 409 },
+      const userSnaps = await Promise.all(
+        memberUserIds
+          .filter(Boolean)
+          .map((uid) => tx.get(db.collection(COLLECTIONS.users).doc(uid))),
       );
-    }
+      const alreadyMember = userSnaps.some(
+        (u) =>
+          u.exists &&
+          String(u.data()?.email ?? "").toLowerCase() === normalizedEmail,
+      );
+      if (alreadyMember) {
+        return {
+          status: 409 as const,
+          error: "This email is already a member of the team.",
+        };
+      }
 
-    const seatCheck = evaluateSeatCap({
-      planTier: summary.planTier,
-      extraSeats: summary.extraSeats,
-      currentSeatsUsed: membersSnap.size + invitesSnap.size,
+      const activePendingDocs = invitesSnap.docs.filter(
+        (d) => !isTeamInviteExpired(d.data() as Record<string, unknown>),
+      );
+
+      const dupInvite = activePendingDocs.some(
+        (d) => String(d.data().email ?? "").toLowerCase() === normalizedEmail,
+      );
+      if (dupInvite) {
+        return {
+          status: 409 as const,
+          error: "A pending invite already exists for this email.",
+        };
+      }
+
+      const ownerData = (ownerSnap.data() ?? {}) as Record<string, unknown>;
+      const liveExtraSeats = Math.max(
+        0,
+        Number(ownerData.extra_seats ?? summary.extraSeats) || 0,
+      );
+      const seatCheck = evaluateSeatCap({
+        planTier: summary.planTier,
+        extraSeats: liveExtraSeats,
+        currentSeatsUsed: membersSnap.size + activePendingDocs.length,
+      });
+
+      if (!seatCheck.allowed) {
+        return {
+          status: 403 as const,
+          error: seatCheck.reason || "Team seat cap reached.",
+        };
+      }
+
+      const inviteId = newId();
+      const createdAt = nowIso();
+      const invite = {
+        id: inviteId,
+        team_id: teamId,
+        email: normalizedEmail,
+        role: parsed.data.role,
+        invited_by: auth.user.id,
+        token: randomBytes(16).toString("hex"),
+        status: "pending",
+        created_at: createdAt,
+        expires_at: computeInviteExpiresAtIso(),
+      };
+      tx.set(db.collection(COLLECTIONS.teamInvites).doc(inviteId), invite);
+      return { status: 201 as const, invite };
     });
 
-    if (!seatCheck.allowed) {
-      return NextResponse.json({ error: seatCheck.reason }, { status: 403 });
+    if (txResult.status !== 201) {
+      return NextResponse.json(
+        { error: txResult.error },
+        { status: txResult.status },
+      );
     }
 
-    const inviteId = newId();
-    const invite = {
-      id: inviteId,
-      team_id: teamId,
-      email: normalizedEmail,
-      role: parsed.data.role,
-      invited_by: auth.user.id,
-      token: randomBytes(16).toString("hex"),
-      status: "pending",
-      created_at: nowIso(),
-    };
-    await db.collection(COLLECTIONS.teamInvites).doc(inviteId).set(invite);
+    const { invite } = txResult;
+    const inviteUrl = buildTeamInviteUrl(invite.token, request);
+    const emailResult = await sendTeamInviteEmail({
+      to: invite.email,
+      teamName: summary.team.name,
+      inviterEmail: auth.user.email,
+      role: invite.role,
+      inviteUrl,
+    });
 
     return NextResponse.json(
       {
@@ -118,6 +164,9 @@ export async function POST(request: Request) {
           status: invite.status,
           created_at: invite.created_at,
         },
+        inviteUrl,
+        emailSent: emailResult.ok,
+        emailError: emailResult.ok ? null : emailResult.error,
       },
       { status: 201 },
     );

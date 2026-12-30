@@ -2,6 +2,8 @@ import {
   type CleanupExpiredMediaJobPayload,
   getPlanConfig,
   isAdminEmail,
+  isProjectProtectedFromFreeCleanup,
+  resolveUserSubscriptionEntitlement,
 } from "@clipstack/shared";
 import {
   batchDeleteRefs,
@@ -111,26 +113,80 @@ export async function processCleanupExpiredMediaJob(
       teamOwnerIds,
     );
 
-    const eligible = candidateDocs.filter((doc) => {
+    const paidHistoryCache = new Map<string, boolean>();
+    const hasPriorPaidBillingEvent = async (ownerId: string): Promise<boolean> => {
+      if (!ownerId) return false;
+      if (paidHistoryCache.has(ownerId)) {
+        return paidHistoryCache.get(ownerId)!;
+      }
+      const evSnap = await db
+        .collection(COLLECTIONS.billingEvents)
+        .where("user_id", "==", ownerId)
+        .limit(10)
+        .get();
+      const found = evSnap.docs.some((d) => {
+        const tier = String(d.data().plan_tier ?? "");
+        return tier === "starter" || tier === "pro";
+      });
+      paidHistoryCache.set(ownerId, found);
+      return found;
+    };
+
+    const eligible: FirebaseFirestore.QueryDocumentSnapshot[] = [];
+    for (const doc of candidateDocs) {
       const p = doc.data() as Record<string, unknown>;
-      const owner = usersMap.get(String(p.user_id ?? ""));
+      const ownerId = String(p.user_id ?? "");
+      const owner = usersMap.get(ownerId);
       const team =
         typeof p.team_id === "string" ? teamsMap.get(p.team_id) : undefined;
+      const billingOwnerId =
+        team && typeof team.owner_user_id === "string" && team.owner_user_id
+          ? team.owner_user_id
+          : ownerId;
       const billingOwner =
         team && typeof team.owner_user_id === "string"
           ? teamOwnersMap.get(team.owner_user_id) ?? owner
           : owner;
 
-      const planTier = String(billingOwner?.plan_tier ?? "free");
       const ownerEmail = String(owner?.email ?? "");
       const billingEmail = String(billingOwner?.email ?? "");
-      if (planTier !== "free") return false;
       if (isAdminEmail(ownerEmail) || isAdminEmail(billingEmail)) {
         skippedIds.add(doc.id);
-        return false;
+        continue;
       }
-      return true;
-    });
+
+      const entitlement = resolveUserSubscriptionEntitlement(billingOwner);
+      // Skip active, grace-period, manual-grant, or any user who previously paid
+      // so downgrading or lapsing never deletes projects or exported videos.
+      if (entitlement.effectivePlanTier !== "free") {
+        continue;
+      }
+
+      const quickProtected = isProjectProtectedFromFreeCleanup({
+        projectCreatedAt:
+          typeof p.created_at === "string" ? p.created_at : null,
+        billingOwner,
+      });
+      if (quickProtected) {
+        skippedIds.add(doc.id);
+        continue;
+      }
+
+      const priorPaidEvent = await hasPriorPaidBillingEvent(billingOwnerId);
+      if (
+        isProjectProtectedFromFreeCleanup({
+          projectCreatedAt:
+            typeof p.created_at === "string" ? p.created_at : null,
+          billingOwner,
+          hasPriorPaidEvent: priorPaidEvent,
+        })
+      ) {
+        skippedIds.add(doc.id);
+        continue;
+      }
+
+      eligible.push(doc);
+    }
 
     scannedProjects += eligible.length;
 

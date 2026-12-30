@@ -1,11 +1,16 @@
 import { NextResponse } from "next/server";
 import {
   getCurrentPeriodKey,
+  getEffectiveMonthlyCredits,
   getImportConfig,
   isAdminEmail,
+  isProjectProtectedFromFreeCleanup,
   PLAN_CONFIG,
-  resolveEffectivePlanTier,
+  resolveCreditPeriodKey,
+  resolveUserSubscriptionEntitlement,
 } from "@clipstack/shared";
+import { creditCounterKey } from "@clipstack/shared/firestore";
+import { evaluateProjectStuckStatus } from "@/lib/admin-utils";
 import { requireAdminUser } from "@/lib/auth";
 import { COLLECTIONS, db } from "@/lib/db";
 
@@ -15,18 +20,28 @@ export async function GET(request: Request) {
     if (auth.response) return auth.response;
 
     const periodKey = getCurrentPeriodKey();
-    const weekAgoMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    const nowMs = Date.now();
+    const weekAgoMs = nowMs - 7 * 24 * 60 * 60 * 1000;
+    const freeRetentionDays = PLAN_CONFIG.free.mediaRetentionDays ?? 30;
+    const cleanupCutoffMs = nowMs - freeRetentionDays * 24 * 60 * 60 * 1000;
 
     const [
       usersSnap,
+      teamsSnap,
+      teamMembersSnap,
       projectsSnap,
       clipsSnap,
       exportsSnap,
       ledgerSnap,
+      countersSnap,
       reportsSnap,
       messagesSnap,
+      billingEventsSnap,
+      auditLogsSnap,
     ] = await Promise.all([
       db.collection(COLLECTIONS.users).get(),
+      db.collection(COLLECTIONS.teams).get(),
+      db.collection(COLLECTIONS.teamMembers).get(),
       db.collection(COLLECTIONS.projects).get(),
       db.collection(COLLECTIONS.clips).get(),
       db.collection(COLLECTIONS.exportEvents).get(),
@@ -34,15 +49,37 @@ export async function GET(request: Request) {
         .collection(COLLECTIONS.creditLedger)
         .where("period_key", "==", periodKey)
         .get(),
+      db.collection(COLLECTIONS.creditUsageCounters).get(),
       db.collection(COLLECTIONS.contentReports).get(),
       db.collection(COLLECTIONS.founderMessages).get(),
+      db.collection(COLLECTIONS.billingEvents).get(),
+      db
+        .collection(COLLECTIONS.adminAuditLogs)
+        .orderBy("created_at", "desc")
+        .limit(40)
+        .get()
+        .catch(() => ({ docs: [] })),
     ]);
 
     const usersById = new Map<string, Record<string, unknown>>();
+    const teamsById = new Map<string, Record<string, unknown>>();
     const projectsById = new Map<string, Record<string, unknown>>();
     const projectCountByUser = new Map<string, number>();
-    const creditsUsedByUser = new Map<string, number>();
+    const personalCreditsByUser = new Map<string, number>();
+    const teamCreditsByUser = new Map<string, number>();
+    const teamCreditsByTeam = new Map<string, number>();
+    const teamMemberCount = new Map<string, number>();
     const clipCountByProject = new Map<string, number>();
+    const paidHistoryUsers = new Set<string>();
+
+    for (const doc of billingEventsSnap.docs) {
+      const ev = doc.data() as Record<string, unknown>;
+      const tier = String(ev.plan_tier ?? "");
+      const uid = String(ev.user_id ?? "");
+      if (uid && (tier === "starter" || tier === "pro")) {
+        paidHistoryUsers.add(uid);
+      }
+    }
 
     let freeUsers = 0;
     let starterUsers = 0;
@@ -51,21 +88,40 @@ export async function GET(request: Request) {
     let suspendedUsers = 0;
 
     for (const doc of usersSnap.docs) {
-      const u: Record<string, unknown> = { id: doc.id, ...(doc.data() as Record<string, unknown>) };
+      const u: Record<string, unknown> = {
+        id: doc.id,
+        ...(doc.data() as Record<string, unknown>),
+      };
       usersById.set(doc.id, u);
-      const effectiveTier = resolveEffectivePlanTier(
-        String(u.plan_tier ?? "free"),
-        String(u.email ?? ""),
-      );
+      const ent = resolveUserSubscriptionEntitlement(u);
+      const effectiveTier = ent.effectivePlanTier;
       if (effectiveTier === "pro") proUsers += 1;
       else if (effectiveTier === "starter") starterUsers += 1;
       else freeUsers += 1;
-      if (u.subscription_status === "active") activeSubscriptions += 1;
+      if (ent.hasActiveSubscription) activeSubscriptions += 1;
       if (u.suspended_at) suspendedUsers += 1;
     }
 
+    for (const doc of teamsSnap.docs) {
+      teamsById.set(doc.id, {
+        id: doc.id,
+        ...(doc.data() as Record<string, unknown>),
+      });
+    }
+
+    for (const doc of teamMembersSnap.docs) {
+      const m = doc.data() as Record<string, unknown>;
+      const tid = String(m.team_id ?? "");
+      if (tid) {
+        teamMemberCount.set(tid, (teamMemberCount.get(tid) ?? 0) + 1);
+      }
+    }
+
     for (const doc of projectsSnap.docs) {
-      const p: Record<string, unknown> = { id: doc.id, ...(doc.data() as Record<string, unknown>) };
+      const p: Record<string, unknown> = {
+        id: doc.id,
+        ...(doc.data() as Record<string, unknown>),
+      };
       projectsById.set(doc.id, p);
       const uid = String(p.user_id ?? "");
       projectCountByUser.set(uid, (projectCountByUser.get(uid) ?? 0) + 1);
@@ -91,13 +147,106 @@ export async function GET(request: Request) {
       if (createdMs >= weekAgoMs) exportsLast7d += 1;
     }
 
+    const countersById = new Map<string, number>();
+    for (const cDoc of countersSnap.docs) {
+      const val = Number(cDoc.data()?.used ?? 0);
+      if (Number.isFinite(val)) {
+        countersById.set(cDoc.id, Math.max(0, val));
+      }
+    }
+
+    const ownerCombinedCredits = new Map<string, number>();
     for (const doc of ledgerSnap.docs) {
       const l = doc.data() as Record<string, unknown>;
       const uid = String(l.user_id ?? "");
+      const teamId =
+        typeof l.team_id === "string" && l.team_id.trim() ? l.team_id.trim() : null;
       const amount = Number(l.amount ?? 0);
       if (!Number.isFinite(amount)) continue;
-      if (amount < 0 || l.reason === "analysis_refund") {
-        creditsUsedByUser.set(uid, (creditsUsedByUser.get(uid) ?? 0) + -amount);
+      const delta = amount < 0 || l.reason === "analysis_refund" ? -amount : 0;
+      if (delta === 0) continue;
+      const billingOwnerId =
+        (typeof l.billing_owner_id === "string" && l.billing_owner_id
+          ? l.billing_owner_id
+          : null) ||
+        (teamId
+          ? String(teamsById.get(teamId)?.owner_user_id ?? "") || uid
+          : uid);
+      if (billingOwnerId) {
+        ownerCombinedCredits.set(
+          billingOwnerId,
+          (ownerCombinedCredits.get(billingOwnerId) ?? 0) + delta,
+        );
+      }
+      if (teamId) {
+        teamCreditsByTeam.set(teamId, (teamCreditsByTeam.get(teamId) ?? 0) + delta);
+        if (uid) {
+          teamCreditsByUser.set(uid, (teamCreditsByUser.get(uid) ?? 0) + delta);
+        }
+      } else if (uid) {
+        personalCreditsByUser.set(uid, (personalCreditsByUser.get(uid) ?? 0) + delta);
+      }
+    }
+
+    const resolveOwnerUsedForAdmin = (
+      ownerId: string,
+      ownerRow: Record<string, unknown> | undefined,
+    ): number => {
+      const ownerPeriod = resolveCreditPeriodKey(ownerRow);
+      const ownerKey = creditCounterKey({
+        kind: "owner",
+        ownerUserId: ownerId,
+        periodKey: ownerPeriod,
+      });
+      if (countersById.has(ownerKey)) {
+        return countersById.get(ownerKey)!;
+      }
+      return Math.max(0, ownerCombinedCredits.get(ownerId) ?? 0);
+    };
+
+    // Compute strict Free-tier auto-cleanup preview matching cleanup-media.ts rules
+    const cleanupEligibleTitles: string[] = [];
+    let cleanupEligibleProjectsCount = 0;
+    let cleanupEligibleClipsCount = 0;
+    for (const p of projectsById.values()) {
+      const status = String(p.status ?? "");
+      if (["uploading", "ingesting", "transcribing", "analyzing"].includes(status)) {
+        continue;
+      }
+      const createdMs = Date.parse(String(p.created_at ?? ""));
+      if (!Number.isFinite(createdMs) || createdMs >= cleanupCutoffMs) continue;
+
+      const ownerId = String(p.user_id ?? "");
+      const owner = usersById.get(ownerId);
+      const teamId = typeof p.team_id === "string" ? p.team_id : "";
+      const team = teamId ? teamsById.get(teamId) : undefined;
+      const billingOwnerId =
+        team && typeof team.owner_user_id === "string" && team.owner_user_id
+          ? team.owner_user_id
+          : ownerId;
+      const billingOwner = usersById.get(billingOwnerId) ?? owner;
+
+      if (
+        isAdminEmail(String(owner?.email ?? "")) ||
+        isAdminEmail(String(billingOwner?.email ?? ""))
+      ) {
+        continue;
+      }
+      const ent = resolveUserSubscriptionEntitlement(billingOwner);
+      if (ent.effectivePlanTier !== "free") continue;
+      if (
+        isProjectProtectedFromFreeCleanup({
+          projectCreatedAt: typeof p.created_at === "string" ? p.created_at : null,
+          billingOwner,
+          hasPriorPaidEvent: paidHistoryUsers.has(billingOwnerId),
+        })
+      ) {
+        continue;
+      }
+      cleanupEligibleProjectsCount += 1;
+      cleanupEligibleClipsCount += clipCountByProject.get(String(p.id)) ?? 0;
+      if (cleanupEligibleTitles.length < 5) {
+        cleanupEligibleTitles.push(String(p.title ?? p.id));
       }
     }
 
@@ -110,11 +259,12 @@ export async function GET(request: Request) {
         const uid = String(u.id);
         const email = String(u.email ?? "");
         const planTier = String(u.plan_tier ?? "free");
+        const ent = resolveUserSubscriptionEntitlement(u);
         return {
           id: uid,
           email,
           plan_tier: planTier,
-          subscription_status: String(u.subscription_status ?? "inactive"),
+          subscription_status: ent.status,
           extra_seats: Number(u.extra_seats ?? 0) || 0,
           valid_infringement_count: Number(u.valid_infringement_count ?? 0) || 0,
           repeat_infringer_flagged_at: u.repeat_infringer_flagged_at ?? null,
@@ -122,11 +272,42 @@ export async function GET(request: Request) {
           suspension_reason: u.suspension_reason ?? null,
           created_at: String(u.created_at ?? ""),
           project_count: projectCountByUser.get(uid) ?? 0,
-          credits_used_this_month: Math.max(0, creditsUsedByUser.get(uid) ?? 0),
-          effective_plan_tier: resolveEffectivePlanTier(planTier, email),
+          personal_credits_used_this_month: Math.max(
+            0,
+            personalCreditsByUser.get(uid) ?? 0,
+          ),
+          team_credits_used_this_month: Math.max(
+            0,
+            teamCreditsByUser.get(uid) ?? 0,
+          ),
+          credits_used_this_month: resolveOwnerUsedForAdmin(uid, u),
+          effective_plan_tier: ent.effectivePlanTier,
           is_admin: isAdminEmail(email),
+          is_manual_grant: ent.isManualGrant,
         };
       });
+
+    const teams = Array.from(teamsById.values())
+      .map((t) => {
+        const tid = String(t.id);
+        const ownerId = String(t.owner_user_id ?? "");
+        const owner = usersById.get(ownerId);
+        const ownerEnt = resolveUserSubscriptionEntitlement(owner);
+        const extraSeats = Math.max(0, Number(owner?.extra_seats ?? 0) || 0);
+        return {
+          id: tid,
+          name: String(t.name ?? "Team"),
+          owner_email: String(owner?.email ?? "unknown"),
+          effective_plan_tier: ownerEnt.effectivePlanTier,
+          member_count: teamMemberCount.get(tid) ?? 0,
+          credits_used_this_month: resolveOwnerUsedForAdmin(ownerId, owner),
+          credit_pool_total: getEffectiveMonthlyCredits(
+            ownerEnt.effectivePlanTier,
+            extraSeats,
+          ),
+        };
+      })
+      .sort((a, b) => b.credits_used_this_month - a.credits_used_this_month);
 
     const flaggedUsers = Array.from(usersById.values())
       .filter(
@@ -154,33 +335,67 @@ export async function GET(request: Request) {
         created_at: String(u.created_at ?? ""),
       }));
 
-    const recentProjects = Array.from(projectsById.values())
-      .sort((a, b) =>
-        String(b.created_at ?? "").localeCompare(String(a.created_at ?? "")),
-      )
-      .slice(0, 100)
-      .map((p) => {
-        const owner = usersById.get(String(p.user_id ?? ""));
-        const ownerEmail = String(owner?.email ?? "");
-        const ownerPlanTier = String(owner?.plan_tier ?? "free");
-        return {
-          id: String(p.id),
-          title: String(p.title ?? ""),
-          source_type: String(p.source_type ?? "upload"),
-          source_url: p.source_url ?? null,
-          status: String(p.status ?? "uploading"),
-          duration_sec:
-            p.duration_sec !== null && p.duration_sec !== undefined
-              ? Number(p.duration_sec)
-              : null,
-          created_at: String(p.created_at ?? ""),
-          owner_id: String(p.user_id ?? ""),
-          owner_email: ownerEmail,
-          owner_plan_tier: ownerPlanTier,
-          clip_count: clipCountByProject.get(String(p.id)) ?? 0,
-          owner_effective_plan: resolveEffectivePlanTier(ownerPlanTier, ownerEmail),
-        };
+    let stuckProjects = 0;
+    let failedProjects = 0;
+    const mappedProjects = Array.from(projectsById.values()).map((p) => {
+      const owner = usersById.get(String(p.user_id ?? ""));
+      const status = String(p.status ?? "uploading");
+      const stuck = evaluateProjectStuckStatus({
+        status,
+        stageStartedAt:
+          typeof p.stage_started_at === "string" ? p.stage_started_at : null,
+        updatedAt: typeof p.updated_at === "string" ? p.updated_at : null,
+        createdAt: typeof p.created_at === "string" ? p.created_at : null,
+        nowMs,
       });
+      if (stuck.isStuck) stuckProjects += 1;
+      if (status === "failed") failedProjects += 1;
+      return {
+        id: String(p.id),
+        title: String(p.title ?? ""),
+        source_type: String(p.source_type ?? "upload"),
+        source_url: p.source_url ?? null,
+        status,
+        error_message:
+          typeof p.error_message === "string" && p.error_message.trim()
+            ? p.error_message
+            : null,
+        duration_sec:
+          p.duration_sec !== null && p.duration_sec !== undefined
+            ? Number(p.duration_sec)
+            : null,
+        created_at: String(p.created_at ?? ""),
+        updated_at: typeof p.updated_at === "string" ? p.updated_at : null,
+        stage_started_at:
+          typeof p.stage_started_at === "string" ? p.stage_started_at : null,
+        owner_id: String(p.user_id ?? ""),
+        owner_email: String(owner?.email ?? ""),
+        clip_count: clipCountByProject.get(String(p.id)) ?? 0,
+        owner_effective_plan: owner
+          ? resolveUserSubscriptionEntitlement(owner).effectivePlanTier
+          : "free",
+        has_source_video: Boolean(p.source_r2_key),
+        has_proxy_video: Boolean(p.proxy_r2_key),
+        has_audio_track: Boolean(p.audio_r2_key),
+        analysis_credits_charged: Number(p.analysis_credits_charged ?? 0) || 0,
+        analysis_charged_at:
+          typeof p.analysis_charged_at === "string"
+            ? p.analysis_charged_at
+            : null,
+        is_stuck: stuck.isStuck,
+        stuck_minutes: stuck.stuckMinutes,
+      };
+    });
+
+    const recentProjects = mappedProjects
+      .sort((a, b) => {
+        if (a.is_stuck !== b.is_stuck) return a.is_stuck ? -1 : 1;
+        const aFail = a.status === "failed" ? 1 : 0;
+        const bFail = b.status === "failed" ? 1 : 0;
+        if (aFail !== bFail) return bFail - aFail;
+        return b.created_at.localeCompare(a.created_at);
+      })
+      .slice(0, 100);
 
     let openReports = 0;
     const reports = reportsSnap.docs
@@ -206,6 +421,9 @@ export async function GET(request: Request) {
           project_title: proj?.title ?? null,
           project_source_type: proj?.source_type ?? null,
           project_source_url: proj?.source_url ?? null,
+          project_clip_count: proj
+            ? (clipCountByProject.get(String(proj.id)) ?? 0)
+            : 0,
           reported_user_email: user?.email ?? null,
           valid_infringement_count: Number(user?.valid_infringement_count ?? 0) || 0,
           repeat_infringer_flagged_at: user?.repeat_infringer_flagged_at ?? null,
@@ -246,6 +464,21 @@ export async function GET(request: Request) {
       })
       .slice(0, 100);
 
+    const auditLogs = auditLogsSnap.docs.map((doc) => {
+      const a = doc.data() as Record<string, unknown>;
+      return {
+        id: doc.id,
+        action: String(a.action ?? ""),
+        admin_email: String(a.admin_email ?? ""),
+        target_type: String(a.target_type ?? ""),
+        target_id: (a.target_id as string | null | undefined) ?? null,
+        target_label: (a.target_label as string | null | undefined) ?? null,
+        reason: (a.reason as string | null | undefined) ?? null,
+        metadata: (a.metadata as Record<string, unknown> | undefined) ?? {},
+        created_at: String(a.created_at ?? ""),
+      };
+    });
+
     const singleClips = Math.max(0, totalClipsGenerated - remixClips);
     const totalClipsExported = Math.max(totalExports, completedClips);
     const cfg = getImportConfig();
@@ -259,6 +492,8 @@ export async function GET(request: Request) {
         activeSubscriptions,
         suspendedUsers,
         totalProjects: projectsSnap.size,
+        stuckProjects,
+        failedProjects,
         totalClipsGenerated,
         singleClips,
         remixClips,
@@ -267,13 +502,21 @@ export async function GET(request: Request) {
         exportsLast7d,
         openReports,
         unreadMessages,
-        freeRetentionDays: PLAN_CONFIG.free.mediaRetentionDays ?? 30,
+        freeRetentionDays,
+      },
+      freeCleanupPreview: {
+        retentionDays: freeRetentionDays,
+        eligibleProjectsCount: cleanupEligibleProjectsCount,
+        eligibleClipsCount: cleanupEligibleClipsCount,
+        sampleTitles: cleanupEligibleTitles,
       },
       users,
+      teams,
       reports,
       flaggedUsers,
       recentProjects,
       founderMessages,
+      auditLogs,
       threshold: cfg.repeatInfringerThreshold,
       rightsReportEmail: cfg.rightsReportEmail,
     });

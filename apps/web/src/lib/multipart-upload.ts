@@ -195,7 +195,7 @@ export function uploadPartXhr(
   onProgress: (loadedBytes: number) => void,
   opts?: UploadPartXhrOptions,
 ): Promise<string> {
-  const stallTimeoutMs = opts?.stallTimeoutMs ?? 90_000;
+  const stallTimeoutMs = opts?.stallTimeoutMs ?? 30_000;
 
   return new Promise<string>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -350,6 +350,7 @@ export interface MultipartUploadRunResult {
   totalParts: number;
   failedPartNumbers: number[];
   lastErrorMessage: string | null;
+  pausedForOffline: boolean;
   session: ResumableUploadSession;
 }
 
@@ -422,7 +423,7 @@ export async function runMultipartUpload(
     maxConcurrency = 2,
     degradedConcurrency = 1,
     degradeAfterFailures = 2,
-    maxRetriesPerPart = 5,
+    maxRetriesPerPart = 4,
     baseRetryDelayMs = 1500,
     sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
     now = () => Date.now(),
@@ -543,15 +544,18 @@ export async function runMultipartUpload(
       totalParts,
       failedPartNumbers: [],
       lastErrorMessage: null,
+      pausedForOffline: false,
       session,
     };
   }
 
   const EXPIRY_REFRESH_MARGIN_MS = 120_000;
+  const REFRESH_URL_TIMEOUT_MS = 15_000;
   let failureCount = 0;
   let currentConcurrency = Math.max(1, Math.min(maxConcurrency, pendingIndices.length));
   const failedPartNumbers: number[] = [];
   let lastErrorMessage: string | null = null;
+  let pausedForOffline = false;
   let activeAttempts = 0;
   const slotWaiters: Array<() => void> = [];
 
@@ -578,15 +582,35 @@ export async function runMultipartUpload(
     const expiringSoon =
       now() >= session.urlExpiresAtMs - EXPIRY_REFRESH_MARGIN_MS;
     if (!force && !expiringSoon) return;
-    const fresh = await refreshPartUrl(part.partNumber);
-    part.url = fresh.url;
-    if (fresh.expiresAt) {
-      const parsed = Date.parse(fresh.expiresAt);
-      if (Number.isFinite(parsed)) {
-        session.urlExpiresAtMs = parsed;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const fresh = await Promise.race([
+        refreshPartUrl(part.partNumber),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(
+              new PartUploadError(
+                "timeout",
+                "Timed out refreshing upload link",
+                { retryable: true },
+              ),
+            );
+          }, REFRESH_URL_TIMEOUT_MS);
+        }),
+      ]);
+      part.url = fresh.url;
+      if (fresh.expiresAt) {
+        const parsed = Date.parse(fresh.expiresAt);
+        if (Number.isFinite(parsed)) {
+          session.urlExpiresAtMs = parsed;
+        }
       }
+    } finally {
+      if (timer !== null) clearTimeout(timer);
     }
   };
+
+  const totalAttemptsPerPart = maxRetriesPerPart + 1;
 
   const uploadSinglePart = async (partIdx: number) => {
     const part = session.parts[partIdx]!;
@@ -596,6 +620,7 @@ export async function runMultipartUpload(
 
     let retriesUsed = 0;
     while (true) {
+      const attemptNum = retriesUsed + 1;
       await acquireAttemptSlot();
       let slotHeld = true;
       const releaseOnce = () => {
@@ -606,11 +631,13 @@ export async function runMultipartUpload(
       };
       try {
         await maybeRefreshUrl(part, false);
-        emitProgress(
-          currentConcurrency < maxConcurrency
-            ? `Uploading part ${part.partNumber}/${totalParts} (single stream for stability)...`
-            : "Uploading your video...",
-        );
+        const attemptStatus =
+          retriesUsed > 0
+            ? `Retrying part ${part.partNumber}/${totalParts} (attempt ${attemptNum}/${totalAttemptsPerPart})...`
+            : currentConcurrency < maxConcurrency
+              ? `Uploading part ${part.partNumber}/${totalParts} (single stream for stability)...`
+              : "Uploading your video...";
+        emitProgress(attemptStatus);
 
         const etag = await uploadPart(
           part.url,
@@ -625,11 +652,7 @@ export async function runMultipartUpload(
             if (safeLoaded > 0 && retryingParts.has(part.partNumber)) {
               retryingParts.delete(part.partNumber);
             }
-            emitProgress(
-              currentConcurrency < maxConcurrency
-                ? `Uploading part ${part.partNumber}/${totalParts} (single stream for stability)...`
-                : "Uploading your video...",
-            );
+            emitProgress(attemptStatus);
           },
           stallTimeoutMs !== undefined ? { stallTimeoutMs } : undefined,
         );
@@ -653,50 +676,56 @@ export async function runMultipartUpload(
         }
 
         const info = classifyRetryable(err);
-        lastErrorMessage = !isOnline()
-          ? "Internet connection lost while uploading"
-          : info.message;
+        if (!isOnline()) {
+          pausedForOffline = true;
+          lastErrorMessage = "Internet connection lost while uploading";
+        } else {
+          lastErrorMessage = `Part ${part.partNumber}: ${info.message}`;
+        }
 
         if (!info.retryable || retriesUsed >= maxRetriesPerPart) {
           retryingParts.delete(part.partNumber);
-          // Record failure and keep all other parts running
           failedPartNumbers.push(part.partNumber);
           return;
         }
 
-        // If the browser went offline, wait for connectivity to return before
+        // If the browser went offline, wait briefly for connectivity to return before
         // burning retry attempts against a disconnected network.
         if (!isOnline()) {
           retryingParts.add(part.partNumber);
-          emitProgress("Connection offline — waiting to reconnect...");
+          emitProgress(
+            `Offline on part ${part.partNumber} (attempt ${attemptNum}/${totalAttemptsPerPart}) — waiting for internet...`,
+          );
           releaseOnce();
-          const backOnline = await waitForOnline(60_000);
+          const backOnline = await waitForOnline(30_000);
           if (!backOnline && !isOnline()) {
             retryingParts.delete(part.partNumber);
+            pausedForOffline = true;
             lastErrorMessage = "Internet connection lost while uploading";
             failedPartNumbers.push(part.partNumber);
             return;
           }
+          pausedForOffline = false;
         }
 
-        const shouldRefresh = info.isExpired || retriesUsed >= 2;
+        const shouldRefresh = info.isExpired || retriesUsed >= 1;
         if (shouldRefresh) {
           try {
             await maybeRefreshUrl(part, true);
           } catch (refreshErr) {
             lastErrorMessage =
               refreshErr instanceof Error
-                ? refreshErr.message
-                : "Failed to refresh upload link";
+                ? `Part ${part.partNumber}: ${refreshErr.message}`
+                : `Part ${part.partNumber}: Failed to refresh upload link`;
           }
         }
 
         const jitterMs = Math.round(Math.random() * Math.min(500, baseRetryDelayMs * 0.25));
-        const delayMs = baseRetryDelayMs * 2 ** retriesUsed + jitterMs;
+        const delayMs = Math.min(15_000, baseRetryDelayMs * 2 ** retriesUsed) + jitterMs;
         retriesUsed += 1;
         retryingParts.add(part.partNumber);
         emitProgress(
-          `Retrying part ${part.partNumber} (${retriesUsed}/${maxRetriesPerPart})...`,
+          `Retrying part ${part.partNumber}/${totalParts} (attempt ${retriesUsed + 1}/${totalAttemptsPerPart})...`,
         );
         releaseOnce();
         await sleep(delayMs);
@@ -734,6 +763,7 @@ export async function runMultipartUpload(
     totalParts,
     failedPartNumbers,
     lastErrorMessage,
+    pausedForOffline: pausedForOffline && failedPartNumbers.length > 0,
     session,
   };
 }

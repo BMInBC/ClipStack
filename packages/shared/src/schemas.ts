@@ -13,10 +13,28 @@ export const wordTokenSchema = z.object({
   speakerId: z.string().trim().max(64).optional(),
   confidence: z.number().min(0).max(1).optional(),
   granularity: z.enum(["word", "segment"]).optional(),
+  hidden: z.boolean().optional(),
 });
+
+export const transcriptEditOpSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("merge"),
+    startIdx: z.number().int().nonnegative(),
+    endIdx: z.number().int().nonnegative(),
+    mergedStartSec: z.number().nonnegative(),
+    mergedEndSec: z.number().nonnegative(),
+  }),
+  z.object({
+    kind: z.literal("split"),
+    idx: z.number().int().nonnegative(),
+    addedCount: z.number().int().positive(),
+  }),
+]);
 
 export const transcriptUpdateSchema = z.object({
   words: z.array(wordTokenSchema).min(1).max(100000),
+  expected_updated_at: z.string().trim().min(1).optional().nullable(),
+  edit_op: transcriptEditOpSchema.optional(),
 });
 
 export const brandCaptionStyleSchema = z.object({
@@ -161,16 +179,44 @@ export const contentReportCreateSchema = z.object({
   rightsClaim: z.string().trim().min(10).max(4000),
 });
 
-export const adminProjectRemoveSchema = z.object({
-  reportId: z.string().uuid().optional(),
-  reason: z.string().trim().max(500).optional(),
-  markValidInfringement: z.boolean().default(true),
-});
+export const adminProjectRemoveSchema = z
+  .object({
+    reportId: z.string().uuid().optional(),
+    reason: z.string().trim().max(500).optional(),
+    markValidInfringement: z.boolean().default(false),
+  })
+  .superRefine((data, ctx) => {
+    if (
+      data.markValidInfringement &&
+      (!data.reason || data.reason.trim().length < 3)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["reason"],
+        message:
+          "A reason (at least 3 characters) is required when counting a strike.",
+      });
+    }
+  });
 
-export const adminReportUpdateSchema = z.object({
-  status: z.enum(["dismissed", "valid_removed"]),
-  adminNotes: z.string().trim().max(1000).optional(),
-});
+export const adminReportUpdateSchema = z
+  .object({
+    status: z.enum(["dismissed", "valid_removed"]),
+    adminNotes: z.string().trim().max(1000).optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (
+      data.status === "valid_removed" &&
+      (!data.adminNotes || data.adminNotes.trim().length < 3)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["adminNotes"],
+        message:
+          "A reason (at least 3 characters) is required when issuing a strike.",
+      });
+    }
+  });
 
 export const adminUserSuspendSchema = z.object({
   action: z.enum(["suspend", "unsuspend"]),
@@ -275,6 +321,9 @@ export const clipUpdateSchema = z
     caption_preset: z.string().trim().min(1).max(64).optional(),
     style_id: z.string().trim().min(1).max(64).optional(),
     reset_boundaries: z.boolean().optional(),
+    expected_field_versions: z
+      .record(z.string(), z.number().int().nonnegative())
+      .optional(),
     transitions: z
       .array(
         z.object({

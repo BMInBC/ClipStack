@@ -33,7 +33,7 @@ import {
   rectNormToPixelCrop,
   type ReframeKeyframe,
   type RenderJobPayload,
-  resolveEffectivePlanTier,
+  resolveUserSubscriptionEntitlement,
   type SplitScreenPlan,
   type SplitScreenShotPlan,
   type WordToken,
@@ -657,6 +657,7 @@ export async function processRenderJob(
           )
         : null;
     const billingOwner = (teamOwnerSnap?.data() ?? uData) as Record<string, unknown>;
+    const billingOwnerId = teamOwnerSnap?.id ?? userSnap.id;
 
     const wordsKey = transcriptSnap.data()?.words_r2_key as string | undefined;
     const transcriptBlob = await getJsonFromS3<{ words?: WordToken[] }>(wordsKey);
@@ -693,10 +694,37 @@ export async function processRenderJob(
       );
     }
 
-    const effectivePlan = resolveEffectivePlanTier(
-      row.billing_plan_tier,
-      row.billing_owner_email,
-    );
+    const billingEntitlement = resolveUserSubscriptionEntitlement(billingOwner);
+    if (billingEntitlement.needsDowngrade && billingOwnerId) {
+      await withFirestoreRetry(
+        () =>
+          db.runTransaction(async (tx) => {
+            const ownerRef = db.collection(COLLECTIONS.users).doc(billingOwnerId);
+            const freshSnap = await tx.get(ownerRef);
+            if (!freshSnap.exists) return;
+            const fresh = (freshSnap.data() ?? {}) as Record<string, unknown>;
+            const recheck = resolveUserSubscriptionEntitlement(fresh);
+            if (!recheck.needsDowngrade) return;
+            const nextStatus =
+              recheck.downgradeReason === "cancelled"
+                ? "cancelled"
+                : recheck.downgradeReason === "past_due_expired"
+                  ? "past_due"
+                  : "expired";
+            const patch: Record<string, unknown> = {
+              plan_tier: "free",
+              subscription_status: nextStatus,
+              had_paid_plan: true,
+            };
+            if (!fresh.downgraded_from_paid_at) {
+              patch.downgraded_from_paid_at = new Date().toISOString();
+            }
+            tx.update(ownerRef, patch);
+          }),
+        { label: `render:downgrade:${clipId}` },
+      ).catch(() => {});
+    }
+    const effectivePlan = billingEntitlement.effectivePlanTier;
     const planCfg = getPlanConfig(effectivePlan);
 
     // Prefer unified EditTimeline instruction clip when present, then clips.edit_data, then legacy columns

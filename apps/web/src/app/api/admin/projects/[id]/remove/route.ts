@@ -6,6 +6,7 @@ import {
 } from "@clipstack/shared";
 import { batchDeleteRefs, nowIso } from "@clipstack/shared/firestore";
 import { deleteObjectsFromS3 } from "@clipstack/shared/storage";
+import { writeAdminAuditLog } from "@/lib/admin-audit";
 import { requireAdminUser } from "@/lib/auth";
 import { COLLECTIONS, db } from "@/lib/db";
 
@@ -21,10 +22,9 @@ export async function POST(
     const rawBody = await request.json().catch(() => ({}));
     const parsed = adminProjectRemoveSchema.safeParse(rawBody);
     if (!parsed.success) {
-      return NextResponse.json(
-        { error: "Invalid removal request payload" },
-        { status: 400 },
-      );
+      const firstErr =
+        parsed.error.issues[0]?.message || "Invalid removal request payload";
+      return NextResponse.json({ error: firstErr }, { status: 400 });
     }
 
     const { reportId, reason, markValidInfringement } = parsed.data;
@@ -119,9 +119,39 @@ export async function POST(
       });
     }
 
+    const ownerSnapForLog = ownerId
+      ? await db.collection(COLLECTIONS.users).doc(ownerId).get()
+      : null;
+    const ownerEmailForLog =
+      typeof ownerSnapForLog?.data()?.email === "string"
+        ? String(ownerSnapForLog.data()?.email)
+        : null;
+
+    await writeAdminAuditLog({
+      action: "project_remove",
+      adminUserId: auth.user.id,
+      adminEmail: auth.user.email,
+      targetType: "project",
+      targetId: projectId,
+      targetLabel: String(project.title ?? projectId),
+      reason: reason?.trim() || null,
+      metadata: {
+        ownerId: ownerId || null,
+        ownerEmail: ownerEmailForLog,
+        reportId: reportId ?? null,
+        markValidInfringement,
+        deletedObjects,
+        deletedClips: clipsSnap.size,
+        deletedWrittenAssets: assetsSnap.size,
+        deletedTranscript: transcriptSnap.exists,
+      },
+    });
+
     return NextResponse.json({
       removedProjectId: projectId,
       deletedObjects,
+      deletedClips: clipsSnap.size,
+      deletedWrittenAssets: assetsSnap.size,
       ownerModeration: updatedUser,
     });
   } catch (err) {

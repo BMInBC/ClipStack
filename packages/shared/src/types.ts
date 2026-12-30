@@ -88,6 +88,8 @@ export interface WordToken {
   granularity?: "word" | "segment";
   /** True when post-transcription correction flagged this word as possibly misheard. */
   uncertain?: boolean;
+  /** True when hidden from captions (preview, export, SRT) while keeping audio/video intact. */
+  hidden?: boolean;
   /** Optional suggested fix shown for user review without modifying the spoken word. */
   suggestedCorrection?: string;
 }

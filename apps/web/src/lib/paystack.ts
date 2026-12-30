@@ -1,6 +1,6 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
 import {
   isAdminEmail,
+  isBillingEventOutOfOrder,
   type PaidPlanTier,
   PLAN_CONFIG,
   resolvePlanTierFromPaystackCode,
@@ -13,6 +13,7 @@ import {
   nowIso,
 } from "@clipstack/shared/firestore";
 import { db } from "@/lib/db";
+export { verifyPaystackWebhookSignature } from "@/lib/webhook-signatures";
 
 const PAYSTACK_API_BASE = "https://api.paystack.co";
 
@@ -28,33 +29,6 @@ function getPaystackSecretKey(): string {
 
 export function isPaystackConfigured(): boolean {
   return Boolean(process.env.PAYSTACK_SECRET_KEY?.trim());
-}
-
-export function verifyPaystackWebhookSignature(
-  rawBody: string,
-  signatureHeader: string | null,
-): boolean {
-  if (!signatureHeader) return false;
-  const sig = signatureHeader.trim().toLowerCase();
-  if (!sig) return false;
-
-  const secrets = [
-    process.env.PAYSTACK_WEBHOOK_SECRET?.trim(),
-    process.env.PAYSTACK_SECRET_KEY?.trim(),
-  ].filter((s): s is string => Boolean(s));
-
-  if (secrets.length === 0) return false;
-
-  return secrets.some((secret) => {
-    const expected = createHmac("sha512", secret)
-      .update(rawBody, "utf8")
-      .digest("hex")
-      .toLowerCase();
-    const a = Buffer.from(expected, "utf8");
-    const b = Buffer.from(sig, "utf8");
-    if (a.length !== b.length) return false;
-    return timingSafeEqual(a, b);
-  });
 }
 
 async function paystackFetch<T>(
@@ -159,6 +133,31 @@ export async function verifyPaystackTransaction(
   );
 }
 
+export interface PaystackSubscription {
+  subscription_code?: string;
+  status?: string;
+  next_payment_date?: string | null;
+  email_token?: string | null;
+}
+
+export async function getPaystackSubscription(
+  code: string,
+): Promise<PaystackSubscription | null> {
+  if (!code.trim()) return null;
+  try {
+    return await paystackFetch<PaystackSubscription>(
+      `/subscription/${encodeURIComponent(code)}`,
+      { method: "GET" },
+    );
+  } catch (err) {
+    console.warn(
+      `[paystack] Failed to fetch subscription ${code}:`,
+      err instanceof Error ? err.message : err,
+    );
+    return null;
+  }
+}
+
 export async function disablePaystackSubscription(
   code: string,
   token: string,
@@ -209,11 +208,17 @@ export async function recordAndApplyPaystackUpgrade(params: {
   emailToken?: string | null;
   nextPaymentDate?: string | null;
   status?: SubscriptionStatus;
+  eventCreatedAt?: string | null;
   rawPayload: unknown;
 }): Promise<PaidPlanTier> {
   const docId = normalizeDocId(params.eventKey);
   const eventRef = db.collection(COLLECTIONS.billingEvents).doc(docId);
   const userRef = db.collection(COLLECTIONS.users).doc(params.userId);
+  const incomingEventMs =
+    typeof params.eventCreatedAt === "string" && Number.isFinite(Date.parse(params.eventCreatedAt))
+      ? Date.parse(params.eventCreatedAt)
+      : Date.now();
+  const incomingEventIso = new Date(incomingEventMs).toISOString();
 
   return db.runTransaction(async (tx) => {
     const [eventSnap, userSnap] = await Promise.all([
@@ -221,44 +226,75 @@ export async function recordAndApplyPaystackUpgrade(params: {
       tx.get(userRef),
     ]);
 
-    if (!eventSnap.exists) {
-      tx.set(eventRef, {
-        id: docId,
-        provider: "paystack",
-        event_key: params.eventKey,
-        event_type: params.eventType,
-        user_id: params.userId,
-        plan_tier: params.planTier,
-        amount_kobo: params.amountKobo,
-        currency: params.currency || "NGN",
-        reference: params.reference ?? null,
-        subscription_code: params.subscriptionCode ?? null,
-        raw_payload: params.rawPayload ?? {},
-        created_at: nowIso(),
-      });
-    }
-
     const userData = (userSnap.data() ?? {}) as Record<string, unknown>;
     const email = typeof userData.email === "string" ? userData.email : undefined;
     const targetTier: PaidPlanTier = isAdminEmail(email) ? "pro" : params.planTier;
 
-    const fallbackEnd = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+    if (eventSnap.exists) {
+      // Duplicate webhook delivery: never re-apply state mutation.
+      return targetTier;
+    }
+
+    tx.set(eventRef, {
+      id: docId,
+      provider: "paystack",
+      event_key: params.eventKey,
+      event_type: params.eventType,
+      user_id: params.userId,
+      plan_tier: params.planTier,
+      amount_kobo: params.amountKobo,
+      currency: params.currency || "NGN",
+      reference: params.reference ?? null,
+      subscription_code: params.subscriptionCode ?? null,
+      raw_payload: params.rawPayload ?? {},
+      created_at: nowIso(),
+    });
+
+    if (!userSnap.exists) {
+      return targetTier;
+    }
+
+    if (
+      isBillingEventOutOfOrder({
+        existingLastEventAt: userData.last_billing_event_at,
+        incomingEventAtMs: incomingEventMs,
+      })
+    ) {
+      return targetTier;
+    }
+
+    const validPeriodEnd =
+      typeof params.nextPaymentDate === "string" &&
+      Number.isFinite(Date.parse(params.nextPaymentDate))
+        ? new Date(Date.parse(params.nextPaymentDate)).toISOString()
+        : null;
+
     const patch: Record<string, unknown> = {
       plan_tier: targetTier,
       subscription_status: params.status ?? "active",
-      current_period_end:
-        params.nextPaymentDate ??
-        (typeof userData.current_period_end === "string"
-          ? userData.current_period_end
-          : fallbackEnd),
+      had_paid_plan: true,
+      past_due_since: null,
+      last_billing_event_at: incomingEventIso,
     };
+
+    // Never invent a synthetic +30d renewal date. Save the real provider date when present.
+    if (validPeriodEnd) {
+      patch.current_period_end = validPeriodEnd;
+    } else if (
+      params.subscriptionCode &&
+      userData.paystack_subscription_code === params.subscriptionCode &&
+      typeof userData.current_period_end === "string"
+    ) {
+      patch.current_period_end = userData.current_period_end;
+    } else {
+      patch.current_period_end = null;
+    }
+
     if (params.customerCode) patch.paystack_customer_code = params.customerCode;
     if (params.subscriptionCode) patch.paystack_subscription_code = params.subscriptionCode;
     if (params.emailToken) patch.paystack_email_token = params.emailToken;
 
-    if (userSnap.exists) {
-      tx.update(userRef, patch);
-    }
+    tx.update(userRef, patch);
 
     return targetTier;
   });

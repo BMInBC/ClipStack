@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { requireAuthenticatedUser } from "@/lib/auth";
 import {
   getBachsCheckoutSession,
+  getBachsSubscription,
   recordAndApplyBachsUpgrade,
   resolvePaidPlanTierFromBachsPayload,
 } from "@/lib/bachs";
@@ -64,6 +65,13 @@ export async function GET(request: Request) {
       );
     }
 
+    const subscriptionId = session.subscription_id ?? null;
+    let currentPeriodEnd = session.current_period_end ?? null;
+    if (!currentPeriodEnd && subscriptionId) {
+      const sub = await getBachsSubscription(subscriptionId);
+      currentPeriodEnd = sub?.current_period_end ?? sub?.next_billing_date ?? null;
+    }
+
     const appliedTier = await recordAndApplyBachsUpgrade({
       eventKey: `bachs:verify:${checkoutId}`,
       eventType: "checkout.verified",
@@ -73,7 +81,8 @@ export async function GET(request: Request) {
       currency: session.currency ?? "USD",
       reference: checkoutId,
       customerId: session.customer_id ?? session.customer?.id ?? null,
-      subscriptionId: session.subscription_id ?? null,
+      subscriptionId,
+      currentPeriodEnd,
       status: "active",
       rawPayload: session,
     });

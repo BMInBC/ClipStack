@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { adminUserSuspendSchema, isAdminEmail } from "@clipstack/shared";
 import { nowIso } from "@clipstack/shared/firestore";
+import { writeAdminAuditLog } from "@/lib/admin-audit";
 import { requireAdminUser } from "@/lib/auth";
 import { COLLECTIONS, db } from "@/lib/db";
 
@@ -54,6 +55,20 @@ export async function POST(
           };
 
     await userRef.update(patch);
+    await writeAdminAuditLog({
+      action:
+        parsed.data.action === "suspend" ? "user_suspend" : "user_unsuspend",
+      adminUserId: auth.user.id,
+      adminEmail: auth.user.email,
+      targetType: "user",
+      targetId: snap.id,
+      targetLabel: email,
+      reason:
+        parsed.data.action === "suspend"
+          ? String(patch.suspension_reason ?? "")
+          : "Account unsuspended by admin",
+    });
+
     return NextResponse.json({
       user: {
         id: snap.id,

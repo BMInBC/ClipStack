@@ -4,6 +4,7 @@ import { requireAuthenticatedUser } from "@/lib/auth";
 import { COLLECTIONS, db } from "@/lib/db";
 import {
   disablePaystackSubscription,
+  getPaystackSubscription,
   isPaystackConfigured,
 } from "@/lib/paystack";
 
@@ -34,7 +35,18 @@ export async function POST(request: Request) {
     }
 
     await disablePaystackSubscription(subCode, emailToken);
-    await userRef.update({ subscription_status: "non_renewing" });
+    const updatePatch: Record<string, unknown> = {
+      subscription_status: "non_renewing",
+    };
+    const existingEnd = d.current_period_end;
+    if (typeof existingEnd !== "string" || !existingEnd.trim()) {
+      const sub = await getPaystackSubscription(subCode);
+      const realEnd = sub?.next_payment_date ?? null;
+      if (realEnd && Number.isFinite(Date.parse(realEnd))) {
+        updatePatch.current_period_end = new Date(Date.parse(realEnd)).toISOString();
+      }
+    }
+    await userRef.update(updatePatch);
 
     const eventKey = `cancel:${subCode}:${Date.now()}`;
     const docId = normalizeDocId(eventKey);

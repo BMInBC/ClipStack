@@ -5,6 +5,7 @@ import {
   shouldFlagRepeatInfringer,
 } from "@clipstack/shared";
 import { nowIso } from "@clipstack/shared/firestore";
+import { writeAdminAuditLog } from "@/lib/admin-audit";
 import { requireAdminUser } from "@/lib/auth";
 import { COLLECTIONS, db } from "@/lib/db";
 
@@ -20,10 +21,9 @@ export async function PATCH(
     const body = (await request.json()) as unknown;
     const parsed = adminReportUpdateSchema.safeParse(body);
     if (!parsed.success) {
-      return NextResponse.json(
-        { error: "Invalid report update payload" },
-        { status: 400 },
-      );
+      const firstErr =
+        parsed.error.issues[0]?.message || "Invalid report update payload";
+      return NextResponse.json({ error: firstErr }, { status: 400 });
     }
 
     const ref = db.collection(COLLECTIONS.contentReports).doc(id);
@@ -76,6 +76,26 @@ export async function PATCH(
     if (!result) {
       return NextResponse.json({ error: "Report not found" }, { status: 404 });
     }
+
+    await writeAdminAuditLog({
+      action:
+        parsed.data.status === "valid_removed"
+          ? "report_strike"
+          : "report_dismissed",
+      adminUserId: auth.user.id,
+      adminEmail: auth.user.email,
+      targetType: "report",
+      targetId: id,
+      targetLabel: String(
+        (result as Record<string, unknown>).content_reference ?? id,
+      ),
+      reason: parsed.data.adminNotes ?? null,
+      metadata: {
+        reportedUserId:
+          (result as Record<string, unknown>).reported_user_id ?? null,
+        status: parsed.data.status,
+      },
+    });
 
     return NextResponse.json({ report: result });
   } catch (err) {

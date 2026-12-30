@@ -3,6 +3,9 @@ import { describe, it } from "node:test";
 import {
   buildBrandKitSavePayload,
   canSaveBrandKitSettings,
+  CAPTION_FONT_OPTIONS,
+  hasUnsavedBrandKitChanges,
+  resetBrandKitToDefaults,
 } from "../src/lib/settings-form.js";
 
 describe("settings form save guards and payload", () => {
@@ -82,5 +85,58 @@ describe("settings form save guards and payload", () => {
     assert.equal(payload.fontName, "Geist");
     assert.equal(payload.logoR2Key, "logos/u1/logo.png");
     assert.equal(payload.logoPosition, "top_left");
+  });
+
+  it("blocks viewers (canEdit=false), detects unsaved changes, and resets defaults safely", () => {
+    assert.equal(
+      canSaveBrandKitSettings({
+        loading: false,
+        loaded: true,
+        locked: false,
+        saving: false,
+        canEdit: false,
+      }),
+      false,
+    );
+
+    const saved = {
+      fontName: "Inter",
+      fontSize: 64,
+      primaryHex: "#C8F542",
+      secondaryHex: "#FFFFFF",
+      outlineHex: "#000000",
+      marginV: 340,
+      wordsPerLine: 4,
+      voiceSamples: ["keep me"],
+      logoR2Key: "brand-kits/team-t1/logo.png",
+      logoPosition: "top_right" as const,
+      logoScale: 0.14,
+      logoOpacity: 0.9,
+      customStyles: [],
+    };
+    assert.equal(hasUnsavedBrandKitChanges({ ...saved }, saved), false);
+    assert.equal(
+      hasUnsavedBrandKitChanges({ ...saved, marginV: 420 }, saved),
+      true,
+    );
+    assert.equal(
+      hasUnsavedBrandKitChanges({ ...saved, logoOpacity: 0.5 }, saved),
+      true,
+    );
+
+    const edited = { ...saved, fontName: "Geist", fontSize: 80, logoScale: 0.22 };
+    const reset = resetBrandKitToDefaults(edited);
+    assert.equal(reset.fontName, "Inter");
+    assert.equal(reset.fontSize, 64);
+    assert.equal(reset.logoScale, 0.14);
+    // Preserves uploaded logo & voice samples until explicitly removed
+    assert.equal(reset.logoR2Key, "brand-kits/team-t1/logo.png");
+    assert.deepEqual(reset.voiceSamples, ["keep me"]);
+    assert.deepEqual(CAPTION_FONT_OPTIONS, [
+      "Inter",
+      "Geist",
+      "DejaVu Sans",
+      "Liberation Sans",
+    ]);
   });
 });

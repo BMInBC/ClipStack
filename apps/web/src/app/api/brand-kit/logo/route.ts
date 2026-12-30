@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { hasPlanFeature } from "@clipstack/shared";
 import { getPresignedGetUrl, uploadBufferToS3 } from "@clipstack/shared/storage";
+import { evaluateAssetEditPermission } from "@/lib/asset-permissions";
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { getUserPlanAndCreditSummary } from "@/lib/workspace";
 
@@ -19,9 +20,10 @@ export async function POST(request: Request) {
 
     const url = new URL(request.url);
     const scopeParam = url.searchParams.get("scope");
+    const teamIdParam = url.searchParams.get("teamId");
     const summary = await getUserPlanAndCreditSummary(
       auth.user.id,
-      scopeParam === "personal" ? null : undefined,
+      scopeParam === "personal" ? null : teamIdParam || undefined,
     );
 
     if (!hasPlanFeature(summary.planTier, "brand_kits")) {
@@ -32,11 +34,14 @@ export async function POST(request: Request) {
     }
 
     const isTeamScope = Boolean(summary.team) && scopeParam !== "personal";
-    if (isTeamScope && summary.team?.role === "viewer") {
-      return NextResponse.json(
-        { error: "Viewers cannot upload a team Brand Kit logo." },
-        { status: 403 },
-      );
+    if (isTeamScope && summary.team) {
+      const perm = evaluateAssetEditPermission({ role: summary.team.role });
+      if (!perm.allowed) {
+        return NextResponse.json(
+          { error: "Only team owners and editors can upload a team Brand Kit logo." },
+          { status: 403 },
+        );
+      }
     }
 
     const form = await request.formData();

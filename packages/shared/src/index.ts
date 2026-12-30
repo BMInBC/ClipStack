@@ -18,5 +18,7 @@ export * from "./transcript-cleanup.js";
 export * from "./eta.js";
 export * from "./errors.js";
 export * from "./word-overlaps.js";
+export * from "./word-edits.js";
+export * from "./clip-concurrency.js";
 export * from "./split-screen.js";
 export * from "./tracking.js";

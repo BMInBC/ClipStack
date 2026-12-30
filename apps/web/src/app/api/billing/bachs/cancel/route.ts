@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { normalizeDocId, nowIso } from "@clipstack/shared/firestore";
 import { requireAuthenticatedUser } from "@/lib/auth";
-import { cancelBachsSubscription } from "@/lib/bachs";
+import { cancelBachsSubscription, getBachsSubscription } from "@/lib/bachs";
 import { COLLECTIONS, db } from "@/lib/db";
 
 export async function POST(request: Request) {
@@ -21,7 +21,18 @@ export async function POST(request: Request) {
     }
 
     await cancelBachsSubscription(subId, true);
-    await userRef.update({ subscription_status: "non_renewing" });
+    const updatePatch: Record<string, unknown> = {
+      subscription_status: "non_renewing",
+    };
+    const existingEnd = snap.data()?.current_period_end;
+    if (typeof existingEnd !== "string" || !existingEnd.trim()) {
+      const sub = await getBachsSubscription(subId);
+      const realEnd = sub?.current_period_end ?? sub?.next_billing_date ?? null;
+      if (realEnd && Number.isFinite(Date.parse(realEnd))) {
+        updatePatch.current_period_end = new Date(Date.parse(realEnd)).toISOString();
+      }
+    }
+    await userRef.update(updatePatch);
 
     const eventKey = `bachs:cancel:${subId}:${Date.now()}`;
     const docId = normalizeDocId(eventKey);

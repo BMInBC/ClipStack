@@ -168,7 +168,11 @@ export async function failStalledProject(
   }).catch(() => {});
 
   let refunded = 0;
-  if (expectedStatus === "analyzing") {
+  if (
+    expectedStatus === "ingesting" ||
+    expectedStatus === "transcribing" ||
+    expectedStatus === "analyzing"
+  ) {
     try {
       const refundResult = await refund(projectId);
       refunded = refundResult.refunded;

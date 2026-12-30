@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { Icon } from "@iconify/react";
 import { getPlanConfig, isAdminEmail } from "@clipstack/shared";
+import { confirmCancelActiveUpload } from "@/lib/active-upload-guard";
 import { useAuth } from "./AuthProvider";
 import { LogoMark } from "./LogoMark";
 import { ThemeToggle } from "./ThemeToggle";
@@ -38,7 +39,16 @@ export function StudioNav() {
     <header className="sticky top-0 z-40 hairline-b bg-[#ececea]/90 backdrop-blur-xl">
       <div className="mx-auto flex h-16 max-w-[1600px] items-center justify-between gap-2 px-4 sm:px-6 lg:px-8">
         <div className="flex min-w-0 items-center gap-3 sm:gap-6">
-          <LogoMark href="/dashboard" heightClass="h-[20px] sm:h-[25px]" />
+          <div
+            onClickCapture={(e) => {
+              if (!confirmCancelActiveUpload("Leaving this page")) {
+                e.preventDefault();
+                e.stopPropagation();
+              }
+            }}
+          >
+            <LogoMark href="/dashboard" heightClass="h-[20px] sm:h-[25px]" />
+          </div>
           <span className="hidden h-5 w-px bg-black/10 sm:inline-block" />
           <nav className="flex min-w-0 items-center gap-1 overflow-x-auto rounded-full border border-black/10 bg-white/75 p-1">
             {navItems.map((item) => {
@@ -50,6 +60,14 @@ export function StudioNav() {
                 <Link
                   key={item.href}
                   href={item.href}
+                  onClick={(e) => {
+                    if (
+                      !isActive &&
+                      !confirmCancelActiveUpload(`Opening ${item.label}`)
+                    ) {
+                      e.preventDefault();
+                    }
+                  }}
                   className={`inline-flex items-center gap-2 rounded-full px-3.5 py-1.5 text-sm font-medium transition-all ${
                     isActive
                       ? "bg-[#111111] text-white shadow-sm"
@@ -87,7 +105,10 @@ export function StudioNav() {
               </div>
               <button
                 type="button"
-                onClick={() => void signOut()}
+                onClick={() => {
+                  if (!confirmCancelActiveUpload("Signing out")) return;
+                  void signOut();
+                }}
                 className="inline-flex items-center gap-1.5 rounded-full border border-black/10 bg-white px-3 py-1.5 text-xs font-medium text-[#6f6f6d] transition hover:border-red-300 hover:bg-red-50 hover:text-red-600"
               >
                 <Icon icon="solar:logout-2-linear" className="h-3.5 w-3.5" />

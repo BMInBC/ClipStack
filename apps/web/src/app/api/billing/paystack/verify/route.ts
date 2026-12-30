@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { PLAN_CONFIG, toPaystackSubunit } from "@clipstack/shared";
 import { requireAuthenticatedUser } from "@/lib/auth";
 import {
+  getPaystackSubscription,
   isPaystackConfigured,
   recordAndApplyPaystackUpgrade,
   resolvePaidPlanTierFromPayload,
@@ -78,6 +79,13 @@ export async function GET(request: Request) {
       );
     }
 
+    const subscriptionCode = tx.subscription?.subscription_code ?? null;
+    let nextPaymentDate = tx.subscription?.next_payment_date ?? null;
+    if (!nextPaymentDate && subscriptionCode) {
+      const sub = await getPaystackSubscription(subscriptionCode);
+      nextPaymentDate = sub?.next_payment_date ?? null;
+    }
+
     const appliedTier = await recordAndApplyPaystackUpgrade({
       eventKey: `verify:${tx.reference}`,
       eventType: "charge.success",
@@ -87,10 +95,11 @@ export async function GET(request: Request) {
       currency: tx.currency ?? "NGN",
       reference: tx.reference,
       customerCode: tx.customer?.customer_code ?? null,
-      subscriptionCode: tx.subscription?.subscription_code ?? null,
+      subscriptionCode,
       emailToken: tx.subscription?.email_token ?? null,
-      nextPaymentDate: tx.subscription?.next_payment_date ?? null,
+      nextPaymentDate,
       status: "active",
+      eventCreatedAt: tx.paid_at ?? null,
       rawPayload: tx,
     });
 

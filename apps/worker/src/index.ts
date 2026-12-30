@@ -177,7 +177,7 @@ async function reconcileFailedJob(
     if (snap.data()?.status === expectedStatus) {
       await markProjectFailed(projectId, err.message, { runId });
     }
-    if (jobName === "analyze") {
+    if (jobName === "ingest" || jobName === "transcribe" || jobName === "analyze") {
       await refundProjectAnalysisCredits(projectId);
     }
   } catch (reconcileErr) {

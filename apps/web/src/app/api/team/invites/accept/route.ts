@@ -1,9 +1,13 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { evaluateSeatCap, normalizePlanTier } from "@clipstack/shared";
+import {
+  evaluateSeatCap,
+  resolveUserSubscriptionEntitlement,
+} from "@clipstack/shared";
 import { newId, nowIso } from "@clipstack/shared/firestore";
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { COLLECTIONS, db } from "@/lib/db";
+import { isTeamInviteExpired } from "@/lib/team-invites";
 
 const acceptSchema = z.object({
   token: z.string().trim().min(4).max(128),
@@ -38,6 +42,13 @@ export async function POST(request: Request) {
       if (invite.status !== "pending") {
         return { status: 404 as const, error: "Invite not found or no longer pending" };
       }
+      if (isTeamInviteExpired(invite)) {
+        tx.update(invDoc.ref, { status: "expired" });
+        return {
+          status: 410 as const,
+          error: "This invite has expired. Ask your team owner to send a new invite.",
+        };
+      }
       if (
         String(invite.email ?? "").toLowerCase() !==
         auth.user.email.toLowerCase()
@@ -60,8 +71,9 @@ export async function POST(request: Request) {
       const membersSnap = await tx.get(
         db.collection(COLLECTIONS.teamMembers).where("team_id", "==", teamId),
       );
+      const ownerEntitlement = resolveUserSubscriptionEntitlement(owner);
       const seatCheck = evaluateSeatCap({
-        planTier: normalizePlanTier(String(owner.plan_tier ?? "free")),
+        planTier: ownerEntitlement.effectivePlanTier,
         extraSeats: Number(owner.extra_seats ?? 0) || 0,
         currentSeatsUsed: membersSnap.size,
       });

@@ -170,6 +170,10 @@ export async function GET(
           timing_granularity: String(
             transcriptSnap.data()?.timing_granularity ?? "word",
           ),
+          updated_at:
+            typeof transcriptSnap.data()?.updated_at === "string"
+              ? (transcriptSnap.data()?.updated_at as string)
+              : null,
         }
       : null;
     const rawBrandKit = (kitSnap.data()?.brand_kit ?? null) as Record<
@@ -261,12 +265,22 @@ export async function GET(
       upload_total_parts: number | null;
       upload_uploaded_bytes: number;
       upload_session_expired: boolean;
+      has_rights_confirmation: boolean;
       resolved_percent: number | null;
     } | null = null;
 
     if (projectRow.status === "uploading") {
       try {
-        const rawProjSnap = await db.collection(COLLECTIONS.projects).doc(id).get();
+        const [rawProjSnap, rcSnap] = await Promise.all([
+          db.collection(COLLECTIONS.projects).doc(id).get(),
+          db
+            .collection(COLLECTIONS.rightsConfirmations)
+            .where("project_id", "==", id)
+            .limit(1)
+            .get()
+            .catch(() => null),
+        ]);
+        const hasRightsConfirmation = rcSnap ? !rcSnap.empty : false;
         const rawProj = (rawProjSnap.data() ?? {}) as Record<string, unknown>;
         const fileName =
           typeof rawProj.upload_file_name === "string" && rawProj.upload_file_name.trim()
@@ -308,6 +322,7 @@ export async function GET(
             upload_total_parts: r2State.totalParts,
             upload_uploaded_bytes: r2State.uploadedBytes,
             upload_session_expired: r2State.expired,
+            has_rights_confirmation: hasRightsConfirmation,
             resolved_percent: r2State.percent,
           };
         } else {
@@ -320,6 +335,7 @@ export async function GET(
             upload_total_parts: null,
             upload_uploaded_bytes: 0,
             upload_session_expired: true,
+            has_rights_confirmation: hasRightsConfirmation,
             resolved_percent: projectRow.progress_percent,
           };
         }
@@ -346,6 +362,7 @@ export async function GET(
         upload_total_parts: uploadMeta?.upload_total_parts ?? null,
         upload_uploaded_bytes: uploadMeta?.upload_uploaded_bytes ?? null,
         upload_session_expired: uploadMeta?.upload_session_expired ?? false,
+        has_rights_confirmation: uploadMeta?.has_rights_confirmation ?? true,
         queue_state: queueState,
         eta: processingEta,
         duration_sec: numericDurationSec,
@@ -365,6 +382,7 @@ export async function GET(
               transcriptRow.timing_granularity === "none"
                 ? transcriptRow.timing_granularity
                 : "word",
+            updated_at: transcriptRow.updated_at,
           }
         : null,
       clips,

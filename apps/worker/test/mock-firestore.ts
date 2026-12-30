@@ -221,6 +221,13 @@ export function installInMemoryFirestore(): InMemoryFirestore {
   };
 
   (db as unknown as Record<string, unknown>).collection = fakeCollection;
+  (db as unknown as Record<string, unknown>).getAll = async (
+    ...refs: Array<{ path: string; id: string }>
+  ) =>
+    refs.map((ref) => {
+      const [colName] = ref.path.split("/");
+      return makeSnap(colName!, ref.id);
+    });
   (db as unknown as Record<string, unknown>).runTransaction = fakeRunTransaction;
   (db as unknown as Record<string, unknown>).batch = () => {
     const ops: Array<() => void> = [];

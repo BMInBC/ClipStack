@@ -31,12 +31,22 @@ export async function GET(request: Request) {
       );
     }
 
+    const teamIdSet = new Set(teamIds);
     const snaps = await Promise.all(queries);
     const deduped = new Map<string, Record<string, unknown>>();
     for (const snap of snaps) {
       for (const doc of snap.docs) {
+        const data = doc.data() as Record<string, unknown>;
+        const projTeamId =
+          typeof data.team_id === "string" && data.team_id.trim()
+            ? data.team_id
+            : null;
+        // Team projects belong to the team: exclude team projects for teams the user is no longer in.
+        if (projTeamId && !teamIdSet.has(projTeamId)) {
+          continue;
+        }
         if (!deduped.has(doc.id)) {
-          deduped.set(doc.id, { id: doc.id, ...(doc.data() as Record<string, unknown>) });
+          deduped.set(doc.id, { id: doc.id, ...data });
         }
       }
     }
@@ -79,8 +89,16 @@ export async function GET(request: Request) {
         let uploadUploadedParts: number | null = null;
         let uploadTotalParts: number | null = null;
         let uploadSessionExpired = false;
+        let hasRightsConfirmation = true;
 
         if (status === "uploading") {
+          const rcSnap = await db
+            .collection(COLLECTIONS.rightsConfirmations)
+            .where("project_id", "==", String(row.id))
+            .limit(1)
+            .get()
+            .catch(() => null);
+          hasRightsConfirmation = rcSnap ? !rcSnap.empty : false;
           const sourceKey =
             typeof row.source_r2_key === "string" && row.source_r2_key
               ? row.source_r2_key
@@ -143,6 +161,7 @@ export async function GET(request: Request) {
           upload_uploaded_parts: uploadUploadedParts,
           upload_total_parts: uploadTotalParts,
           upload_session_expired: uploadSessionExpired,
+          has_rights_confirmation: hasRightsConfirmation,
           analysis_credits_charged: Number(row.analysis_credits_charged ?? 0) || 0,
           created_at: String(row.created_at ?? ""),
           clip_count: Number(row.clip_count ?? 0) || 0,

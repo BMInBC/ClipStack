@@ -77,10 +77,8 @@ export async function GET(
     const ownerId = String(row.user_id ?? "");
     const teamId = typeof row.team_id === "string" && row.team_id ? row.team_id : null;
 
-    if (ownerId !== auth.user.id) {
-      if (!teamId) {
-        return NextResponse.json({ error: "Project not found" }, { status: 404 });
-      }
+    if (teamId) {
+      // Team projects require active team membership even if the caller originally uploaded the project.
       const memberSnap = await db
         .collection(COLLECTIONS.teamMembers)
         .where("team_id", "==", teamId)
@@ -90,6 +88,8 @@ export async function GET(
       if (memberSnap.empty) {
         return NextResponse.json({ error: "Project not found" }, { status: 404 });
       }
+    } else if (ownerId !== auth.user.id) {
+      return NextResponse.json({ error: "Project not found" }, { status: 404 });
     }
 
     const status = String(row.status ?? "uploading");

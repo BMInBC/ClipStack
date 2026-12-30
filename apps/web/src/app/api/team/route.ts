@@ -13,6 +13,7 @@ import {
 } from "@clipstack/shared/firestore";
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { COLLECTIONS, db } from "@/lib/db";
+import { isTeamInviteExpired } from "@/lib/team-invites";
 import { getUserPlanAndCreditSummary } from "@/lib/workspace";
 
 export async function GET(request: Request) {
@@ -40,6 +41,7 @@ export async function GET(request: Request) {
       token: string;
       status: string;
       created_at: string;
+      expires_at: string | null;
     }> = [];
 
     if (summary.team) {
@@ -126,6 +128,7 @@ export async function GET(request: Request) {
         });
 
       invites = iSnap.docs
+        .filter((doc) => !isTeamInviteExpired(doc.data() as Record<string, unknown>))
         .map((doc) => {
           const d = doc.data() as Record<string, unknown>;
           return {
@@ -135,6 +138,8 @@ export async function GET(request: Request) {
             token: String(d.token ?? ""),
             status: String(d.status ?? "pending"),
             created_at: String(d.created_at ?? ""),
+            expires_at:
+              typeof d.expires_at === "string" ? d.expires_at : null,
           };
         })
         .sort((a, b) => b.created_at.localeCompare(a.created_at));
@@ -156,6 +161,7 @@ export async function GET(request: Request) {
     );
 
     const incomingInvites = incomingSnap.docs
+      .filter((doc) => !isTeamInviteExpired(doc.data() as Record<string, unknown>))
       .map((doc) => {
         const d = doc.data() as Record<string, unknown>;
         const teamId = String(d.team_id ?? "");
@@ -210,13 +216,31 @@ export async function POST(request: Request) {
     }
 
     const result = await db.runTransaction(async (tx) => {
-      const existing = await tx.get(
-        db
-          .collection(COLLECTIONS.teamMembers)
-          .where("user_id", "==", auth.user.id)
-          .limit(1),
-      );
-      if (!existing.empty) {
+      const userRef = db.collection(COLLECTIONS.users).doc(auth.user.id);
+      const [userSnap, existingMember, existingOwnedTeam] = await Promise.all([
+        tx.get(userRef),
+        tx.get(
+          db
+            .collection(COLLECTIONS.teamMembers)
+            .where("user_id", "==", auth.user.id)
+            .limit(1),
+        ),
+        tx.get(
+          db
+            .collection(COLLECTIONS.teams)
+            .where("owner_user_id", "==", auth.user.id)
+            .limit(1),
+        ),
+      ]);
+
+      // Serialize strictly on the user doc (`owned_team_id`) so simultaneous
+      // POST /api/team requests from the same owner can never create two teams.
+      const existingOwnedId = userSnap.data()?.owned_team_id;
+      if (
+        (typeof existingOwnedId === "string" && existingOwnedId.trim().length > 0) ||
+        !existingMember.empty ||
+        !existingOwnedTeam.empty
+      ) {
         return null;
       }
 
@@ -240,13 +264,17 @@ export async function POST(request: Request) {
         monthly_credit_cap: null,
         created_at: ts,
       });
+      tx.update(userRef, {
+        owned_team_id: teamId,
+        updated_at: ts,
+      });
 
       return { id: team.id, name: team.name, owner_user_id: team.owner_user_id };
     });
 
     if (!result) {
       return NextResponse.json(
-        { error: "You already belong to a team workspace." },
+        { error: "You already own or belong to a team workspace." },
         { status: 409 },
       );
     }

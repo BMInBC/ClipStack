@@ -1,7 +1,7 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
 import {
   getBachsProductId,
   isAdminEmail,
+  isBillingEventOutOfOrder,
   type PaidPlanTier,
   PLAN_CONFIG,
   resolvePlanTierFromBachsProductId,
@@ -13,6 +13,7 @@ import {
   nowIso,
 } from "@clipstack/shared/firestore";
 import { db } from "@/lib/db";
+export { verifyBachsWebhookSignature } from "@/lib/webhook-signatures";
 
 function getBachsApiKey(): string {
   const key = process.env.BACHS_API_KEY?.trim();
@@ -42,72 +43,6 @@ export function isBachsConfigured(): boolean {
       getBachsProductId("starter") &&
       getBachsProductId("pro"),
   );
-}
-
-/**
- * Verifies incoming Bachs webhook signatures using X-Bachs-Signature-V2
- * (`t={timestamp},v1={hex}`) or legacy X-Bachs-Signature + X-Bachs-Timestamp
- * against the raw request body with HMAC-SHA256 and 5-minute replay tolerance.
- */
-export function verifyBachsWebhookSignature(params: {
-  rawBody: string;
-  signatureV2Header: string | null;
-  legacySignatureHeader?: string | null;
-  timestampHeader?: string | null;
-  toleranceSec?: number;
-  nowSec?: number;
-}): boolean {
-  const secret = process.env.BACHS_WEBHOOK_SECRET?.trim();
-  if (!secret) return false;
-
-  const tolerance = params.toleranceSec ?? 300;
-  const nowSec = params.nowSec ?? Math.floor(Date.now() / 1000);
-
-  let timestamp: string | null = null;
-  const signatures: string[] = [];
-
-  if (params.signatureV2Header?.trim()) {
-    const parts = params.signatureV2Header
-      .split(",")
-      .map((p) => p.trim())
-      .filter(Boolean);
-    for (const part of parts) {
-      const eqIdx = part.indexOf("=");
-      if (eqIdx === -1) continue;
-      const k = part.slice(0, eqIdx).trim();
-      const v = part.slice(eqIdx + 1).trim();
-      if (k === "t" && v) {
-        timestamp = v;
-      } else if (k === "v1" && v) {
-        signatures.push(v.toLowerCase());
-      }
-    }
-  } else if (
-    params.legacySignatureHeader?.trim() &&
-    params.timestampHeader?.trim()
-  ) {
-    timestamp = params.timestampHeader.trim();
-    signatures.push(params.legacySignatureHeader.trim().toLowerCase());
-  }
-
-  if (!timestamp || signatures.length === 0) return false;
-
-  const eventTime = Number.parseInt(timestamp, 10);
-  if (!Number.isFinite(eventTime)) return false;
-  if (Math.abs(nowSec - eventTime) > tolerance) return false;
-
-  const signedPayload = `${timestamp}.${params.rawBody}`;
-  const expected = createHmac("sha256", secret)
-    .update(signedPayload, "utf8")
-    .digest("hex")
-    .toLowerCase();
-  const expectedBuf = Buffer.from(expected, "utf8");
-
-  return signatures.some((sig) => {
-    const sigBuf = Buffer.from(sig, "utf8");
-    if (sigBuf.length !== expectedBuf.length) return false;
-    return timingSafeEqual(expectedBuf, sigBuf);
-  });
 }
 
 async function bachsFetch<T>(
@@ -154,12 +89,40 @@ export interface BachsCheckoutSession {
   status?: string;
   customer_id?: string | null;
   subscription_id?: string | null;
+  current_period_end?: string | null;
   amount_total?: number | null;
   amount?: number | null;
   currency?: string | null;
   metadata?: Record<string, unknown> | null;
   product_cart?: Array<{ product_id?: string; quantity?: number }> | null;
   customer?: { id?: string; email?: string } | null;
+}
+
+export interface BachsSubscription {
+  id: string;
+  status?: string | null;
+  current_period_end?: string | null;
+  next_billing_date?: string | null;
+  cancel_at_period_end?: boolean;
+  customer_id?: string | null;
+}
+
+export async function getBachsSubscription(
+  subscriptionId: string,
+): Promise<BachsSubscription | null> {
+  if (!subscriptionId.trim()) return null;
+  try {
+    return await bachsFetch<BachsSubscription>(
+      `/subscriptions/${encodeURIComponent(subscriptionId)}`,
+      { method: "GET" },
+    );
+  } catch (err) {
+    console.warn(
+      `[bachs] Failed to fetch subscription ${subscriptionId}:`,
+      err instanceof Error ? err.message : err,
+    );
+    return null;
+  }
 }
 
 export async function createBachsCheckoutSession(params: {
@@ -274,11 +237,17 @@ export async function recordAndApplyBachsUpgrade(params: {
   subscriptionId?: string | null;
   currentPeriodEnd?: string | null;
   status?: SubscriptionStatus;
+  eventCreatedAt?: string | null;
   rawPayload: unknown;
 }): Promise<PaidPlanTier> {
   const docId = normalizeDocId(params.eventKey);
   const eventRef = db.collection(COLLECTIONS.billingEvents).doc(docId);
   const userRef = db.collection(COLLECTIONS.users).doc(params.userId);
+  const incomingEventMs =
+    typeof params.eventCreatedAt === "string" && Number.isFinite(Date.parse(params.eventCreatedAt))
+      ? Date.parse(params.eventCreatedAt)
+      : Date.now();
+  const incomingEventIso = new Date(incomingEventMs).toISOString();
 
   return db.runTransaction(async (tx) => {
     const [eventSnap, userSnap] = await Promise.all([
@@ -286,43 +255,76 @@ export async function recordAndApplyBachsUpgrade(params: {
       tx.get(userRef),
     ]);
 
-    if (!eventSnap.exists) {
-      tx.set(eventRef, {
-        id: docId,
-        provider: "bachs",
-        event_key: params.eventKey,
-        event_type: params.eventType,
-        user_id: params.userId,
-        plan_tier: params.planTier,
-        amount_kobo: params.amountMinor,
-        currency: (params.currency || "USD").toUpperCase(),
-        reference: params.reference ?? null,
-        subscription_code: params.subscriptionId ?? null,
-        raw_payload: params.rawPayload ?? {},
-        created_at: nowIso(),
-      });
-    }
-
     const userData = (userSnap.data() ?? {}) as Record<string, unknown>;
     const email = typeof userData.email === "string" ? userData.email : undefined;
     const targetTier: PaidPlanTier = isAdminEmail(email) ? "pro" : params.planTier;
 
-    const fallbackEnd = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+    if (eventSnap.exists) {
+      // Duplicate webhook delivery: never re-apply state mutation.
+      return targetTier;
+    }
+
+    tx.set(eventRef, {
+      id: docId,
+      provider: "bachs",
+      event_key: params.eventKey,
+      event_type: params.eventType,
+      user_id: params.userId,
+      plan_tier: params.planTier,
+      amount_kobo: params.amountMinor,
+      currency: (params.currency || "USD").toUpperCase(),
+      reference: params.reference ?? null,
+      subscription_code: params.subscriptionId ?? null,
+      raw_payload: params.rawPayload ?? {},
+      created_at: nowIso(),
+    });
+
+    if (!userSnap.exists) {
+      return targetTier;
+    }
+
+    if (
+      isBillingEventOutOfOrder({
+        existingLastEventAt: userData.last_billing_event_at,
+        incomingEventAtMs: incomingEventMs,
+      })
+    ) {
+      return targetTier;
+    }
+
+    const validPeriodEnd =
+      typeof params.currentPeriodEnd === "string" &&
+      Number.isFinite(Date.parse(params.currentPeriodEnd))
+        ? new Date(Date.parse(params.currentPeriodEnd)).toISOString()
+        : null;
+
     const patch: Record<string, unknown> = {
       plan_tier: targetTier,
       subscription_status: params.status ?? "active",
-      current_period_end:
-        params.currentPeriodEnd ??
-        (typeof userData.current_period_end === "string"
-          ? userData.current_period_end
-          : fallbackEnd),
+      had_paid_plan: true,
+      past_due_since: null,
+      last_billing_event_at: incomingEventIso,
     };
+
+    // Never invent a synthetic +30d renewal date. Save the real provider date when present.
+    // On an existing same subscription where a follow-up event omits the date, preserve it;
+    // otherwise explicitly store null until the provider reports the real date.
+    if (validPeriodEnd) {
+      patch.current_period_end = validPeriodEnd;
+    } else if (
+      params.subscriptionId &&
+      userData.bachs_subscription_id === params.subscriptionId &&
+      typeof userData.current_period_end === "string"
+    ) {
+      patch.current_period_end = userData.current_period_end;
+    } else {
+      patch.current_period_end = null;
+    }
+
     if (params.customerId) patch.bachs_customer_id = params.customerId;
     if (params.subscriptionId) patch.bachs_subscription_id = params.subscriptionId;
 
-    if (userSnap.exists) {
-      tx.update(userRef, patch);
-    }
+    tx.update(userRef, patch);
 
     return targetTier;
   });

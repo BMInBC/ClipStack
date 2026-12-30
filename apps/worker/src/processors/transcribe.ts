@@ -16,6 +16,7 @@ import {
 } from "@clipstack/shared/storage";
 import {
   checkProjectCreditBalanceBeforeAnalysis,
+  refundProjectAnalysisCredits,
   requirePositiveDurationSec,
 } from "../credits.js";
 import { resolveWordTimestampOverlapsWithAudio } from "../audio-boundaries.js";
@@ -547,6 +548,12 @@ export async function processTranscribeJob(
       await clearStageStart(projectId, runId);
       const message = err instanceof Error ? err.message : String(err);
       await markProjectFailed(projectId, message, { runId });
+      await refundProjectAnalysisCredits(projectId).catch((refundErr) => {
+        console.error(
+          `[worker:transcribe] Failed to refund credits for project ${projectId}:`,
+          refundErr instanceof Error ? refundErr.message : String(refundErr),
+        );
+      });
     }
     throw err;
   } finally {

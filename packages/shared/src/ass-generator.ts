@@ -73,6 +73,9 @@ export function sliceAndRebaseWords(
       continue;
     }
     const token = words[i]!;
+    if (token.hidden) {
+      continue;
+    }
     if (token.e <= clipStartSec || token.s >= clipEndSec) {
       continue;
     }

@@ -16,6 +16,8 @@ interface AdminStats {
   activeSubscriptions: number;
   suspendedUsers: number;
   totalProjects: number;
+  stuckProjects?: number;
+  failedProjects?: number;
   totalClipsGenerated?: number;
   singleClips?: number;
   remixClips?: number;
@@ -25,6 +27,13 @@ interface AdminStats {
   openReports: number;
   unreadMessages?: number;
   freeRetentionDays: number;
+}
+
+interface FreeCleanupPreview {
+  retentionDays: number;
+  eligibleProjectsCount: number;
+  eligibleClipsCount: number;
+  sampleTitles: string[];
 }
 
 interface AdminFounderMessageRow {
@@ -46,6 +55,7 @@ interface AdminUserRow {
   plan_tier: PlanTier;
   effective_plan_tier: PlanTier;
   is_admin: boolean;
+  is_manual_grant?: boolean;
   subscription_status: string;
   extra_seats: number;
   valid_infringement_count: number;
@@ -54,7 +64,19 @@ interface AdminUserRow {
   suspension_reason: string | null;
   created_at: string;
   project_count: number;
+  personal_credits_used_this_month?: number;
+  team_credits_used_this_month?: number;
   credits_used_this_month: number;
+}
+
+interface AdminTeamRow {
+  id: string;
+  name: string;
+  owner_email: string;
+  effective_plan_tier: PlanTier;
+  member_count: number;
+  credits_used_this_month: number;
+  credit_pool_total: number;
 }
 
 interface AdminReportRow {
@@ -71,6 +93,7 @@ interface AdminReportRow {
   project_title: string | null;
   project_source_type: string | null;
   project_source_url: string | null;
+  project_clip_count?: number;
   reported_user_email: string | null;
   valid_infringement_count: number | null;
   repeat_infringer_flagged_at: string | null;
@@ -93,18 +116,86 @@ interface RecentProjectRow {
   source_type: string | null;
   source_url: string | null;
   status: string;
+  error_message?: string | null;
   duration_sec: number | null;
   clip_count: number;
   owner_id: string;
   owner_email: string;
   owner_effective_plan: PlanTier;
   created_at: string;
+  updated_at?: string | null;
+  stage_started_at?: string | null;
+  has_source_video?: boolean;
+  has_proxy_video?: boolean;
+  has_audio_track?: boolean;
+  analysis_credits_charged?: number;
+  analysis_charged_at?: string | null;
+  is_stuck?: boolean;
+  stuck_minutes?: number;
+}
+
+interface AdminAuditLogRow {
+  id: string;
+  action: string;
+  admin_email: string;
+  target_type: string;
+  target_id: string | null;
+  target_label: string | null;
+  reason: string | null;
+  metadata?: Record<string, unknown>;
+  created_at: string;
+}
+
+interface QueueHealthSnapshot {
+  name: string;
+  waiting: number;
+  active: number;
+  delayed: number;
+  failed: number;
+  completed: number;
+  paused: boolean;
+  workerCount: number;
+}
+
+interface FailedJobSummary {
+  queue: string;
+  id: string;
+  name: string;
+  projectId: string | null;
+  clipId: string | null;
+  failedReason: string;
+  attemptsMade: number;
+  timestamp: string | null;
+  finishedOn: string | null;
+}
+
+interface HealthResponse {
+  status: "healthy" | "degraded" | "no_workers" | "offline";
+  checkedAt: string;
+  redis: { ok: boolean; latencyMs: number | null; error: string | null };
+  queues: QueueHealthSnapshot[];
+  totalWorkers: number;
+  failedJobs: FailedJobSummary[];
+}
+
+interface PendingRemovalTarget {
+  projectId: string;
+  title: string;
+  ownerEmail?: string | null;
+  clipCount?: number;
+  hasSource?: boolean;
+  hasProxy?: boolean;
+  hasAudio?: boolean;
+  reportId?: string;
+  defaultReason?: string;
+  defaultCountStrike?: boolean;
+  fromManualForm?: boolean;
 }
 
 const PLAN_BADGE: Record<PlanTier, string> = {
-  free: "bg-[#ececea] text-[#111111]",
+  free: "bg-black/5 text-text-main dark:bg-white/10 dark:text-zinc-200",
   starter: "bg-[#f2503f]/15 text-[#f2503f]",
-  pro: "bg-[#111111] text-white",
+  pro: "bg-[#111111] text-white dark:bg-white dark:text-[#111111]",
 };
 
 export default function AdminReportsPage() {
@@ -113,11 +204,17 @@ export default function AdminReportsPage() {
   const isAdmin = isAdminEmail(displayEmail);
 
   const [stats, setStats] = useState<AdminStats | null>(null);
+  const [cleanupPreview, setCleanupPreview] =
+    useState<FreeCleanupPreview | null>(null);
   const [users, setUsers] = useState<AdminUserRow[]>([]);
+  const [teams, setTeams] = useState<AdminTeamRow[]>([]);
   const [reports, setReports] = useState<AdminReportRow[]>([]);
   const [flaggedUsers, setFlaggedUsers] = useState<FlaggedUserRow[]>([]);
   const [recentProjects, setRecentProjects] = useState<RecentProjectRow[]>([]);
   const [founderMessages, setFounderMessages] = useState<AdminFounderMessageRow[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AdminAuditLogRow[]>([]);
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [loadingHealth, setLoadingHealth] = useState(false);
   const [threshold, setThreshold] = useState(2);
 
   const [userSearch, setUserSearch] = useState("");
@@ -129,9 +226,44 @@ export default function AdminReportsPage() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
+  // Manual removal form ("Count strike" unticked by default)
   const [manualProjectId, setManualProjectId] = useState("");
   const [manualReason, setManualReason] = useState("");
-  const [manualCountInfringement, setManualCountInfringement] = useState(true);
+  const [manualCountInfringement, setManualCountInfringement] = useState(false);
+
+  // Confirmation modals
+  const [pendingRemoval, setPendingRemoval] =
+    useState<PendingRemovalTarget | null>(null);
+  const [modalReason, setModalReason] = useState("");
+  const [modalCountStrike, setModalCountStrike] = useState(false);
+  const [modalError, setModalError] = useState<string | null>(null);
+
+  const [showCleanupConfirm, setShowCleanupConfirm] = useState(false);
+
+  const [pendingStrikeReport, setPendingStrikeReport] =
+    useState<AdminReportRow | null>(null);
+  const [strikeReason, setStrikeReason] = useState("");
+  const [strikeError, setStrikeError] = useState<string | null>(null);
+
+  const loadHealth = useCallback(async () => {
+    setLoadingHealth(true);
+    try {
+      const res = await fetch("/api/admin/health", { cache: "no-store" });
+      const data = (await res.json()) as HealthResponse;
+      setHealth(data);
+    } catch {
+      setHealth({
+        status: "offline",
+        checkedAt: new Date().toISOString(),
+        redis: { ok: false, latencyMs: null, error: "Could not reach health endpoint" },
+        queues: [],
+        totalWorkers: 0,
+        failedJobs: [],
+      });
+    } finally {
+      setLoadingHealth(false);
+    }
+  }, []);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -139,11 +271,14 @@ export default function AdminReportsPage() {
       const res = await fetch("/api/admin/reports", { cache: "no-store" });
       const data = (await res.json()) as {
         stats?: AdminStats;
+        freeCleanupPreview?: FreeCleanupPreview;
         users?: AdminUserRow[];
+        teams?: AdminTeamRow[];
         reports?: AdminReportRow[];
         flaggedUsers?: FlaggedUserRow[];
         recentProjects?: RecentProjectRow[];
         founderMessages?: AdminFounderMessageRow[];
+        auditLogs?: AdminAuditLogRow[];
         threshold?: number;
         error?: string;
       };
@@ -151,11 +286,14 @@ export default function AdminReportsPage() {
         throw new Error(data.error || "Failed to load admin console");
       }
       setStats(data.stats ?? null);
+      setCleanupPreview(data.freeCleanupPreview ?? null);
       setUsers(data.users ?? []);
+      setTeams(data.teams ?? []);
       setReports(data.reports ?? []);
       setFlaggedUsers(data.flaggedUsers ?? []);
       setRecentProjects(data.recentProjects ?? []);
       setFounderMessages(data.founderMessages ?? []);
+      setAuditLogs(data.auditLogs ?? []);
       if (data.threshold) setThreshold(data.threshold);
     } catch (err) {
       setErrorMsg(
@@ -168,11 +306,23 @@ export default function AdminReportsPage() {
 
   useEffect(() => {
     if (isAdmin) {
-      void loadData();
+      void Promise.all([loadData(), loadHealth()]);
     } else {
       setLoading(false);
     }
-  }, [isAdmin, loadData]);
+  }, [isAdmin, loadData, loadHealth]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPendingRemoval(null);
+        setShowCleanupConfirm(false);
+        setPendingStrikeReport(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const filteredUsers = useMemo(() => {
     const q = userSearch.trim().toLowerCase();
@@ -187,40 +337,66 @@ export default function AdminReportsPage() {
     });
   }, [users, userSearch, planFilter]);
 
-  const removeProjectNow = async (
-    projectId: string,
-    opts?: {
-      reportId?: string;
-      reason?: string;
-      markValidInfringement?: boolean;
-    },
-  ) => {
-    setBusyId(opts?.reportId || projectId);
+  const stuckOrFailedProjects = useMemo(
+    () =>
+      recentProjects.filter((p) => p.is_stuck || p.status === "failed"),
+    [recentProjects],
+  );
+
+  const openRemovalModal = (target: PendingRemovalTarget) => {
+    setPendingRemoval(target);
+    setModalReason(target.defaultReason ?? "");
+    setModalCountStrike(target.defaultCountStrike ?? false);
+    setModalError(null);
+  };
+
+  const confirmRemoveProject = async () => {
+    if (!pendingRemoval) return;
+    const trimmedReason = modalReason.trim();
+    if (modalCountStrike && trimmedReason.length < 3) {
+      setModalError(
+        "A reason (at least 3 characters) is required when counting a strike.",
+      );
+      return;
+    }
+
+    setBusyId(pendingRemoval.reportId || pendingRemoval.projectId);
     setErrorMsg(null);
     setStatusMsg(null);
+    setModalError(null);
     try {
-      const res = await fetch(`/api/admin/projects/${projectId}/remove`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          reportId: opts?.reportId,
-          reason: opts?.reason,
-          markValidInfringement: opts?.markValidInfringement ?? true,
-        }),
-      });
+      const res = await fetch(
+        `/api/admin/projects/${pendingRemoval.projectId}/remove`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            reportId: pendingRemoval.reportId,
+            reason: trimmedReason || undefined,
+            markValidInfringement: modalCountStrike,
+          }),
+        },
+      );
       const data = (await res.json()) as {
         deletedObjects?: number;
+        deletedClips?: number;
         error?: string;
       };
       if (!res.ok) {
         throw new Error(data.error || "Failed to remove project");
       }
       setStatusMsg(
-        `Project ${projectId} removed (${data.deletedObjects ?? 0} storage file(s) deleted).`,
+        `Project "${pendingRemoval.title}" removed (${data.deletedObjects ?? 0} storage file(s) and ${data.deletedClips ?? 0} clip(s) deleted). Logged in Admin Audit Log.`,
       );
+      if (pendingRemoval.fromManualForm) {
+        setManualProjectId("");
+        setManualReason("");
+        setManualCountInfringement(false);
+      }
+      setPendingRemoval(null);
       await loadData();
     } catch (err) {
-      setErrorMsg(
+      setModalError(
         err instanceof Error ? err.message : "Failed to remove project",
       );
     } finally {
@@ -228,36 +404,112 @@ export default function AdminReportsPage() {
     }
   };
 
-  const handleManualRemove = async (e: FormEvent) => {
+  const handleManualRemoveSubmit = (e: FormEvent) => {
     e.preventDefault();
     const id = manualProjectId.trim();
     if (!id) return;
-    await removeProjectNow(id, {
-      reason: manualReason.trim() || undefined,
-      markValidInfringement: manualCountInfringement,
+    if (manualCountInfringement && manualReason.trim().length < 3) {
+      setErrorMsg(
+        "A reason (at least 3 characters) is required when counting a strike.",
+      );
+      return;
+    }
+    const matched = recentProjects.find((p) => p.id === id);
+    openRemovalModal({
+      projectId: id,
+      title: matched?.title ?? id,
+      ownerEmail: matched?.owner_email ?? null,
+      clipCount: matched?.clip_count,
+      hasSource: matched?.has_source_video,
+      hasProxy: matched?.has_proxy_video,
+      hasAudio: matched?.has_audio_track,
+      defaultReason: manualReason.trim(),
+      defaultCountStrike: manualCountInfringement,
+      fromManualForm: true,
     });
-    setManualProjectId("");
-    setManualReason("");
   };
 
-  const handleUpdateReportStatus = async (
-    reportId: string,
-    status: "dismissed" | "valid_removed",
-  ) => {
+  const handleRetryProject = async (project: RecentProjectRow) => {
+    setBusyId(`retry-${project.id}`);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await fetch(`/api/admin/projects/${project.id}/retry`, {
+        method: "POST",
+      });
+      const data = (await res.json()) as {
+        step?: string;
+        removedStaleJobs?: number;
+        alreadyCharged?: boolean;
+        creditsCharged?: number;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to retry project");
+      }
+      const creditNote = data.alreadyCharged
+        ? `no extra credits charged (already charged ${data.creditsCharged ?? 0} cr)`
+        : "credits will be checked once when analysis runs";
+      setStatusMsg(
+        `Retried "${project.title}" from ${data.step ?? "ingest"} (cleared ${data.removedStaleJobs ?? 0} stale job(s); ${creditNote}).`,
+      );
+      await Promise.all([loadData(), loadHealth()]);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Failed to retry project",
+      );
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDismissReport = async (reportId: string) => {
     setBusyId(reportId);
     setErrorMsg(null);
     try {
       const res = await fetch(`/api/admin/reports/${reportId}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status }),
+        body: JSON.stringify({ status: "dismissed" }),
       });
       const data = (await res.json()) as { error?: string };
-      if (!res.ok) throw new Error(data.error || "Failed to update report");
+      if (!res.ok) throw new Error(data.error || "Failed to dismiss report");
       await loadData();
     } catch (err) {
       setErrorMsg(
-        err instanceof Error ? err.message : "Failed to update report",
+        err instanceof Error ? err.message : "Failed to dismiss report",
+      );
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const confirmStrikeReport = async () => {
+    if (!pendingStrikeReport) return;
+    if (strikeReason.trim().length < 3) {
+      setStrikeError("A reason (at least 3 characters) is required to issue a strike.");
+      return;
+    }
+    setBusyId(pendingStrikeReport.id);
+    setStrikeError(null);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(`/api/admin/reports/${pendingStrikeReport.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          status: "valid_removed",
+          adminNotes: strikeReason.trim(),
+        }),
+      });
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) throw new Error(data.error || "Failed to issue strike");
+      setPendingStrikeReport(null);
+      setStrikeReason("");
+      await loadData();
+    } catch (err) {
+      setStrikeError(
+        err instanceof Error ? err.message : "Failed to issue strike",
       );
     } finally {
       setBusyId(null);
@@ -314,7 +566,7 @@ export default function AdminReportsPage() {
     }
   };
 
-  const handleRunFreeCleanup = async () => {
+  const confirmRunFreeCleanup = async () => {
     if (runningCleanup) return;
     setRunningCleanup(true);
     setErrorMsg(null);
@@ -325,8 +577,9 @@ export default function AdminReportsPage() {
       if (!res.ok) {
         throw new Error(data.error || "Failed to queue Free-tier cleanup");
       }
+      setShowCleanupConfirm(false);
       setStatusMsg(
-        `Free-tier auto-cleanup job queued. Projects older than ${stats?.freeRetentionDays ?? 30} days are deleted automatically by the worker.`,
+        `Free-tier auto-cleanup job queued. Logged in Admin Audit Log. Only Free-only projects older than ${stats?.freeRetentionDays ?? 30} days are affected.`,
       );
       await loadData();
     } catch (err) {
@@ -338,19 +591,26 @@ export default function AdminReportsPage() {
     }
   };
 
+  const healthBadgeClass =
+    health?.status === "healthy"
+      ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+      : health?.status === "no_workers" || health?.status === "degraded"
+        ? "bg-amber-500/15 text-amber-800 dark:text-amber-300"
+        : "bg-red-500/15 text-red-700 dark:text-red-300";
+
   return (
-    <div className="min-h-screen bg-[#ececea] text-[#111111]">
+    <div className="min-h-screen bg-surface-page text-text-main">
       <StudioNav />
       <main className="mx-auto max-w-[1440px] px-4 py-8 sm:px-6 lg:px-8">
         {!isAdmin ? (
-          <div className="rounded-[28px] bg-white p-10 text-center shadow-sm">
+          <div className="rounded-[28px] border border-surface-border bg-surface-card p-10 text-center shadow-sm">
             <h1 className="text-2xl font-medium">Admin Access Required</h1>
-            <p className="mt-2 text-sm text-[#6f6f6d]">
+            <p className="mt-2 text-sm text-text-muted">
               This admin console is restricted to ClipStack administrators.
             </p>
             <Link
               href="/dashboard"
-              className="mt-5 inline-flex rounded-full bg-[#111111] px-5 py-2 text-xs font-medium text-white"
+              className="mt-5 inline-flex rounded-full bg-[#111111] px-5 py-2 text-xs font-medium text-white dark:bg-white dark:text-[#111111]"
             >
               Return to Dashboard
             </Link>
@@ -366,18 +626,18 @@ export default function AdminReportsPage() {
                 <h1 className="text-3xl font-medium tracking-[-0.03em]">
                   Users, Projects &amp; Rights Moderation
                 </h1>
-                <p className="mt-1 text-xs text-[#6f6f6d]">
-                  Free-tier project history &amp; media automatically clear after{" "}
-                  <strong>{stats?.freeRetentionDays ?? 30} days</strong> on
-                  worker startup &amp; daily schedule.
+                <p className="mt-1 text-xs text-text-muted">
+                  Free-only project history &amp; media automatically clear after{" "}
+                  <strong>{stats?.freeRetentionDays ?? 30} days</strong>. Paid,
+                  downgraded, and admin projects are always preserved.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2.5">
                 <button
                   type="button"
                   disabled={runningCleanup}
-                  onClick={() => void handleRunFreeCleanup()}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-black/15 bg-white px-4 py-2 text-xs font-medium text-[#111111] hover:border-[#f2503f] disabled:opacity-50"
+                  onClick={() => setShowCleanupConfirm(true)}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-surface-border bg-surface-card px-4 py-2 text-xs font-medium text-text-main hover:border-[#f2503f] disabled:opacity-50"
                 >
                   <Icon
                     icon={
@@ -393,7 +653,7 @@ export default function AdminReportsPage() {
                 </button>
                 <Link
                   href="/report"
-                  className="rounded-full border border-black/15 bg-white px-4 py-2 text-xs font-medium text-[#111111] hover:border-black/30"
+                  className="rounded-full border border-surface-border bg-surface-card px-4 py-2 text-xs font-medium text-text-main hover:border-text-main"
                 >
                   Public Report Form →
                 </Link>
@@ -401,12 +661,12 @@ export default function AdminReportsPage() {
             </div>
 
             {errorMsg && (
-              <div className="rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+              <div className="rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 dark:border-red-500/40 dark:bg-red-950/40 dark:text-red-200">
                 {errorMsg}
               </div>
             )}
             {statusMsg && (
-              <div className="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
+              <div className="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800 dark:border-emerald-500/40 dark:bg-emerald-950/40 dark:text-emerald-200">
                 {statusMsg}
               </div>
             )}
@@ -428,227 +688,340 @@ export default function AdminReportsPage() {
                 )}
               </div>
 
-              <div className="rounded-[24px] bg-white p-5 shadow-sm">
-                <p className="font-mono-tech text-[10px] uppercase tracking-wider text-[#6f6f6d]">
+              <div className="rounded-[24px] border border-surface-border bg-surface-card p-5 shadow-sm">
+                <p className="font-mono-tech text-[10px] uppercase tracking-wider text-text-muted">
                   Active Subscriptions
                 </p>
-                <p className="mt-1 text-3xl font-medium tracking-tight text-[#111111]">
+                <p className="mt-1 text-3xl font-medium tracking-tight text-text-main">
                   {stats?.activeSubscriptions ?? "—"}
                 </p>
-                <p className="mt-1.5 text-[11px] text-[#6f6f6d]">
-                  Recurring monthly plans
+                <p className="mt-1.5 text-[11px] text-text-muted">
+                  Recurring paid plans
                 </p>
               </div>
 
-              <div className="rounded-[24px] bg-white p-5 shadow-sm">
-                <p className="font-mono-tech text-[10px] uppercase tracking-wider text-[#6f6f6d]">
+              <div className="rounded-[24px] border border-surface-border bg-surface-card p-5 shadow-sm">
+                <p className="font-mono-tech text-[10px] uppercase tracking-wider text-text-muted">
                   Total Projects
                 </p>
-                <p className="mt-1 text-3xl font-medium tracking-tight text-[#111111]">
+                <p className="mt-1 text-3xl font-medium tracking-tight text-text-main">
                   {stats?.totalProjects ?? "—"}
                 </p>
-                <p className="mt-1.5 text-[11px] text-[#6f6f6d]">
-                  Free clears at {stats?.freeRetentionDays ?? 30}d
+                <p className="mt-1.5 text-[11px] text-text-muted">
+                  {stats?.stuckProjects ?? 0} stuck · {stats?.failedProjects ?? 0}{" "}
+                  failed
                 </p>
               </div>
 
-              <div className="rounded-[24px] bg-white p-5 shadow-sm">
-                <p className="font-mono-tech text-[10px] uppercase tracking-wider text-[#6f6f6d]">
+              <div className="rounded-[24px] border border-surface-border bg-surface-card p-5 shadow-sm">
+                <p className="font-mono-tech text-[10px] uppercase tracking-wider text-text-muted">
                   Clips Generated
                 </p>
-                <p className="mt-1 text-3xl font-medium tracking-tight text-[#111111]">
+                <p className="mt-1 text-3xl font-medium tracking-tight text-text-main">
                   {stats?.totalClipsGenerated ?? "—"}
                 </p>
                 {stats && (
-                  <p className="mt-1.5 text-[11px] text-[#6f6f6d]">
+                  <p className="mt-1.5 text-[11px] text-text-muted">
                     {stats.singleClips ?? 0} single · {stats.remixClips ?? 0}{" "}
                     remixes
                   </p>
                 )}
               </div>
 
-              <div className="rounded-[24px] bg-white p-5 shadow-sm">
-                <p className="font-mono-tech text-[10px] uppercase tracking-wider text-[#6f6f6d]">
+              <div className="rounded-[24px] border border-surface-border bg-surface-card p-5 shadow-sm">
+                <p className="font-mono-tech text-[10px] uppercase tracking-wider text-text-muted">
                   Clips Exported
                 </p>
-                <p className="mt-1 text-3xl font-medium tracking-tight text-emerald-700">
+                <p className="mt-1 text-3xl font-medium tracking-tight text-emerald-700 dark:text-emerald-400">
                   {stats?.totalClipsExported ?? "—"}
                 </p>
                 {stats && (
-                  <p className="mt-1.5 text-[11px] text-[#6f6f6d]">
+                  <p className="mt-1.5 text-[11px] text-text-muted">
                     {stats.exportsLast7d ?? 0} in last 7d ·{" "}
                     {stats.completedClips ?? 0} unique clips
                   </p>
                 )}
               </div>
 
-              <div className="rounded-[24px] bg-white p-5 shadow-sm">
-                <p className="font-mono-tech text-[10px] uppercase tracking-wider text-[#6f6f6d]">
+              <div className="rounded-[24px] border border-surface-border bg-surface-card p-5 shadow-sm">
+                <p className="font-mono-tech text-[10px] uppercase tracking-wider text-text-muted">
                   Open Reports
                 </p>
                 <p className="mt-1 text-3xl font-medium tracking-tight text-[#f2503f]">
                   {stats?.openReports ?? "—"}
                 </p>
-                <p className="mt-1.5 text-[11px] text-[#6f6f6d]">
+                <p className="mt-1.5 text-[11px] text-text-muted">
                   Pending review ({reports.length} total)
                 </p>
               </div>
 
-              <div className="rounded-[24px] bg-white p-5 shadow-sm">
-                <p className="font-mono-tech text-[10px] uppercase tracking-wider text-[#6f6f6d]">
+              <div className="rounded-[24px] border border-surface-border bg-surface-card p-5 shadow-sm">
+                <p className="font-mono-tech text-[10px] uppercase tracking-wider text-text-muted">
                   Unread Founder Messages
                 </p>
                 <p className="mt-1 text-3xl font-medium tracking-tight text-[#f2503f]">
                   {stats?.unreadMessages ?? 0}
                 </p>
-                <p className="mt-1.5 text-[11px] text-[#6f6f6d]">
+                <p className="mt-1.5 text-[11px] text-text-muted">
                   Direct inbox ({founderMessages.length} total)
                 </p>
               </div>
 
-              <div className="rounded-[24px] bg-white p-5 shadow-sm">
-                <p className="font-mono-tech text-[10px] uppercase tracking-wider text-[#6f6f6d]">
+              <div className="rounded-[24px] border border-surface-border bg-surface-card p-5 shadow-sm">
+                <p className="font-mono-tech text-[10px] uppercase tracking-wider text-text-muted">
                   Suspended Accounts
                 </p>
-                <p className="mt-1 text-3xl font-medium tracking-tight text-[#111111]">
+                <p className="mt-1 text-3xl font-medium tracking-tight text-text-main">
                   {stats?.suspendedUsers ?? "—"}
                 </p>
-                <p className="mt-1.5 text-[11px] text-[#6f6f6d]">
+                <p className="mt-1.5 text-[11px] text-text-muted">
                   Strike threshold: {threshold}
                 </p>
               </div>
             </section>
 
-            {/* Founder Inbox */}
-            <section className="rounded-[28px] bg-white p-6 shadow-sm">
+            {/* Worker & Queue Health */}
+            <section className="rounded-[28px] border border-surface-border bg-surface-card p-6 shadow-sm">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
+                <div className="flex flex-wrap items-center gap-3">
                   <h2 className="text-lg font-semibold">
-                    Founder Inbox ({founderMessages.length})
+                    Worker &amp; Queue Health
                   </h2>
-                  <p className="text-xs text-[#6f6f6d]">
-                    Direct messages sent from the landing page and studio modal.
-                  </p>
+                  {health && (
+                    <span
+                      className={`rounded-full px-2.5 py-0.5 font-mono-tech text-[10px] font-bold uppercase ${healthBadgeClass}`}
+                    >
+                      {health.status.replace("_", " ")}
+                    </span>
+                  )}
                 </div>
+                <button
+                  type="button"
+                  disabled={loadingHealth}
+                  onClick={() => void loadHealth()}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-surface-border bg-surface-raised px-3.5 py-1.5 text-xs font-medium text-text-main hover:border-text-main disabled:opacity-50"
+                >
+                  <Icon
+                    icon="solar:refresh-linear"
+                    className={`h-3.5 w-3.5 ${loadingHealth ? "animate-spin" : ""}`}
+                  />
+                  Refresh Health
+                </button>
               </div>
 
-              {founderMessages.length === 0 ? (
-                <p className="py-8 text-center text-xs text-[#6f6f6d]">
-                  No messages yet. Messages sent via &ldquo;Message founder&rdquo;
-                  will appear here.
+              {!health ? (
+                <p className="mt-3 text-xs text-text-muted">
+                  Checking Redis &amp; BullMQ queues...
                 </p>
               ) : (
-                <div className="mt-4 space-y-3">
-                  {founderMessages.map((m) => {
-                    const statusClass =
-                      m.status === "unread"
-                        ? "bg-[#f2503f]/15 text-[#f2503f]"
-                        : m.status === "replied"
-                          ? "bg-emerald-100 text-emerald-800"
-                          : m.status === "archived"
-                            ? "bg-black/5 text-[#6f6f6d]"
-                            : "bg-[#ececea] text-[#111111]";
-                    const replySubject = encodeURIComponent(
-                      m.subject
-                        ? `Re: ${m.subject}`
-                        : "Re: Your message to ClipStack",
-                    );
-                    return (
-                      <article
-                        key={m.id}
-                        className="rounded-2xl border border-black/10 bg-[#ececea]/40 p-4"
-                      >
-                        <div className="flex flex-wrap items-start justify-between gap-3">
-                          <div className="space-y-0.5">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span
-                                className={`rounded-full px-2.5 py-0.5 font-mono-tech text-[10px] font-bold uppercase ${statusClass}`}
-                              >
-                                {m.status}
-                              </span>
-                              <span className="text-sm font-semibold text-[#111111]">
-                                {m.sender_name}
-                              </span>
-                              <a
-                                href={`mailto:${m.sender_email}?subject=${replySubject}`}
-                                className="text-xs text-[#6f6f6d] underline underline-offset-2 hover:text-[#f2503f]"
-                              >
-                                {m.sender_email}
-                              </a>
-                            </div>
-                            {m.subject && (
-                              <p className="text-xs font-medium text-[#111111]">
-                                Subject: {m.subject}
-                              </p>
-                            )}
-                          </div>
-                          <div className="text-right text-[11px] text-[#6f6f6d]">
-                            <p>{new Date(m.created_at).toLocaleString()}</p>
-                            {m.source_page && (
-                              <p className="font-mono-tech text-[10px]">
-                                via {m.source_page}
-                              </p>
-                            )}
-                          </div>
-                        </div>
-
-                        <p className="mt-3 whitespace-pre-wrap text-sm leading-relaxed text-[#111111]">
-                          {m.message}
+                <div className="mt-4 space-y-4">
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <div className="rounded-2xl border border-surface-border bg-surface-raised/60 p-4">
+                      <p className="font-mono-tech text-[10px] uppercase tracking-wider text-text-muted">
+                        Redis
+                      </p>
+                      <p className="mt-1 text-sm font-semibold text-text-main">
+                        {health.redis.ok
+                          ? `Connected (${health.redis.latencyMs ?? 0}ms)`
+                          : "Offline"}
+                      </p>
+                      {health.redis.error && (
+                        <p className="mt-1 text-[11px] text-red-600 dark:text-red-300">
+                          {health.redis.error}
                         </p>
+                      )}
+                    </div>
 
-                        <div className="mt-3 flex flex-wrap items-center justify-end gap-1.5">
-                          <a
-                            href={`mailto:${m.sender_email}?subject=${replySubject}`}
-                            className="rounded-full bg-[#111111] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[#222222]"
+                    <div className="rounded-2xl border border-surface-border bg-surface-raised/60 p-4">
+                      <p className="font-mono-tech text-[10px] uppercase tracking-wider text-text-muted">
+                        Active Workers
+                      </p>
+                      <p className="mt-1 text-sm font-semibold text-text-main">
+                        {health.totalWorkers} connected
+                      </p>
+                      <p className="mt-1 text-[11px] text-text-muted">
+                        Checked {new Date(health.checkedAt).toLocaleTimeString()}
+                      </p>
+                    </div>
+
+                    <div className="rounded-2xl border border-surface-border bg-surface-raised/60 p-4">
+                      <p className="font-mono-tech text-[10px] uppercase tracking-wider text-text-muted">
+                        Recent Failed Jobs
+                      </p>
+                      <p className="mt-1 text-sm font-semibold text-text-main">
+                        {health.failedJobs.length} shown
+                      </p>
+                      <p className="mt-1 text-[11px] text-text-muted">
+                        Across fast &amp; render queues
+                      </p>
+                    </div>
+                  </div>
+
+                  {health.queues.length > 0 && (
+                    <div className="overflow-x-auto">
+                      <table className="w-full min-w-[600px] border-collapse text-left text-xs">
+                        <thead>
+                          <tr className="border-b border-surface-border font-mono-tech text-[10px] uppercase tracking-wider text-text-muted">
+                            <th className="py-2 pr-4">Queue</th>
+                            <th className="py-2 pr-4">Workers</th>
+                            <th className="py-2 pr-4">Waiting</th>
+                            <th className="py-2 pr-4">Active</th>
+                            <th className="py-2 pr-4">Delayed</th>
+                            <th className="py-2 pr-4">Failed</th>
+                            <th className="py-2 pr-4">Completed</th>
+                            <th className="py-2">State</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-surface-border">
+                          {health.queues.map((q) => (
+                            <tr key={q.name}>
+                              <td className="py-2.5 pr-4 font-mono font-semibold text-text-main">
+                                {q.name}
+                              </td>
+                              <td className="py-2.5 pr-4 font-mono-tech">
+                                {q.workerCount}
+                              </td>
+                              <td className="py-2.5 pr-4 font-mono-tech">
+                                {q.waiting}
+                              </td>
+                              <td className="py-2.5 pr-4 font-mono-tech">
+                                {q.active}
+                              </td>
+                              <td className="py-2.5 pr-4 font-mono-tech">
+                                {q.delayed}
+                              </td>
+                              <td
+                                className={`py-2.5 pr-4 font-mono-tech font-semibold ${
+                                  q.failed > 0
+                                    ? "text-red-600 dark:text-red-300"
+                                    : ""
+                                }`}
+                              >
+                                {q.failed}
+                              </td>
+                              <td className="py-2.5 pr-4 font-mono-tech text-text-muted">
+                                {q.completed}
+                              </td>
+                              <td className="py-2.5">
+                                {q.paused ? "Paused" : "Running"}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {health.failedJobs.length > 0 && (
+                    <div className="rounded-2xl border border-red-200/70 bg-red-50/40 p-4 dark:border-red-500/30 dark:bg-red-950/20">
+                      <p className="font-mono-tech text-[10px] font-bold uppercase tracking-wider text-red-700 dark:text-red-300">
+                        Failed Jobs ({health.failedJobs.length})
+                      </p>
+                      <div className="mt-2 space-y-2 text-xs">
+                        {health.failedJobs.map((job) => (
+                          <div
+                            key={`${job.queue}-${job.id}`}
+                            className="rounded-xl border border-surface-border bg-surface-card p-3"
                           >
-                            Reply via Email
-                          </a>
-                          {m.status === "unread" && (
-                            <button
-                              type="button"
-                              disabled={busyId === m.id}
-                              onClick={() =>
-                                void handleUpdateMessageStatus(m.id, "read")
-                              }
-                              className="rounded-full border border-black/15 bg-white px-3 py-1 text-[11px] font-medium text-[#111111] hover:border-[#f2503f]/40 disabled:opacity-50"
-                            >
-                              Mark Read
-                            </button>
-                          )}
-                          {m.status !== "replied" && (
-                            <button
-                              type="button"
-                              disabled={busyId === m.id}
-                              onClick={() =>
-                                void handleUpdateMessageStatus(m.id, "replied")
-                              }
-                              className="rounded-full border border-emerald-300 bg-white px-3 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-50 disabled:opacity-50"
-                            >
-                              Mark Replied
-                            </button>
-                          )}
-                          {m.status !== "archived" && (
-                            <button
-                              type="button"
-                              disabled={busyId === m.id}
-                              onClick={() =>
-                                void handleUpdateMessageStatus(m.id, "archived")
-                              }
-                              className="rounded-full border border-black/15 bg-white px-3 py-1 text-[11px] font-medium text-[#6f6f6d] hover:text-[#111111] disabled:opacity-50"
-                            >
-                              Archive
-                            </button>
-                          )}
-                        </div>
-                      </article>
-                    );
-                  })}
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="rounded-full bg-red-500/15 px-2 py-0.5 font-mono-tech text-[10px] font-bold text-red-700 dark:text-red-300">
+                                  {job.queue}
+                                </span>
+                                <span className="font-semibold text-text-main">
+                                  {job.name}
+                                </span>
+                                {job.projectId && (
+                                  <span className="font-mono text-[10px] text-text-muted">
+                                    project: {job.projectId}
+                                  </span>
+                                )}
+                                <span className="text-[10px] text-text-muted">
+                                  attempts: {job.attemptsMade}
+                                </span>
+                              </div>
+                              {job.finishedOn && (
+                                <span className="text-[10px] text-text-muted">
+                                  {new Date(job.finishedOn).toLocaleString()}
+                                </span>
+                              )}
+                            </div>
+                            <p className="mt-1 break-words text-[11px] text-red-700 dark:text-red-300">
+                              {job.failedReason}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </section>
 
+            {/* Stuck / Failed Projects Attention Strip */}
+            {stuckOrFailedProjects.length > 0 && (
+              <section className="rounded-[28px] border border-amber-500/35 bg-amber-50/70 p-6 shadow-sm dark:bg-amber-950/25">
+                <h2 className="text-lg font-semibold text-amber-950 dark:text-amber-100">
+                  Attention Needed: {stuckOrFailedProjects.length} Stuck or Failed
+                  Project(s)
+                </h2>
+                <p className="mt-0.5 text-xs text-amber-900/80 dark:text-amber-200/80">
+                  Safe Retry clears stale hung jobs and preserves existing
+                  credit charges so users are never charged twice.
+                </p>
+                <div className="mt-3 space-y-2.5">
+                  {stuckOrFailedProjects.map((p) => (
+                    <div
+                      key={p.id}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-surface-border bg-surface-card p-4 text-xs"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className={`rounded-full px-2 py-0.5 font-mono-tech text-[10px] font-bold uppercase ${
+                              p.is_stuck
+                                ? "bg-amber-500/20 text-amber-900 dark:text-amber-200"
+                                : "bg-red-500/15 text-red-700 dark:text-red-300"
+                            }`}
+                          >
+                            {p.is_stuck
+                              ? `STUCK (${p.stuck_minutes ?? 0}m)`
+                              : "FAILED"}
+                          </span>
+                          <span className="truncate font-semibold text-text-main">
+                            {p.title}
+                          </span>
+                          <span className="text-text-muted">{p.owner_email}</span>
+                          {p.analysis_charged_at && (
+                            <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-800 dark:text-emerald-300">
+                              Charged {p.analysis_credits_charged ?? 0} cr (won&apos;t
+                              re-charge)
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-1 break-words text-[11px] text-red-700 dark:text-red-300">
+                          {p.error_message ||
+                            `Remained in "${p.status}" stage for ${p.stuck_minutes ?? 0} minutes.`}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={busyId === `retry-${p.id}` || !p.has_source_video}
+                        onClick={() => void handleRetryProject(p)}
+                        className="rounded-full bg-[#111111] px-4 py-1.5 text-[11px] font-semibold text-white hover:bg-[#222222] disabled:opacity-50 dark:bg-white dark:text-[#111111]"
+                      >
+                        {busyId === `retry-${p.id}`
+                          ? "Retrying..."
+                          : "Safe Retry"}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+
             {/* Users Table */}
-            <section className="rounded-[28px] bg-white p-6 shadow-sm">
+            <section className="rounded-[28px] border border-surface-border bg-surface-card p-6 shadow-sm">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h2 className="text-lg font-semibold">
@@ -658,9 +1031,9 @@ export default function AdminReportsPage() {
                       : ""}
                     )
                   </h2>
-                  <p className="text-xs text-[#6f6f6d]">
-                    All registered accounts, plan tiers, usage, and moderation
-                    status.
+                  <p className="text-xs text-text-muted">
+                    Personal and team credits used this month across all
+                    accounts.
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -669,14 +1042,14 @@ export default function AdminReportsPage() {
                     value={userSearch}
                     onChange={(e) => setUserSearch(e.target.value)}
                     placeholder="Filter by email..."
-                    className="rounded-xl border border-black/10 bg-[#ececea]/60 px-3 py-1.5 text-xs focus:border-[#f2503f] focus:bg-white focus:outline-none"
+                    className="rounded-xl border border-surface-border bg-surface-raised px-3 py-1.5 text-xs text-text-main focus:border-[#f2503f] focus:bg-surface-card focus:outline-none"
                   />
                   <select
                     value={planFilter}
                     onChange={(e) =>
                       setPlanFilter(e.target.value as "all" | PlanTier)
                     }
-                    className="rounded-xl border border-black/10 bg-[#ececea]/60 px-3 py-1.5 text-xs focus:border-[#f2503f] focus:bg-white focus:outline-none"
+                    className="rounded-xl border border-surface-border bg-surface-raised px-3 py-1.5 text-xs text-text-main focus:border-[#f2503f] focus:bg-surface-card focus:outline-none"
                   >
                     <option value="all">All Plans</option>
                     <option value="free">Free</option>
@@ -687,41 +1060,56 @@ export default function AdminReportsPage() {
               </div>
 
               <div className="mt-4 overflow-x-auto">
-                <table className="w-full min-w-[820px] border-collapse text-left text-xs">
+                <table className="w-full min-w-[940px] border-collapse text-left text-xs">
                   <thead>
-                    <tr className="border-b border-black/10 font-mono-tech text-[10px] uppercase tracking-wider text-[#6f6f6d]">
+                    <tr className="border-b border-surface-border font-mono-tech text-[10px] uppercase tracking-wider text-text-muted">
                       <th className="py-2.5 pr-4">Email</th>
                       <th className="py-2.5 pr-4">Plan</th>
                       <th className="py-2.5 pr-4">Billing</th>
                       <th className="py-2.5 pr-4">Projects</th>
-                      <th className="py-2.5 pr-4">Credits (Mo)</th>
+                      <th className="py-2.5 pr-4">Personal credits used</th>
+                      <th className="py-2.5 pr-4">Team credits used</th>
                       <th className="py-2.5 pr-4">Strikes</th>
                       <th className="py-2.5 pr-4">Status</th>
                       <th className="py-2.5 pr-4">Joined</th>
                       <th className="py-2.5 text-right">Action</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-black/10">
+                  <tbody className="divide-y divide-surface-border">
                     {loading ? (
                       <tr>
-                        <td colSpan={9} className="py-6 text-center text-[#6f6f6d]">
+                        <td
+                          colSpan={10}
+                          className="py-6 text-center text-text-muted"
+                        >
                           Loading users...
                         </td>
                       </tr>
                     ) : filteredUsers.length === 0 ? (
                       <tr>
-                        <td colSpan={9} className="py-6 text-center text-[#6f6f6d]">
+                        <td
+                          colSpan={10}
+                          className="py-6 text-center text-text-muted"
+                        >
                           No users match the current filter.
                         </td>
                       </tr>
                     ) : (
                       filteredUsers.map((u) => (
-                        <tr key={u.id} className="hover:bg-[#ececea]/40">
-                          <td className="py-3 pr-4 font-medium text-[#111111]">
+                        <tr
+                          key={u.id}
+                          className="hover:bg-surface-raised/60"
+                        >
+                          <td className="py-3 pr-4 font-medium text-text-main">
                             <span>{u.email}</span>
                             {u.is_admin && (
                               <span className="ml-2 rounded-full bg-[#f2503f] px-2 py-0.5 text-[9px] font-bold uppercase text-white">
                                 Admin
+                              </span>
+                            )}
+                            {u.is_manual_grant && !u.is_admin && (
+                              <span className="ml-2 rounded-full bg-indigo-500/15 px-2 py-0.5 text-[9px] font-bold uppercase text-indigo-700 dark:text-indigo-200">
+                                Manual
                               </span>
                             )}
                           </td>
@@ -732,14 +1120,18 @@ export default function AdminReportsPage() {
                               {u.effective_plan_tier}
                             </span>
                           </td>
-                          <td className="py-3 pr-4 text-[#6f6f6d]">
-                            {u.subscription_status}
+                          <td className="py-3 pr-4 text-text-muted">
+                            {u.is_admin ? "admin access" : u.subscription_status}
                           </td>
                           <td className="py-3 pr-4 font-mono-tech">
                             {u.project_count}
                           </td>
                           <td className="py-3 pr-4 font-mono-tech">
-                            {u.credits_used_this_month}
+                            {u.personal_credits_used_this_month ??
+                              u.credits_used_this_month}
+                          </td>
+                          <td className="py-3 pr-4 font-mono-tech">
+                            {u.team_credits_used_this_month ?? 0}
                           </td>
                           <td className="py-3 pr-4 font-mono-tech">
                             {u.valid_infringement_count}
@@ -750,21 +1142,21 @@ export default function AdminReportsPage() {
                                 Suspended
                               </span>
                             ) : u.repeat_infringer_flagged_at ? (
-                              <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold uppercase text-amber-900">
+                              <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold uppercase text-amber-900 dark:bg-amber-900/50 dark:text-amber-200">
                                 Flagged
                               </span>
                             ) : (
-                              <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold uppercase text-emerald-800">
+                              <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold uppercase text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-200">
                                 Active
                               </span>
                             )}
                           </td>
-                          <td className="py-3 pr-4 text-[#6f6f6d]">
+                          <td className="py-3 pr-4 text-text-muted">
                             {new Date(u.created_at).toLocaleDateString()}
                           </td>
                           <td className="py-3 text-right">
                             {u.is_admin ? (
-                              <span className="text-[11px] text-[#9a9a98]">
+                              <span className="text-[11px] text-text-muted">
                                 Protected
                               </span>
                             ) : (
@@ -779,8 +1171,8 @@ export default function AdminReportsPage() {
                                 }
                                 className={`rounded-full px-3 py-1 text-[11px] font-medium ${
                                   u.suspended_at
-                                    ? "border border-black/15 bg-white text-[#111111]"
-                                    : "border border-red-200 bg-red-50 text-red-700 hover:bg-red-100"
+                                    ? "border border-surface-border bg-surface-card text-text-main"
+                                    : "border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 dark:border-red-500/40 dark:bg-red-950/40 dark:text-red-200"
                                 }`}
                               >
                                 {u.suspended_at ? "Unsuspend" : "Suspend"}
@@ -795,23 +1187,80 @@ export default function AdminReportsPage() {
               </div>
             </section>
 
-            {/* Projects Table + Immediate Removal Form */}
-            <section className="rounded-[28px] bg-white p-6 shadow-sm">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-lg font-semibold">
-                    Projects ({recentProjects.length})
-                  </h2>
-                  <p className="text-xs text-[#6f6f6d]">
-                    Inspect recent projects or remove a project and its S3/R2
-                    source, proxy, audio, and clip files immediately.
-                  </p>
-                </div>
+            {/* Team Usage Table */}
+            <section className="rounded-[28px] border border-surface-border bg-surface-card p-6 shadow-sm">
+              <h2 className="text-lg font-semibold">
+                Team Usage ({teams.length})
+              </h2>
+              <p className="text-xs text-text-muted">
+                Shared monthly credit consumption by workspace.
+              </p>
+              <div className="mt-4 overflow-x-auto">
+                <table className="w-full min-w-[640px] border-collapse text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-surface-border font-mono-tech text-[10px] uppercase tracking-wider text-text-muted">
+                      <th className="py-2.5 pr-4">Team</th>
+                      <th className="py-2.5 pr-4">Owner</th>
+                      <th className="py-2.5 pr-4">Plan</th>
+                      <th className="py-2.5 pr-4">Members</th>
+                      <th className="py-2.5">Credits Used / Pool (mo)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-surface-border">
+                    {teams.length === 0 ? (
+                      <tr>
+                        <td
+                          colSpan={5}
+                          className="py-6 text-center text-text-muted"
+                        >
+                          No teams created yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      teams.map((t) => (
+                        <tr key={t.id}>
+                          <td className="py-3 pr-4 font-semibold text-text-main">
+                            {t.name}
+                          </td>
+                          <td className="py-3 pr-4 text-text-muted">
+                            {t.owner_email}
+                          </td>
+                          <td className="py-3 pr-4">
+                            <span
+                              className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase ${PLAN_BADGE[t.effective_plan_tier]}`}
+                            >
+                              {t.effective_plan_tier}
+                            </span>
+                          </td>
+                          <td className="py-3 pr-4 font-mono-tech">
+                            {t.member_count}
+                          </td>
+                          <td className="py-3 font-mono-tech">
+                            {t.credits_used_this_month} / {t.credit_pool_total}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            {/* Projects Table + Manual Removal Form */}
+            <section className="rounded-[28px] border border-surface-border bg-surface-card p-6 shadow-sm">
+              <div>
+                <h2 className="text-lg font-semibold">
+                  Projects ({recentProjects.length})
+                </h2>
+                <p className="text-xs text-text-muted">
+                  Stuck and failed projects float to the top. Every removal asks
+                  for confirmation and writes an audit log entry.
+                </p>
               </div>
 
               <form
-                onSubmit={handleManualRemove}
-                className="mt-4 grid gap-3 rounded-2xl border border-black/10 bg-[#ececea]/45 p-4 sm:grid-cols-12"
+                onSubmit={handleManualRemoveSubmit}
+                className="mt-4 grid gap-3 rounded-2xl border border-surface-border bg-surface-raised/60 p-4 sm:grid-cols-12"
               >
                 <input
                   type="text"
@@ -819,16 +1268,25 @@ export default function AdminReportsPage() {
                   value={manualProjectId}
                   onChange={(e) => setManualProjectId(e.target.value)}
                   placeholder="Project UUID (click Prefill below or paste)"
-                  className="rounded-xl border border-black/10 bg-white px-3.5 py-2 text-xs sm:col-span-4"
+                  className="rounded-xl border border-surface-border bg-surface-card px-3.5 py-2 text-xs text-text-main sm:col-span-4"
                 />
                 <input
                   type="text"
+                  required={manualCountInfringement}
                   value={manualReason}
                   onChange={(e) => setManualReason(e.target.value)}
-                  placeholder="Reason / notice reference (optional)"
-                  className="rounded-xl border border-black/10 bg-white px-3.5 py-2 text-xs sm:col-span-4"
+                  placeholder={
+                    manualCountInfringement
+                      ? "Reason required when counting a strike *"
+                      : "Reason / notice reference (optional)"
+                  }
+                  className={`rounded-xl border bg-surface-card px-3.5 py-2 text-xs text-text-main sm:col-span-4 ${
+                    manualCountInfringement && manualReason.trim().length < 3
+                      ? "border-red-400"
+                      : "border-surface-border"
+                  }`}
                 />
-                <label className="flex items-center gap-2 text-xs text-[#6f6f6d] sm:col-span-2">
+                <label className="flex items-center gap-2 text-xs text-text-muted sm:col-span-2">
                   <input
                     type="checkbox"
                     checked={manualCountInfringement}
@@ -849,49 +1307,55 @@ export default function AdminReportsPage() {
               </form>
 
               <div className="mt-4 overflow-x-auto">
-                <table className="w-full min-w-[820px] border-collapse text-left text-xs">
+                <table className="w-full min-w-[920px] border-collapse text-left text-xs">
                   <thead>
-                    <tr className="border-b border-black/10 font-mono-tech text-[10px] uppercase tracking-wider text-[#6f6f6d]">
+                    <tr className="border-b border-surface-border font-mono-tech text-[10px] uppercase tracking-wider text-text-muted">
                       <th className="py-2.5 pr-4">Project</th>
                       <th className="py-2.5 pr-4">Owner</th>
                       <th className="py-2.5 pr-4">Source</th>
                       <th className="py-2.5 pr-4">Duration</th>
                       <th className="py-2.5 pr-4">Clips</th>
-                      <th className="py-2.5 pr-4">Status</th>
+                      <th className="py-2.5 pr-4">Status / Error</th>
                       <th className="py-2.5 pr-4">Created</th>
                       <th className="py-2.5 text-right">Actions</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-black/10">
+                  <tbody className="divide-y divide-surface-border">
                     {recentProjects.length === 0 ? (
                       <tr>
-                        <td colSpan={8} className="py-6 text-center text-[#6f6f6d]">
+                        <td
+                          colSpan={8}
+                          className="py-6 text-center text-text-muted"
+                        >
                           No projects found.
                         </td>
                       </tr>
                     ) : (
                       recentProjects.map((p) => (
-                        <tr key={p.id} className="hover:bg-[#ececea]/40">
+                        <tr
+                          key={p.id}
+                          className="hover:bg-surface-raised/60"
+                        >
                           <td className="py-3 pr-4">
-                            <p className="max-w-[260px] truncate font-semibold text-[#111111]">
+                            <p className="max-w-[240px] truncate font-semibold text-text-main">
                               {p.title}
                             </p>
-                            <p className="font-mono text-[10px] text-[#9a9a98]">
+                            <p className="font-mono text-[10px] text-text-muted">
                               {p.id}
                             </p>
                           </td>
                           <td className="py-3 pr-4">
-                            <p className="text-[#111111]">{p.owner_email}</p>
+                            <p className="text-text-main">{p.owner_email}</p>
                             <span
                               className={`mt-0.5 inline-block rounded-full px-2 py-0.5 text-[9px] font-bold uppercase ${PLAN_BADGE[p.owner_effective_plan]}`}
                             >
                               {p.owner_effective_plan}
                             </span>
                           </td>
-                          <td className="py-3 pr-4 text-[#6f6f6d]">
+                          <td className="py-3 pr-4 text-text-muted">
                             {p.source_type || "upload"}
                           </td>
-                          <td className="py-3 pr-4 font-mono-tech text-[#6f6f6d]">
+                          <td className="py-3 pr-4 font-mono-tech text-text-muted">
                             {p.duration_sec !== null
                               ? formatTimecode(p.duration_sec)
                               : "—"}
@@ -899,20 +1363,50 @@ export default function AdminReportsPage() {
                           <td className="py-3 pr-4 font-mono-tech">
                             {p.clip_count}
                           </td>
-                          <td className="py-3 pr-4">
-                            <span className="rounded-full bg-[#ececea] px-2.5 py-0.5 text-[10px] font-medium text-[#111111]">
-                              {p.status}
-                            </span>
+                          <td className="max-w-[240px] py-3 pr-4">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={`rounded-full px-2.5 py-0.5 text-[10px] font-medium ${
+                                  p.is_stuck
+                                    ? "bg-amber-500/20 text-amber-900 dark:text-amber-200"
+                                    : p.status === "failed"
+                                      ? "bg-red-500/15 text-red-700 dark:text-red-300"
+                                      : "bg-surface-raised text-text-main"
+                                }`}
+                              >
+                                {p.is_stuck
+                                  ? `${p.status} · STUCK ${p.stuck_minutes ?? 0}m`
+                                  : p.status}
+                              </span>
+                            </div>
+                            {p.error_message && (
+                              <p className="mt-1 break-words text-[10px] text-red-600 dark:text-red-300">
+                                {p.error_message}
+                              </p>
+                            )}
                           </td>
-                          <td className="py-3 pr-4 text-[#6f6f6d]">
+                          <td className="py-3 pr-4 text-text-muted">
                             {new Date(p.created_at).toLocaleDateString()}
                           </td>
                           <td className="py-3 text-right">
-                            <div className="inline-flex items-center gap-1.5">
+                            <div className="inline-flex flex-wrap justify-end gap-1.5">
+                              {(p.is_stuck || p.status === "failed") && (
+                                <button
+                                  type="button"
+                                  disabled={
+                                    busyId === `retry-${p.id}` ||
+                                    !p.has_source_video
+                                  }
+                                  onClick={() => void handleRetryProject(p)}
+                                  className="rounded-full bg-[#111111] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#222222] disabled:opacity-50 dark:bg-white dark:text-[#111111]"
+                                >
+                                  Retry
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => setManualProjectId(p.id)}
-                                className="rounded-full border border-black/15 bg-white px-2.5 py-1 text-[11px] font-medium text-[#111111] hover:border-[#f2503f]"
+                                className="rounded-full border border-surface-border bg-surface-card px-2.5 py-1 text-[11px] font-medium text-text-main hover:border-[#f2503f]"
                               >
                                 Prefill
                               </button>
@@ -920,12 +1414,19 @@ export default function AdminReportsPage() {
                                 type="button"
                                 disabled={busyId === p.id}
                                 onClick={() =>
-                                  void removeProjectNow(p.id, {
-                                    reason: "Removed by admin",
-                                    markValidInfringement: false,
+                                  openRemovalModal({
+                                    projectId: p.id,
+                                    title: p.title,
+                                    ownerEmail: p.owner_email,
+                                    clipCount: p.clip_count,
+                                    hasSource: p.has_source_video,
+                                    hasProxy: p.has_proxy_video,
+                                    hasAudio: p.has_audio_track,
+                                    defaultReason: "Removed by admin",
+                                    defaultCountStrike: false,
                                   })
                                 }
-                                className="rounded-full border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-medium text-red-700 hover:bg-red-100 disabled:opacity-50"
+                                className="rounded-full border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-medium text-red-700 hover:bg-red-100 disabled:opacity-50 dark:border-red-500/40 dark:bg-red-950/40 dark:text-red-200"
                               >
                                 Remove
                               </button>
@@ -939,15 +1440,130 @@ export default function AdminReportsPage() {
               </div>
             </section>
 
+            {/* Founder Inbox */}
+            <section className="rounded-[28px] border border-surface-border bg-surface-card p-6 shadow-sm">
+              <div>
+                <h2 className="text-lg font-semibold">
+                  Founder Inbox ({founderMessages.length})
+                </h2>
+                <p className="text-xs text-text-muted">
+                  Direct messages sent from the landing page and studio modal.
+                </p>
+              </div>
+              {founderMessages.length === 0 ? (
+                <p className="py-8 text-center text-xs text-text-muted">
+                  No messages yet.
+                </p>
+              ) : (
+                <div className="mt-4 space-y-3">
+                  {founderMessages.map((m) => {
+                    const statusClass =
+                      m.status === "unread"
+                        ? "bg-[#f2503f]/15 text-[#f2503f]"
+                        : m.status === "replied"
+                          ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-200"
+                          : "bg-surface-raised text-text-muted";
+                    const replySubject = encodeURIComponent(
+                      m.subject
+                        ? `Re: ${m.subject}`
+                        : "Re: Your message to ClipStack",
+                    );
+                    return (
+                      <article
+                        key={m.id}
+                        className="rounded-2xl border border-surface-border bg-surface-raised/60 p-4"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div className="space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className={`rounded-full px-2.5 py-0.5 font-mono-tech text-[10px] font-bold uppercase ${statusClass}`}
+                              >
+                                {m.status}
+                              </span>
+                              <span className="text-sm font-semibold text-text-main">
+                                {m.sender_name}
+                              </span>
+                              <a
+                                href={`mailto:${m.sender_email}?subject=${replySubject}`}
+                                className="text-xs text-text-muted underline underline-offset-2 hover:text-[#f2503f]"
+                              >
+                                {m.sender_email}
+                              </a>
+                            </div>
+                            {m.subject && (
+                              <p className="text-xs font-medium text-text-main">
+                                Subject: {m.subject}
+                              </p>
+                            )}
+                          </div>
+                          <div className="text-right text-[11px] text-text-muted">
+                            <p>{new Date(m.created_at).toLocaleString()}</p>
+                          </div>
+                        </div>
+                        <p className="mt-3 whitespace-pre-wrap text-sm leading-relaxed text-text-main">
+                          {m.message}
+                        </p>
+                        <div className="mt-3 flex flex-wrap items-center justify-end gap-1.5">
+                          <a
+                            href={`mailto:${m.sender_email}?subject=${replySubject}`}
+                            className="rounded-full bg-[#111111] px-3 py-1 text-[11px] font-semibold text-white dark:bg-white dark:text-[#111111]"
+                          >
+                            Reply via Email
+                          </a>
+                          {m.status === "unread" && (
+                            <button
+                              type="button"
+                              disabled={busyId === m.id}
+                              onClick={() =>
+                                void handleUpdateMessageStatus(m.id, "read")
+                              }
+                              className="rounded-full border border-surface-border bg-surface-card px-3 py-1 text-[11px] font-medium text-text-main"
+                            >
+                              Mark Read
+                            </button>
+                          )}
+                          {m.status !== "replied" && (
+                            <button
+                              type="button"
+                              disabled={busyId === m.id}
+                              onClick={() =>
+                                void handleUpdateMessageStatus(m.id, "replied")
+                              }
+                              className="rounded-full border border-emerald-300 bg-surface-card px-3 py-1 text-[11px] font-medium text-emerald-700 dark:border-emerald-500/40 dark:text-emerald-300"
+                            >
+                              Mark Replied
+                            </button>
+                          )}
+                          {m.status !== "archived" && (
+                            <button
+                              type="button"
+                              disabled={busyId === m.id}
+                              onClick={() =>
+                                void handleUpdateMessageStatus(m.id, "archived")
+                              }
+                              className="rounded-full border border-surface-border bg-surface-card px-3 py-1 text-[11px] font-medium text-text-muted"
+                            >
+                              Archive
+                            </button>
+                          )}
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
             {/* Content Reports Table */}
-            <section className="rounded-[28px] bg-white p-6 shadow-sm">
+            <section className="rounded-[28px] border border-surface-border bg-surface-card p-6 shadow-sm">
               <h2 className="text-lg font-semibold">
                 Content Reports ({reports.length})
               </h2>
               <div className="mt-4 overflow-x-auto">
                 <table className="w-full min-w-[820px] border-collapse text-left text-xs">
                   <thead>
-                    <tr className="border-b border-black/10 font-mono-tech text-[10px] uppercase tracking-wider text-[#6f6f6d]">
+                    <tr className="border-b border-surface-border font-mono-tech text-[10px] uppercase tracking-wider text-text-muted">
                       <th className="py-2.5 pr-4">Status</th>
                       <th className="py-2.5 pr-4">Reporter</th>
                       <th className="py-2.5 pr-4">Reference / Project</th>
@@ -956,53 +1572,59 @@ export default function AdminReportsPage() {
                       <th className="py-2.5 text-right">Actions</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-black/10">
+                  <tbody className="divide-y divide-surface-border">
                     {reports.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="py-6 text-center text-[#6f6f6d]">
+                        <td
+                          colSpan={6}
+                          className="py-6 text-center text-text-muted"
+                        >
                           No rights reports submitted yet.
                         </td>
                       </tr>
                     ) : (
                       reports.map((r) => (
-                        <tr key={r.id} className="hover:bg-[#ececea]/40">
+                        <tr
+                          key={r.id}
+                          className="hover:bg-surface-raised/60"
+                        >
                           <td className="py-3 pr-4">
                             <span
                               className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase ${
                                 r.status === "open"
                                   ? "bg-[#f2503f] text-white"
                                   : r.status === "valid_removed"
-                                    ? "bg-red-100 text-red-800"
-                                    : "bg-black/10 text-[#6f6f6d]"
+                                    ? "bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-200"
+                                    : "bg-surface-raised text-text-muted"
                               }`}
                             >
                               {r.status}
                             </span>
                           </td>
                           <td className="py-3 pr-4">
-                            <p className="font-medium text-[#111111]">
+                            <p className="font-medium text-text-main">
                               {r.reporter_name}
                             </p>
-                            <p className="text-[11px] text-[#6f6f6d]">
+                            <p className="text-[11px] text-text-muted">
                               {r.reporter_email}
                             </p>
                           </td>
                           <td className="py-3 pr-4">
-                            <p className="max-w-[220px] truncate font-mono text-[11px] text-[#111111]">
+                            <p className="max-w-[220px] truncate font-mono text-[11px] text-text-main">
                               {r.content_reference}
                             </p>
                             {(r.project_title || r.reported_user_email) && (
-                              <p className="text-[11px] text-[#6f6f6d]">
+                              <p className="text-[11px] text-text-muted">
                                 {r.project_title || "Matched"}
                                 {r.reported_user_email &&
                                   ` • ${r.reported_user_email}`}
                               </p>
                             )}
                           </td>
-                          <td className="py-3 pr-4 max-w-[280px] text-[#111111]">
+                          <td className="max-w-[280px] py-3 pr-4 text-text-main">
                             {r.rights_claim}
                           </td>
-                          <td className="py-3 pr-4 text-[#6f6f6d]">
+                          <td className="py-3 pr-4 text-text-muted">
                             {new Date(r.created_at).toLocaleDateString()}
                           </td>
                           <td className="py-3 text-right">
@@ -1012,10 +1634,14 @@ export default function AdminReportsPage() {
                                   type="button"
                                   disabled={busyId === r.id}
                                   onClick={() =>
-                                    void removeProjectNow(r.project_id!, {
+                                    openRemovalModal({
+                                      projectId: r.project_id!,
+                                      title: r.project_title || r.project_id!,
+                                      ownerEmail: r.reported_user_email,
+                                      clipCount: r.project_clip_count,
                                       reportId: r.id,
-                                      reason: "Removed via rights report",
-                                      markValidInfringement: true,
+                                      defaultReason: "",
+                                      defaultCountStrike: false,
                                     })
                                   }
                                   className="rounded-full bg-red-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-red-700 disabled:opacity-50"
@@ -1028,13 +1654,12 @@ export default function AdminReportsPage() {
                                   <button
                                     type="button"
                                     disabled={busyId === r.id}
-                                    onClick={() =>
-                                      void handleUpdateReportStatus(
-                                        r.id,
-                                        "valid_removed",
-                                      )
-                                    }
-                                    className="rounded-full border border-red-300 bg-white px-2.5 py-1 text-[11px] font-medium text-red-700 hover:bg-red-50"
+                                    onClick={() => {
+                                      setPendingStrikeReport(r);
+                                      setStrikeReason("");
+                                      setStrikeError(null);
+                                    }}
+                                    className="rounded-full border border-red-300 bg-surface-card px-2.5 py-1 text-[11px] font-medium text-red-700 dark:border-red-500/40 dark:text-red-300"
                                   >
                                     Strike
                                   </button>
@@ -1042,12 +1667,9 @@ export default function AdminReportsPage() {
                                     type="button"
                                     disabled={busyId === r.id}
                                     onClick={() =>
-                                      void handleUpdateReportStatus(
-                                        r.id,
-                                        "dismissed",
-                                      )
+                                      void handleDismissReport(r.id)
                                     }
-                                    className="rounded-full border border-black/15 bg-white px-2.5 py-1 text-[11px] font-medium text-[#6f6f6d] hover:text-[#111111]"
+                                    className="rounded-full border border-surface-border bg-surface-card px-2.5 py-1 text-[11px] font-medium text-text-muted"
                                   >
                                     Dismiss
                                   </button>
@@ -1063,8 +1685,8 @@ export default function AdminReportsPage() {
               </div>
             </section>
 
-            {/* Repeat-Infringer Policy Table */}
-            <section className="rounded-[28px] bg-white p-6 shadow-sm">
+            {/* Repeat-Infringer Policy Queue */}
+            <section className="rounded-[28px] border border-surface-border bg-surface-card p-6 shadow-sm">
               <h2 className="text-lg font-semibold">
                 Repeat-Infringer Policy Queue (Threshold: {threshold} valid
                 reports)
@@ -1072,7 +1694,7 @@ export default function AdminReportsPage() {
               <div className="mt-4 overflow-x-auto">
                 <table className="w-full min-w-[680px] border-collapse text-left text-xs">
                   <thead>
-                    <tr className="border-b border-black/10 font-mono-tech text-[10px] uppercase tracking-wider text-[#6f6f6d]">
+                    <tr className="border-b border-surface-border font-mono-tech text-[10px] uppercase tracking-wider text-text-muted">
                       <th className="py-2.5 pr-4">Email</th>
                       <th className="py-2.5 pr-4">Plan</th>
                       <th className="py-2.5 pr-4">Valid Strikes</th>
@@ -1081,26 +1703,29 @@ export default function AdminReportsPage() {
                       <th className="py-2.5 text-right">Action</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-black/10">
+                  <tbody className="divide-y divide-surface-border">
                     {flaggedUsers.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="py-6 text-center text-[#6f6f6d]">
+                        <td
+                          colSpan={6}
+                          className="py-6 text-center text-text-muted"
+                        >
                           No accounts have valid infringement strikes.
                         </td>
                       </tr>
                     ) : (
                       flaggedUsers.map((u) => (
-                        <tr key={u.id} className="hover:bg-[#ececea]/40">
-                          <td className="py-3 pr-4 font-semibold text-[#111111]">
+                        <tr key={u.id}>
+                          <td className="py-3 pr-4 font-semibold text-text-main">
                             {u.email}
                           </td>
-                          <td className="py-3 pr-4 uppercase text-[#6f6f6d]">
+                          <td className="py-3 pr-4 uppercase text-text-muted">
                             {u.plan_tier}
                           </td>
                           <td className="py-3 pr-4 font-mono-tech font-bold">
                             {u.valid_infringement_count}
                           </td>
-                          <td className="py-3 pr-4 text-[#6f6f6d]">
+                          <td className="py-3 pr-4 text-text-muted">
                             {u.repeat_infringer_flagged_at
                               ? new Date(
                                   u.repeat_infringer_flagged_at,
@@ -1113,11 +1738,11 @@ export default function AdminReportsPage() {
                                 Suspended
                               </span>
                             ) : u.repeat_infringer_flagged_at ? (
-                              <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-[10px] font-bold uppercase text-amber-900">
+                              <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-[10px] font-bold uppercase text-amber-900 dark:bg-amber-900/40 dark:text-amber-200">
                                 Repeat Infringer
                               </span>
                             ) : (
-                              <span className="rounded-full bg-black/10 px-2.5 py-0.5 text-[10px] font-bold uppercase text-[#111111]">
+                              <span className="rounded-full bg-surface-raised px-2.5 py-0.5 text-[10px] font-bold uppercase text-text-main">
                                 Warned
                               </span>
                             )}
@@ -1132,11 +1757,7 @@ export default function AdminReportsPage() {
                                   u.suspended_at ? "unsuspend" : "suspend",
                                 )
                               }
-                              className={`rounded-full px-3.5 py-1 text-[11px] font-semibold ${
-                                u.suspended_at
-                                  ? "border border-black/15 bg-white text-[#111111]"
-                                  : "bg-[#111111] text-white hover:bg-red-700"
-                              }`}
+                              className="rounded-full bg-[#111111] px-3.5 py-1 text-[11px] font-semibold text-white dark:bg-white dark:text-[#111111]"
                             >
                               {u.suspended_at ? "Unsuspend" : "Suspend"}
                             </button>
@@ -1148,9 +1769,277 @@ export default function AdminReportsPage() {
                 </table>
               </div>
             </section>
+
+            {/* Admin Audit Log */}
+            <section className="rounded-[28px] border border-surface-border bg-surface-card p-6 shadow-sm">
+              <h2 className="text-lg font-semibold">
+                Admin Audit Log ({auditLogs.length})
+              </h2>
+              <p className="text-xs text-text-muted">
+                Record of deletions, auto-cleanups, safe retries, strikes, and
+                account suspensions.
+              </p>
+              <div className="mt-4 overflow-x-auto">
+                <table className="w-full min-w-[720px] border-collapse text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-surface-border font-mono-tech text-[10px] uppercase tracking-wider text-text-muted">
+                      <th className="py-2 pr-4">When</th>
+                      <th className="py-2 pr-4">Action</th>
+                      <th className="py-2 pr-4">Admin</th>
+                      <th className="py-2 pr-4">Target</th>
+                      <th className="py-2">Reason / Details</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-surface-border">
+                    {auditLogs.length === 0 ? (
+                      <tr>
+                        <td
+                          colSpan={5}
+                          className="py-6 text-center text-text-muted"
+                        >
+                          No admin actions recorded yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      auditLogs.map((log) => (
+                        <tr key={log.id}>
+                          <td className="py-2.5 pr-4 whitespace-nowrap text-text-muted">
+                            {new Date(log.created_at).toLocaleString()}
+                          </td>
+                          <td className="py-2.5 pr-4">
+                            <span className="rounded-full bg-surface-raised px-2 py-0.5 font-mono-tech text-[10px] font-bold uppercase text-text-main">
+                              {log.action}
+                            </span>
+                          </td>
+                          <td className="py-2.5 pr-4 text-text-muted">
+                            {log.admin_email}
+                          </td>
+                          <td className="py-2.5 pr-4 font-medium text-text-main">
+                            {log.target_label || log.target_id || "—"}
+                          </td>
+                          <td className="py-2.5 text-text-muted">
+                            {log.reason || "—"}
+                            {log.action === "project_remove" &&
+                              log.metadata && (
+                                <span className="ml-2 font-mono text-[10px]">
+                                  ({String(log.metadata.deletedObjects ?? 0)}{" "}
+                                  files,{" "}
+                                  {String(log.metadata.deletedClips ?? 0)}{" "}
+                                  clips)
+                                </span>
+                              )}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
           </div>
         )}
       </main>
+
+      {/* Confirm Project Removal Modal */}
+      {pendingRemoval && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-lg rounded-[28px] border border-surface-border bg-surface-card p-6 shadow-2xl">
+            <h3 className="text-lg font-semibold text-text-main">
+              Confirm Permanent Removal
+            </h3>
+            <p className="mt-1 text-xs text-text-muted">
+              This cannot be undone and will be recorded in the Admin Audit Log.
+            </p>
+            <div className="mt-4 rounded-2xl border border-red-200 bg-red-50/70 p-4 text-xs text-red-950 dark:border-red-500/40 dark:bg-red-950/35 dark:text-red-100">
+              <p className="font-semibold">
+                {pendingRemoval.title}{" "}
+                <span className="font-mono font-normal opacity-75">
+                  ({pendingRemoval.projectId})
+                </span>
+              </p>
+              {pendingRemoval.ownerEmail && (
+                <p className="mt-0.5 opacity-80">
+                  Owner: {pendingRemoval.ownerEmail}
+                </p>
+              )}
+              <ul className="mt-2 list-disc space-y-1 pl-4">
+                {pendingRemoval.hasSource !== false && (
+                  <li>Original source video file in R2/S3</li>
+                )}
+                {pendingRemoval.hasProxy !== false && (
+                  <li>480p proxy video &amp; extracted audio track</li>
+                )}
+                <li>Transcript, face-tracking &amp; edit timeline JSON files</li>
+                <li>
+                  {typeof pendingRemoval.clipCount === "number"
+                    ? `${pendingRemoval.clipCount} clip record(s)`
+                    : "All clip records"}{" "}
+                  plus exported MP4 &amp; SRT files
+                </li>
+                <li>All generated social packaging assets</li>
+              </ul>
+            </div>
+
+            <label className="mt-4 flex items-center gap-2 text-xs font-medium text-text-main">
+              <input
+                type="checkbox"
+                checked={modalCountStrike}
+                onChange={(e) => {
+                  setModalCountStrike(e.target.checked);
+                  setModalError(null);
+                }}
+                className="h-4 w-4 accent-[#f2503f]"
+              />
+              Count strike against project owner
+            </label>
+
+            <div className="mt-3">
+              <label className="block text-[11px] font-medium text-text-muted">
+                Reason {modalCountStrike ? "(required for strike)" : "(optional)"}
+              </label>
+              <input
+                type="text"
+                value={modalReason}
+                onChange={(e) => {
+                  setModalReason(e.target.value);
+                  setModalError(null);
+                }}
+                placeholder="e.g. Verified DMCA notice #1234"
+                className="mt-1 w-full rounded-xl border border-surface-border bg-surface-raised px-3.5 py-2 text-xs text-text-main"
+              />
+            </div>
+
+            {modalError && (
+              <p className="mt-2 text-xs text-red-600 dark:text-red-300">
+                {modalError}
+              </p>
+            )}
+
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingRemoval(null)}
+                className="rounded-full border border-surface-border bg-surface-card px-4 py-2 text-xs font-medium text-text-main"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={busyId !== null}
+                onClick={() => void confirmRemoveProject()}
+                className="rounded-full bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+              >
+                {busyId !== null ? "Removing..." : "Delete Permanently"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Auto-Cleanup Modal */}
+      {showCleanupConfirm && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-lg rounded-[28px] border border-surface-border bg-surface-card p-6 shadow-2xl">
+            <h3 className="text-lg font-semibold text-text-main">
+              Confirm Free-Tier Auto-Cleanup
+            </h3>
+            <p className="mt-1 text-xs text-text-muted">
+              Deletes Free-only projects older than{" "}
+              <strong>
+                {cleanupPreview?.retentionDays ?? stats?.freeRetentionDays ?? 30}{" "}
+                days
+              </strong>{" "}
+              (source videos, proxies, audio, transcripts, clips, and exports).
+            </p>
+            <div className="mt-4 rounded-2xl border border-surface-border bg-surface-raised p-4 text-xs text-text-main">
+              <p>
+                <strong>Eligible projects right now:</strong>{" "}
+                {cleanupPreview?.eligibleProjectsCount ?? 0} project(s) /{" "}
+                {cleanupPreview?.eligibleClipsCount ?? 0} clip(s)
+              </p>
+              {(cleanupPreview?.sampleTitles ?? []).length > 0 && (
+                <ul className="mt-2 list-disc space-y-1 pl-4 text-text-muted">
+                  {cleanupPreview!.sampleTitles.map((t) => (
+                    <li key={t}>{t}</li>
+                  ))}
+                </ul>
+              )}
+              <p className="mt-2 text-[11px] text-emerald-700 dark:text-emerald-300">
+                Paid, downgraded, lapsed, legacy-paid, and admin accounts are
+                protected and will NOT be deleted.
+              </p>
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowCleanupConfirm(false)}
+                className="rounded-full border border-surface-border bg-surface-card px-4 py-2 text-xs font-medium text-text-main"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={runningCleanup}
+                onClick={() => void confirmRunFreeCleanup()}
+                className="rounded-full bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+              >
+                {runningCleanup ? "Queuing..." : "Queue Cleanup"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Report Strike Modal */}
+      {pendingStrikeReport && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-[28px] border border-surface-border bg-surface-card p-6 shadow-2xl">
+            <h3 className="text-lg font-semibold text-text-main">
+              Issue Strike
+            </h3>
+            <p className="mt-1 text-xs text-text-muted">
+              Record a valid infringement strike for{" "}
+              <strong>
+                {pendingStrikeReport.reported_user_email ||
+                  pendingStrikeReport.content_reference}
+              </strong>
+              . A reason is required.
+            </p>
+            <input
+              type="text"
+              value={strikeReason}
+              onChange={(e) => {
+                setStrikeReason(e.target.value);
+                setStrikeError(null);
+              }}
+              placeholder="Reason for issuing strike *"
+              className="mt-4 w-full rounded-xl border border-surface-border bg-surface-raised px-3.5 py-2 text-xs text-text-main"
+            />
+            {strikeError && (
+              <p className="mt-2 text-xs text-red-600 dark:text-red-300">
+                {strikeError}
+              </p>
+            )}
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingStrikeReport(null)}
+                className="rounded-full border border-surface-border bg-surface-card px-4 py-2 text-xs font-medium text-text-main"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={busyId !== null}
+                onClick={() => void confirmStrikeReport()}
+                className="rounded-full bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+              >
+                Confirm Strike
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

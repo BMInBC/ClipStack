@@ -2,7 +2,9 @@ import {
   calculateVideoCredits,
   evaluateCreditCheck,
   getCurrentPeriodKey,
-  resolveEffectivePlanTier,
+  resolveCreditPeriodKey,
+  resolveUserSubscriptionEntitlement,
+  type SubscriptionEntitlementResult,
 } from "@clipstack/shared";
 import {
   COLLECTIONS,
@@ -55,9 +57,10 @@ interface BillingContext {
   durationSec: number | null;
   analysisCreditsCharged: number;
   analysisChargedAt: string | null;
-  billingPlanTier: string;
+  billingOwnerId: string;
   billingExtraSeats: number;
-  billingOwnerEmail: string;
+  billingEntitlement: SubscriptionEntitlementResult;
+  billingPeriodKey: string;
   memberMonthlyCap: number | null;
 }
 
@@ -79,6 +82,7 @@ async function loadProjectCreditContext(
   const pOwner = (pOwnerSnap.data() ?? {}) as Record<string, unknown>;
 
   let billingOwner = pOwner;
+  let billingOwnerId = userId;
   let memberMonthlyCap: number | null = null;
 
   if (teamId) {
@@ -90,6 +94,7 @@ async function loadProjectCreditContext(
       const tOwnerSnap = tx ? await tx.get(tOwnerRef) : await tOwnerRef.get();
       if (tOwnerSnap.exists) {
         billingOwner = (tOwnerSnap.data() ?? {}) as Record<string, unknown>;
+        billingOwnerId = team.owner_user_id;
       }
     }
 
@@ -124,9 +129,10 @@ async function loadProjectCreditContext(
     analysisCreditsCharged: Number(proj.analysis_credits_charged ?? 0) || 0,
     analysisChargedAt:
       typeof proj.analysis_charged_at === "string" ? proj.analysis_charged_at : null,
-    billingPlanTier: String(billingOwner.plan_tier ?? "free"),
+    billingOwnerId,
     billingExtraSeats: Number(billingOwner.extra_seats ?? 0) || 0,
-    billingOwnerEmail: String(billingOwner.email ?? ""),
+    billingEntitlement: resolveUserSubscriptionEntitlement(billingOwner),
+    billingPeriodKey: resolveCreditPeriodKey(billingOwner),
     memberMonthlyCap,
   };
 }
@@ -151,6 +157,61 @@ async function readCounterOrFallback(
   return { used: Math.max(0, sum), ref };
 }
 
+async function readOwnerPoolCounterOrFallback(
+  billingOwnerId: string,
+  teamId: string | null,
+  periodKey: string,
+  tx?: FirebaseFirestore.Transaction,
+): Promise<{ used: number; ref: FirebaseFirestore.DocumentReference }> {
+  const ownerKey = creditCounterKey({
+    kind: "owner",
+    ownerUserId: billingOwnerId,
+    periodKey,
+  });
+  const ref = db.collection(COLLECTIONS.creditUsageCounters).doc(ownerKey);
+  const snap = tx ? await tx.get(ref) : await ref.get();
+  if (snap.exists) {
+    const val = Number((snap.data() as Record<string, unknown>)?.used ?? 0);
+    return { used: Number.isFinite(val) ? Math.max(0, val) : 0, ref };
+  }
+
+  // Fallback for pre-migration counters: combine legacy personal counter + team counter
+  const legacyUserRef = db
+    .collection(COLLECTIONS.creditUsageCounters)
+    .doc(creditCounterKey({ kind: "user", userId: billingOwnerId, periodKey }));
+  const legacyTeamRef = teamId
+    ? db
+        .collection(COLLECTIONS.creditUsageCounters)
+        .doc(creditCounterKey({ kind: "team", teamId, periodKey }))
+    : null;
+  const [legacyUserSnap, legacyTeamSnap] = await Promise.all([
+    tx ? tx.get(legacyUserRef) : legacyUserRef.get(),
+    legacyTeamRef ? (tx ? tx.get(legacyTeamRef) : legacyTeamRef.get()) : Promise.resolve(null),
+  ]);
+
+  if (legacyUserSnap.exists || legacyTeamSnap?.exists) {
+    const uVal = legacyUserSnap.exists
+      ? Math.max(0, Number(legacyUserSnap.data()?.used ?? 0) || 0)
+      : 0;
+    const tVal = legacyTeamSnap?.exists
+      ? Math.max(0, Number(legacyTeamSnap.data()?.used ?? 0) || 0)
+      : 0;
+    return { used: uVal + tVal, ref };
+  }
+
+  // Final fallback: sum credit_ledger entries for this billing owner + period
+  const ownerLedgerQuery = db
+    .collection(COLLECTIONS.creditLedger)
+    .where("billing_owner_id", "==", billingOwnerId)
+    .where("period_key", "==", periodKey);
+  const ownerLedgerSnap = tx ? await tx.get(ownerLedgerQuery) : await ownerLedgerQuery.get();
+  let sum = 0;
+  for (const doc of ownerLedgerSnap.docs) {
+    sum += netLedgerDelta(doc.data() as Record<string, unknown>);
+  }
+  return { used: Math.max(0, sum), ref };
+}
+
 async function queryPeriodUsage(
   ctx: BillingContext,
   periodKey: string,
@@ -162,11 +223,6 @@ async function queryPeriodUsage(
   memberRef: FirebaseFirestore.DocumentReference | null;
 }> {
   if (ctx.teamId) {
-    const poolKey = creditCounterKey({
-      kind: "team",
-      teamId: ctx.teamId,
-      periodKey,
-    });
     const memberKey = creditCounterKey({
       kind: "team_member",
       teamId: ctx.teamId,
@@ -174,15 +230,7 @@ async function queryPeriodUsage(
       periodKey,
     });
     const [poolCounter, memberCounter] = await Promise.all([
-      readCounterOrFallback(
-        poolKey,
-        () =>
-          db
-            .collection(COLLECTIONS.creditLedger)
-            .where("team_id", "==", ctx.teamId)
-            .where("period_key", "==", periodKey),
-        tx,
-      ),
+      readOwnerPoolCounterOrFallback(ctx.billingOwnerId, ctx.teamId, periodKey, tx),
       readCounterOrFallback(
         memberKey,
         () =>
@@ -202,19 +250,10 @@ async function queryPeriodUsage(
     };
   }
 
-  const userKey = creditCounterKey({
-    kind: "user",
-    userId: ctx.userId,
+  const counter = await readOwnerPoolCounterOrFallback(
+    ctx.billingOwnerId,
+    null,
     periodKey,
-  });
-  const counter = await readCounterOrFallback(
-    userKey,
-    () =>
-      db
-        .collection(COLLECTIONS.creditLedger)
-        .where("user_id", "==", ctx.userId)
-        .where("team_id", "==", null)
-        .where("period_key", "==", periodKey),
     tx,
   );
   return {
@@ -243,14 +282,11 @@ export async function checkProjectCreditBalanceBeforeAnalysis(
     `project ${projectId}`,
   );
   const requiredCredits = calculateVideoCredits(durationSec);
-  const periodKey = getCurrentPeriodKey();
+  const periodKey = ctx.billingPeriodKey;
   const usage = await queryPeriodUsage(ctx, periodKey);
 
   const check = evaluateCreditCheck({
-    planTier: resolveEffectivePlanTier(
-      ctx.billingPlanTier,
-      ctx.billingOwnerEmail,
-    ),
+    planTier: ctx.billingEntitlement.effectivePlanTier,
     extraSeats: ctx.billingExtraSeats,
     usedCreditsInPeriod: usage.poolUsed,
     requiredCredits,
@@ -276,14 +312,13 @@ export async function checkAndChargeProjectAnalysisCredits(
   projectId: string,
   durationSecOverride?: number,
 ): Promise<{ charged: number; alreadyCharged: boolean }> {
-  const periodKey = getCurrentPeriodKey();
-
   return db.runTransaction(async (tx) => {
     const ctx = await loadProjectCreditContext(projectId, tx);
     if (ctx.analysisChargedAt) {
       return { charged: 0, alreadyCharged: true };
     }
 
+    const periodKey = ctx.billingPeriodKey;
     const durationSec = requirePositiveDurationSec(
       durationSecOverride ?? ctx.durationSec,
       `project ${projectId}`,
@@ -292,10 +327,7 @@ export async function checkAndChargeProjectAnalysisCredits(
     const usage = await queryPeriodUsage(ctx, periodKey, tx);
 
     const check = evaluateCreditCheck({
-      planTier: resolveEffectivePlanTier(
-        ctx.billingPlanTier,
-        ctx.billingOwnerEmail,
-      ),
+      planTier: ctx.billingEntitlement.effectivePlanTier,
       extraSeats: ctx.billingExtraSeats,
       usedCreditsInPeriod: usage.poolUsed,
       requiredCredits,
@@ -316,9 +348,42 @@ export async function checkAndChargeProjectAnalysisCredits(
     const prevSecUsed = Number(userSnap.data()?.monthly_sec_used ?? 0) || 0;
     const usedSeconds = Math.max(1, Math.round(durationSec));
 
+    let downgradeOwnerRef: FirebaseFirestore.DocumentReference | null = null;
+    let downgradePatch: Record<string, unknown> | null = null;
+    if (ctx.billingEntitlement.needsDowngrade && ctx.billingOwnerId) {
+      const bOwnerRef = db.collection(COLLECTIONS.users).doc(ctx.billingOwnerId);
+      const bOwnerSnap =
+        ctx.billingOwnerId === ctx.userId ? userSnap : await tx.get(bOwnerRef);
+      if (bOwnerSnap.exists) {
+        const fresh = (bOwnerSnap.data() ?? {}) as Record<string, unknown>;
+        const recheck = resolveUserSubscriptionEntitlement(fresh);
+        if (recheck.needsDowngrade) {
+          const nextStatus =
+            recheck.downgradeReason === "cancelled"
+              ? "cancelled"
+              : recheck.downgradeReason === "past_due_expired"
+                ? "past_due"
+                : "expired";
+          downgradeOwnerRef = bOwnerRef;
+          downgradePatch = {
+            plan_tier: "free",
+            subscription_status: nextStatus,
+            had_paid_plan: true,
+            ...(fresh.downgraded_from_paid_at ? {} : { downgraded_from_paid_at: ts }),
+          };
+        }
+      }
+    }
+
+    if (downgradeOwnerRef && downgradePatch) {
+      tx.update(downgradeOwnerRef, downgradePatch);
+    }
+
     tx.update(db.collection(COLLECTIONS.projects).doc(projectId), {
       analysis_credits_charged: check.chargeAmount,
       analysis_charged_at: ts,
+      analysis_billing_owner_id: ctx.billingOwnerId,
+      analysis_period_key: periodKey,
       updated_at: ts,
     });
 
@@ -326,6 +391,7 @@ export async function checkAndChargeProjectAnalysisCredits(
     tx.set(db.collection(COLLECTIONS.creditLedger).doc(ledgerId), {
       id: ledgerId,
       user_id: ctx.userId,
+      billing_owner_id: ctx.billingOwnerId,
       team_id: ctx.teamId,
       project_id: projectId,
       amount: -check.chargeAmount,
@@ -421,7 +487,36 @@ export async function refundProjectAnalysisCredits(
           ? chargeRow.team_id
           : null)
       : (typeof proj.team_id === "string" && proj.team_id ? proj.team_id : null);
-    const refundPeriodKey = String(chargeRow?.period_key ?? currentPeriodKey);
+
+    let refundBillingOwnerId =
+      (typeof proj.analysis_billing_owner_id === "string" &&
+      proj.analysis_billing_owner_id
+        ? proj.analysis_billing_owner_id
+        : null) ||
+      (typeof chargeRow?.billing_owner_id === "string" &&
+      chargeRow.billing_owner_id
+        ? (chargeRow.billing_owner_id as string)
+        : null);
+    if (!refundBillingOwnerId && refundTeamId) {
+      const teamSnap = await tx.get(
+        db.collection(COLLECTIONS.teams).doc(refundTeamId),
+      );
+      const tOwner = teamSnap.data()?.owner_user_id;
+      if (typeof tOwner === "string" && tOwner) {
+        refundBillingOwnerId = tOwner;
+      }
+    }
+    if (!refundBillingOwnerId) {
+      refundBillingOwnerId = refundUserId;
+    }
+
+    const refundPeriodKey = String(
+      (typeof proj.analysis_period_key === "string" && proj.analysis_period_key
+        ? proj.analysis_period_key
+        : null) ??
+        chargeRow?.period_key ??
+        currentPeriodKey,
+    );
     const refundAmount = chargeRow
       ? Math.max(0, Math.abs(Number(chargeRow.amount ?? 0)))
       : Math.max(0, chargedAmount);
@@ -433,9 +528,10 @@ export async function refundProjectAnalysisCredits(
       durationSec: null,
       analysisCreditsCharged: chargedAmount,
       analysisChargedAt: String(proj.analysis_charged_at),
-      billingPlanTier: "free",
+      billingOwnerId: refundBillingOwnerId,
       billingExtraSeats: 0,
-      billingOwnerEmail: "",
+      billingEntitlement: resolveUserSubscriptionEntitlement({ plan_tier: "free" }),
+      billingPeriodKey: refundPeriodKey,
       memberMonthlyCap: null,
     };
     const usage = await queryPeriodUsage(ctxForUsage, refundPeriodKey, tx);
@@ -460,6 +556,7 @@ export async function refundProjectAnalysisCredits(
       tx.set(db.collection(COLLECTIONS.creditLedger).doc(ledgerId), {
         id: ledgerId,
         user_id: refundUserId,
+        billing_owner_id: refundBillingOwnerId,
         team_id: refundTeamId,
         project_id: projectId,
         amount: refundAmount,
@@ -493,6 +590,8 @@ export async function refundProjectAnalysisCredits(
     tx.update(projRef, {
       analysis_credits_charged: 0,
       analysis_charged_at: null,
+      analysis_billing_owner_id: null,
+      analysis_period_key: null,
       updated_at: ts,
     });
 

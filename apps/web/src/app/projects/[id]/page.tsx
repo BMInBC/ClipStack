@@ -43,6 +43,7 @@ import {
   isFillerWord,
   isSplitScreenPlanFresh,
   type LayoutMode,
+  mergeWordRange,
   normalizeClipSegments,
   normalizeCutTransitions,
   PLATFORM_CONFIGS,
@@ -50,12 +51,18 @@ import {
   type PlanTier,
   type ProcessingTimeEstimate,
   type ProjectStatus,
+  renameWordToken,
   resolveAudibleSegmentEndSec,
+  RIGHTS_CONFIRMATION_TEXT,
+  RIGHTS_CONFIRMATION_VERSION,
+  setWordRangeHidden,
   snapManualBoundaryEdit,
   type SplitScreenCaptionPlacement,
+  splitWordToken,
   TARGET_PLATFORMS,
   type TargetPlatform,
   type TeamRole,
+  type TranscriptEditOp,
   type TranscriptTimingGranularity,
   type TransitionMode,
   type UploadEtaState,
@@ -68,6 +75,13 @@ import {
 } from "@/components/ClipShowcaseViews";
 import { StudioNav } from "@/components/StudioNav";
 import { SplitScreenPreviewCanvas } from "@/components/SplitScreenPreviewCanvas";
+import {
+  beginActiveUpload,
+  confirmCancelActiveUpload,
+  DURING_UPLOAD_MOBILE_NOTICE,
+  DURING_UPLOAD_NOTICE,
+  UPLOAD_COMPLETE_QUEUED_NOTICE,
+} from "@/lib/active-upload-guard";
 import {
   computePreviewCaptionStyle,
   getNextVideoRetryDecision,
@@ -141,6 +155,7 @@ interface ProjectDetail {
   upload_total_parts?: number | null;
   upload_uploaded_bytes?: number | null;
   upload_session_expired?: boolean;
+  has_rights_confirmation?: boolean;
   pipeline_run_id?: string | null;
   queue_state?: "active" | "waiting" | "delayed" | "none";
   eta?: ProcessingTimeEstimate | null;
@@ -166,6 +181,7 @@ interface ClipItem {
   error_message?: string | null;
   export_signature?: string | null;
   edited_since_export?: boolean;
+  field_versions?: Record<string, number>;
   output_url: string | null;
   preview_url: string | null;
   srt_url: string | null;
@@ -452,6 +468,11 @@ export default function ProjectStudioPage() {
   );
   const [resumeSessionExpired, setResumeSessionExpired] = useState(false);
   const [resumePickedFile, setResumePickedFile] = useState<File | null>(null);
+  const [resumeUploadSession, setResumeUploadSession] =
+    useState<ResumableUploadSession | null>(null);
+  const [resumePausedForOffline, setResumePausedForOffline] = useState(false);
+  const [resumeRightsConfirmed, setResumeRightsConfirmed] = useState(false);
+  const [uploadQueuedConfirmed, setUploadQueuedConfirmed] = useState(false);
   const [persistedUploadMeta, setPersistedUploadMeta] =
     useState<PersistedUploadMeta | null>(null);
   const [reprocessBusy, setReprocessBusy] = useState<
@@ -503,6 +524,22 @@ export default function ProjectStudioPage() {
   const [isCleaningClip, setIsCleaningClip] = useState(false);
   const [editingWordIdx, setEditingWordIdx] = useState<number | null>(null);
   const [editingWordText, setEditingWordText] = useState("");
+  const [wordEditRange, setWordEditRange] = useState<{
+    startIdx: number;
+    endIdx: number;
+  } | null>(null);
+  const [wordEditDraftText, setWordEditDraftText] = useState("");
+  const [wordUndoStack, setWordUndoStack] = useState<
+    Array<{
+      words: WordToken[];
+      label: string;
+      inverseEditOp?: TranscriptEditOp;
+    }>
+  >([]);
+  const [transcriptConflictNotice, setTranscriptConflictNotice] = useState<
+    string | null
+  >(null);
+  const transcriptUpdatedAtRef = useRef<string | null>(null);
   const [transcriptSaveState, setTranscriptSaveState] = useState<
     "idle" | "saving" | "saved"
   >("idle");
@@ -692,6 +729,7 @@ export default function ProjectStudioPage() {
         transcript: {
           words: WordToken[];
           timing_granularity?: TranscriptTimingGranularity;
+          updated_at?: string | null;
         } | null;
         clips: ClipItem[];
         brandKit?: BrandKit;
@@ -716,6 +754,7 @@ export default function ProjectStudioPage() {
         setStudioAccess(data.access);
       }
       setWords(data.transcript?.words ?? []);
+      transcriptUpdatedAtRef.current = data.transcript?.updated_at ?? null;
       setTranscriptGranularity(
         data.transcript?.timing_granularity ??
           (data.transcript?.words?.length ? "word" : "none"),
@@ -1289,7 +1328,16 @@ export default function ProjectStudioPage() {
   }, [project]);
 
   useEffect(() => {
+    if (typeof window === "undefined") return;
+    const sp = new URLSearchParams(window.location.search);
+    if (sp.get("uploaded") === "1") {
+      setUploadQueuedConfirmed(true);
+    }
+  }, [projectId]);
+
+  useEffect(() => {
     if (!resumingUpload) return;
+    const releaseGuard = beginActiveUpload();
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
       e.returnValue =
@@ -1297,7 +1345,10 @@ export default function ProjectStudioPage() {
       return e.returnValue;
     };
     window.addEventListener("beforeunload", handleBeforeUnload);
-    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+    return () => {
+      releaseGuard();
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+    };
   }, [resumingUpload]);
 
   const inferVideoMimeType = (file: File): string => {
@@ -1319,9 +1370,27 @@ export default function ProjectStudioPage() {
     async (file?: File, opts?: { restart?: boolean }) => {
       if (resumingUpload || !project) return;
       const isRestart = opts?.restart === true;
+      const hasEarlierConsent = project.has_rights_confirmation !== false;
+
+      if (!hasEarlierConsent && !resumeRightsConfirmed) {
+        setResumeUploadError(
+          `Please check "${RIGHTS_CONFIRMATION_TEXT}" before resuming this upload.`,
+        );
+        return;
+      }
+
+      // Fast path: if the file & session are still in memory and not restarting, continue immediately
+      const reuseInMemorySession =
+        !file &&
+        !isRestart &&
+        resumePickedFile &&
+        resumeUploadSession &&
+        resumeUploadSession.projectId === projectId;
 
       if (!file && isRestart && resumePickedFile) {
         file = resumePickedFile;
+      } else if (reuseInMemorySession) {
+        file = resumePickedFile!;
       }
 
       if (!file) {
@@ -1330,7 +1399,7 @@ export default function ProjectStudioPage() {
         return;
       }
 
-      if (!isRestart) {
+      if (!isRestart && !reuseInMemorySession) {
         const match = validateResumeFileMatch(file, {
           fileName:
             project.upload_file_name ?? persistedUploadMeta?.fileName ?? null,
@@ -1348,81 +1417,101 @@ export default function ProjectStudioPage() {
       }
 
       setResumeUploadError(null);
+      setResumePausedForOffline(false);
       setResumePickedFile(file);
       setResumingUpload(true);
 
       try {
-        const mimeType = inferVideoMimeType(file);
-        const resumeRes = await fetch("/api/uploads/resume", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            projectId,
-            uploadId: persistedUploadMeta?.uploadId,
-            filename: file.name,
-            sizeBytes: file.size,
-            lastModified: file.lastModified,
-            mimeType,
-            partSize:
-              project.upload_part_size ??
-              persistedUploadMeta?.partSize ??
-              undefined,
-            restart: isRestart,
-          }),
-        });
-        const resumeData = (await resumeRes.json()) as {
-          error?: string;
-          code?: string;
-          projectId?: string;
-          uploadId?: string;
-          partSize?: number;
-          completedParts?: Record<number, string>;
-          parts?: Array<{ partNumber: number; url: string }>;
-          percent?: number;
-          expiresAt?: string;
-        };
+        let activeSession: ResumableUploadSession;
+        if (reuseInMemorySession && resumeUploadSession) {
+          activeSession = {
+            ...resumeUploadSession,
+            parts: resumeUploadSession.parts.map((p) => ({ ...p })),
+            completedParts: { ...resumeUploadSession.completedParts },
+            failedPartNumbers: [],
+          };
+        } else {
+          const mimeType = inferVideoMimeType(file);
+          const resumeRes = await fetch("/api/uploads/resume", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              projectId,
+              uploadId: persistedUploadMeta?.uploadId,
+              filename: file.name,
+              sizeBytes: file.size,
+              lastModified: file.lastModified,
+              mimeType,
+              partSize:
+                project.upload_part_size ??
+                persistedUploadMeta?.partSize ??
+                undefined,
+              restart: isRestart,
+              rightsConfirmed: resumeRightsConfirmed || hasEarlierConsent,
+              rightsTextVersion: RIGHTS_CONFIRMATION_VERSION,
+            }),
+          });
+          const resumeData = (await resumeRes.json()) as {
+            error?: string;
+            code?: string;
+            projectId?: string;
+            uploadId?: string;
+            partSize?: number;
+            completedParts?: Record<number, string>;
+            parts?: Array<{ partNumber: number; url: string }>;
+            percent?: number;
+            expiresAt?: string;
+          };
 
-        if (
-          resumeRes.status === 410 ||
-          resumeData.code === "UPLOAD_SESSION_EXPIRED"
-        ) {
-          setResumeSessionExpired(true);
-          setResumeUploadError(
-            resumeData.error ||
-              "The previous upload session has expired in storage. Start a fresh upload to continue.",
-          );
-          return;
+          if (
+            resumeRes.status === 410 ||
+            resumeData.code === "UPLOAD_SESSION_EXPIRED"
+          ) {
+            setResumeSessionExpired(true);
+            setResumeUploadError(
+              resumeData.error ||
+                "The previous upload session has expired in storage. Start a fresh upload to continue.",
+            );
+            return;
+          }
+
+          if (
+            !resumeRes.ok ||
+            !resumeData.projectId ||
+            !resumeData.uploadId ||
+            !resumeData.partSize ||
+            !resumeData.parts
+          ) {
+            throw new Error(
+              resumeData.error || "Could not resume upload session",
+            );
+          }
+
+          setResumeSessionExpired(false);
+          const parsedExpiry = resumeData.expiresAt
+            ? Date.parse(resumeData.expiresAt)
+            : NaN;
+          activeSession = {
+            fileKey: makeUploadFileKey(file),
+            projectId: resumeData.projectId,
+            uploadId: resumeData.uploadId,
+            partSize: resumeData.partSize,
+            parts: resumeData.parts,
+            urlExpiresAtMs: Number.isFinite(parsedExpiry)
+              ? parsedExpiry
+              : Date.now() + 6 * 3600 * 1000,
+            completedParts: resumeData.completedParts ?? {},
+            failedPartNumbers: [],
+            highestPercent: isRestart
+              ? 0
+              : Math.max(
+                  resumeData.percent ?? 0,
+                  persistedUploadMeta?.percent ?? 0,
+                ),
+          };
         }
 
-        if (
-          !resumeRes.ok ||
-          !resumeData.projectId ||
-          !resumeData.uploadId ||
-          !resumeData.partSize ||
-          !resumeData.parts
-        ) {
-          throw new Error(resumeData.error || "Could not resume upload session");
-        }
-
-        setResumeSessionExpired(false);
-        const parsedExpiry = resumeData.expiresAt
-          ? Date.parse(resumeData.expiresAt)
-          : NaN;
-        const activeSession: ResumableUploadSession = {
-          fileKey: makeUploadFileKey(file),
-          projectId: resumeData.projectId,
-          uploadId: resumeData.uploadId,
-          partSize: resumeData.partSize,
-          parts: resumeData.parts,
-          urlExpiresAtMs: Number.isFinite(parsedExpiry)
-            ? parsedExpiry
-            : Date.now() + 6 * 3600 * 1000,
-          completedParts: resumeData.completedParts ?? {},
-          failedPartNumbers: [],
-          highestPercent: isRestart
-            ? 0
-            : Math.max(resumeData.percent ?? 0, persistedUploadMeta?.percent ?? 0),
-        };
+        setResumeUploadSession(activeSession);
 
         const persistSnapshot = (
           snap: ResumableUploadSession,
@@ -1499,8 +1588,9 @@ export default function ProjectStudioPage() {
           maxConcurrency: 2,
           degradedConcurrency: 1,
           degradeAfterFailures: 2,
-          maxRetriesPerPart: 5,
+          maxRetriesPerPart: 4,
           baseRetryDelayMs: 1500,
+          stallTimeoutMs: 30_000,
           onProgress: ({
             percent,
             bytesSent,
@@ -1518,8 +1608,15 @@ export default function ProjectStudioPage() {
             setResumeUploadStatusText(statusText);
           },
           onSessionUpdate: (snapshot) => {
+            setResumeUploadSession(snapshot);
             persistSnapshot(snapshot, latestPercent, null);
           },
+        });
+
+        setResumeUploadSession({
+          ...runResult.session,
+          completedParts: { ...runResult.session.completedParts },
+          failedPartNumbers: [...runResult.failedPartNumbers],
         });
 
         if (!runResult.completedAll) {
@@ -1528,10 +1625,24 @@ export default function ProjectStudioPage() {
           const friendlyReason = formatUserFriendlyError(reason, {
             context: "upload",
           });
-          const stopReason = `${friendlyReason} (${runResult.uploadedParts}/${runResult.totalParts} parts saved)`;
+          const failedSummary =
+            runResult.failedPartNumbers.length > 0
+              ? `Part${runResult.failedPartNumbers.length === 1 ? "" : "s"} ${runResult.failedPartNumbers.slice(0, 4).join(", ")}${runResult.failedPartNumbers.length > 4 ? "…" : ""} failed`
+              : friendlyReason;
+          const stopReason = runResult.pausedForOffline
+            ? `Offline (${runResult.uploadedParts}/${runResult.totalParts} parts saved) — will resume automatically when internet returns`
+            : `${failedSummary} (${runResult.uploadedParts}/${runResult.totalParts} parts saved) — ${friendlyReason}`;
           persistSnapshot(runResult.session, latestPercent, stopReason);
+          if (
+            runResult.pausedForOffline ||
+            (typeof navigator !== "undefined" && !navigator.onLine)
+          ) {
+            setResumePausedForOffline(true);
+          }
           setResumeUploadError(
-            `${runResult.uploadedParts} of ${runResult.totalParts} parts saved — ${friendlyReason}. Click Resume to finish only the remaining parts.`,
+            runResult.pausedForOffline
+              ? `${runResult.uploadedParts} of ${runResult.totalParts} parts saved. Internet connection dropped — upload will continue automatically when back online, or click Resume.`
+              : `${runResult.uploadedParts} of ${runResult.totalParts} parts saved — ${failedSummary} (${friendlyReason}). Click Resume to continue from saved parts.`,
           );
           await loadProject();
           return;
@@ -1564,11 +1675,30 @@ export default function ProjectStudioPage() {
           throw new Error(errReason);
         }
 
+        const completeData = (await completeRes.json().catch(() => ({}))) as {
+          status?: string;
+          queueState?: string;
+        };
+        const isSafelyQueued =
+          completeData.status === "ingesting" ||
+          (typeof completeData.queueState === "string" &&
+            completeData.queueState !== "none");
+
         clearPersistedUploadMeta(projectId);
         setPersistedUploadMeta(null);
         setResumePickedFile(null);
+        setResumeUploadSession(null);
+        setResumePausedForOffline(false);
         setResumeUploadPercent(100);
-        setResumeUploadStatusText("Upload complete — starting processing...");
+        setResumeUploadStatusText(
+          isSafelyQueued
+            ? UPLOAD_COMPLETE_QUEUED_NOTICE
+            : "Upload complete — starting processing...",
+        );
+        if (isSafelyQueued) {
+          setUploadQueuedConfirmed(true);
+        }
+        setResumingUpload(false);
         await loadProject();
       } catch (err) {
         setResumeUploadError(
@@ -1581,8 +1711,39 @@ export default function ProjectStudioPage() {
         setResumingUpload(false);
       }
     },
-    [resumingUpload, project, projectId, persistedUploadMeta, resumePickedFile, loadProject],
+    [
+      resumingUpload,
+      project,
+      projectId,
+      persistedUploadMeta,
+      resumePickedFile,
+      resumeUploadSession,
+      resumeRightsConfirmed,
+      loadProject,
+    ],
   );
+
+  useEffect(() => {
+    if (
+      !resumePausedForOffline ||
+      resumingUpload ||
+      !resumePickedFile ||
+      !resumeUploadSession
+    ) {
+      return;
+    }
+    const onOnline = () => {
+      void handleResumeProjectUpload();
+    };
+    window.addEventListener("online", onOnline, { once: true });
+    return () => window.removeEventListener("online", onOnline);
+  }, [
+    resumePausedForOffline,
+    resumingUpload,
+    resumePickedFile,
+    resumeUploadSession,
+    handleResumeProjectUpload,
+  ]);
 
   const activeSegments = useMemo(
     () =>
@@ -2422,7 +2583,10 @@ export default function ProjectStudioPage() {
       const res = await fetch(`/api/clips/${clipId}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(patch),
+        body: JSON.stringify({
+          ...patch,
+          expected_field_versions: snapshot?.field_versions ?? {},
+        }),
       });
       if (patchVersionsRef.current[clipId] !== version) return;
       if (res.ok) {
@@ -2443,7 +2607,10 @@ export default function ProjectStudioPage() {
           setBoundarySaveState("saved");
         }
       } else {
-        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        const err = (await res.json().catch(() => ({}))) as {
+          code?: string;
+          error?: string;
+        };
         if (snapshot) {
           setClips((prev) =>
             prev.map((c) => (c.id === clipId ? snapshot : c)),
@@ -2452,7 +2619,13 @@ export default function ProjectStudioPage() {
         if (isBoundaryPatch) {
           setBoundarySaveState("idle");
         }
-        if (err.error) {
+        if (res.status === 409 || err.code === "CLIP_CONFLICT") {
+          setClipActionError((prev) => ({
+            ...prev,
+            [clipId]: err.error || "This clip was changed by someone else",
+          }));
+          await loadProject();
+        } else if (err.error) {
           setClipActionError((prev) => ({ ...prev, [clipId]: err.error! }));
         }
       }
@@ -2474,57 +2647,276 @@ export default function ProjectStudioPage() {
     }
   };
 
-  const handleSaveWordEdit = async (idx: number, rawText: string) => {
-    if (wordEditCancelRef.current) {
-      wordEditCancelRef.current = false;
-      return;
-    }
-    setEditingWordIdx(null);
-    const trimmed = rawText.trim();
-    const existing = words[idx];
-    if (!existing) return;
-    // Never silently delete a timestamped token when correcting transcript wording
-    if (trimmed.length === 0 || trimmed === existing.w) return;
-
-    const nextWords = words.map((token, i) =>
-      i === idx ? { ...token, w: trimmed } : token,
-    );
-
-    if (nextWords.length === 0) return;
-
-    setWords(nextWords);
-    setTranscriptSaveState("saving");
-    try {
-      const res = await fetch(`/api/projects/${projectId}/transcript`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ words: nextWords }),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as {
-          edited_clip_ids?: string[];
+  const commitTranscriptWords = useCallback(
+    async (
+      nextWords: WordToken[],
+      opts?: {
+        editOp?: TranscriptEditOp;
+        pushUndo?: {
+          prevWords: WordToken[];
+          label: string;
+          inverseEditOp?: TranscriptEditOp;
         };
-        if (Array.isArray(data.edited_clip_ids) && data.edited_clip_ids.length > 0) {
-          const editedSet = new Set(data.edited_clip_ids);
-          setClips((prev) =>
-            prev.map((c) =>
-              editedSet.has(c.id) ? { ...c, edited_since_export: true } : c,
-            ),
+      },
+    ): Promise<boolean> => {
+      const prevWords = words;
+      setTranscriptConflictNotice(null);
+      setWords(nextWords);
+      setTranscriptSaveState("saving");
+      try {
+        const res = await fetch(`/api/projects/${projectId}/transcript`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            words: nextWords,
+            expected_updated_at: transcriptUpdatedAtRef.current,
+            ...(opts?.editOp ? { edit_op: opts.editOp } : {}),
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          code?: string;
+          error?: string;
+          words?: WordToken[];
+          updated_at?: string;
+          edited_clip_ids?: string[];
+          updated_clips?: Array<{
+            id: string;
+            start_sec: number;
+            end_sec: number;
+            segments: ClipSegment[];
+            edited_since_export?: boolean;
+          }>;
+        };
+
+        if (res.status === 409 || data.code === "TRANSCRIPT_CONFLICT") {
+          setWords(prevWords);
+          setWordUndoStack([]);
+          setWordEditRange(null);
+          setEditingWordIdx(null);
+          setTranscriptSaveState("idle");
+          setTranscriptConflictNotice(
+            data.error ||
+              "The transcript was updated in another tab or by a teammate. Reloaded the latest version so newer edits weren't lost.",
           );
-          if (activeClip && editedSet.has(activeClip.id) && effectivePlayerMode === "rendered") {
+          await loadProject();
+          return false;
+        }
+
+        if (!res.ok) {
+          setWords(prevWords);
+          setTranscriptSaveState("idle");
+          setTranscriptConflictNotice(
+            data.error || "Failed to save word edit. Please try again.",
+          );
+          return false;
+        }
+
+        if (typeof data.updated_at === "string") {
+          transcriptUpdatedAtRef.current = data.updated_at;
+        }
+        if (Array.isArray(data.words)) {
+          setWords(data.words);
+        }
+        if (opts?.pushUndo) {
+          const entry = opts.pushUndo;
+          setWordUndoStack((prev) => [
+            ...prev.slice(-24),
+            {
+              words: entry.prevWords,
+              label: entry.label,
+              inverseEditOp: entry.inverseEditOp,
+            },
+          ]);
+        }
+
+        const updatedById = new Map(
+          (data.updated_clips ?? []).map((u) => [u.id, u]),
+        );
+        const editedSet = new Set(data.edited_clip_ids ?? []);
+        if (updatedById.size > 0 || editedSet.size > 0) {
+          setClips((prev) =>
+            prev.map((c) => {
+              const u = updatedById.get(c.id);
+              const markedEdited = editedSet.has(c.id);
+              if (!u && !markedEdited) return c;
+              return {
+                ...c,
+                ...(u
+                  ? {
+                      start_sec: u.start_sec,
+                      end_sec: u.end_sec,
+                      segments: u.segments,
+                    }
+                  : {}),
+                ...(markedEdited || u?.edited_since_export
+                  ? { edited_since_export: true }
+                  : {}),
+              };
+            }),
+          );
+          if (
+            activeClip &&
+            (editedSet.has(activeClip.id) || updatedById.has(activeClip.id)) &&
+            effectivePlayerMode === "rendered"
+          ) {
             renderedVideoRef.current?.pause();
             setPlayerMode("proxy");
             setIsPlaying(false);
           }
         }
         setTranscriptSaveState("saved");
-      } else {
+        return true;
+      } catch {
+        setWords(prevWords);
         setTranscriptSaveState("idle");
+        setTranscriptConflictNotice(
+          "Connection problem while saving word edit. Please try again.",
+        );
+        return false;
       }
-    } catch {
-      setTranscriptSaveState("idle");
+    },
+    [words, projectId, loadProject, activeClip, effectivePlayerMode],
+  );
+
+  const handleSaveWordEdit = async (idx: number, rawText: string) => {
+    if (wordEditCancelRef.current) {
+      wordEditCancelRef.current = false;
+      return;
+    }
+    setEditingWordIdx(null);
+    const res = renameWordToken(words, idx, rawText);
+    if (!res.changed) return;
+    const prevWord = words[idx]?.w ?? "";
+    const ok = await commitTranscriptWords(res.words, {
+      pushUndo: {
+        prevWords: words,
+        label: `Rename "${prevWord}"`,
+      },
+    });
+    if (ok) {
+      setWordEditDraftText(rawText.trim());
     }
   };
+
+  const handleMergeSelectedWords = async (
+    startIdx: number,
+    endIdx: number,
+    replacementText: string,
+  ) => {
+    const res = mergeWordRange(words, startIdx, endIdx, replacementText);
+    if (!res.changed || !res.editOp) return;
+    const prevSnippet = words
+      .slice(Math.min(startIdx, endIdx), Math.max(startIdx, endIdx) + 1)
+      .map((w) => w.w)
+      .join(" ");
+    const addedCount = Math.abs(endIdx - startIdx);
+    const lo = Math.min(startIdx, endIdx);
+    const ok = await commitTranscriptWords(res.words, {
+      editOp: res.editOp,
+      pushUndo: {
+        prevWords: words,
+        label: `Merge "${prevSnippet}"`,
+        inverseEditOp: {
+          kind: "split",
+          idx: lo,
+          addedCount,
+        },
+      },
+    });
+    if (ok) {
+      setWordEditRange({ startIdx: lo, endIdx: lo });
+      setWordEditDraftText(replacementText.trim());
+    }
+  };
+
+  const handleSplitSelectedWord = async (idx: number, splitText: string) => {
+    const res = splitWordToken(words, idx, splitText);
+    if (!res.changed || !res.editOp || res.editOp.kind !== "split") return;
+    const prevWord = words[idx];
+    const endIdx = idx + res.editOp.addedCount;
+    const ok = await commitTranscriptWords(res.words, {
+      editOp: res.editOp,
+      pushUndo: {
+        prevWords: words,
+        label: `Split "${prevWord?.w ?? ""}"`,
+        inverseEditOp: prevWord
+          ? {
+              kind: "merge",
+              startIdx: idx,
+              endIdx,
+              mergedStartSec: prevWord.s,
+              mergedEndSec: prevWord.e,
+            }
+          : undefined,
+      },
+    });
+    if (ok) {
+      setWordEditRange({ startIdx: idx, endIdx });
+      setWordEditDraftText(
+        res.words
+          .slice(idx, endIdx + 1)
+          .map((w) => w.w)
+          .join(" "),
+      );
+    }
+  };
+
+  const handleToggleHideSelectedWords = async (
+    startIdx: number,
+    endIdx: number,
+    hidden?: boolean,
+  ) => {
+    const res = setWordRangeHidden(words, startIdx, endIdx, hidden);
+    if (!res.changed) return;
+    const lo = Math.min(startIdx, endIdx);
+    const hi = Math.max(startIdx, endIdx);
+    const isHiding = Boolean(res.words[lo]?.hidden);
+    const count = hi - lo + 1;
+    await commitTranscriptWords(res.words, {
+      pushUndo: {
+        prevWords: words,
+        label: isHiding
+          ? `Hide ${count === 1 ? `"${words[lo]?.w ?? ""}"` : `${count} words`}`
+          : `Show ${count === 1 ? `"${words[lo]?.w ?? ""}"` : `${count} words`}`,
+      },
+    });
+  };
+
+  const handleUndoWordEdit = useCallback(async () => {
+    if (wordUndoStack.length === 0 || transcriptSaveState === "saving") return;
+    const last = wordUndoStack[wordUndoStack.length - 1]!;
+    const ok = await commitTranscriptWords(last.words, {
+      editOp: last.inverseEditOp,
+    });
+    if (ok) {
+      setWordUndoStack((prev) => prev.slice(0, -1));
+      setWordEditRange(null);
+      setEditingWordIdx(null);
+    }
+  }, [wordUndoStack, transcriptSaveState, commitTranscriptWords]);
+
+  useEffect(() => {
+    if (trimMode !== "edit_words") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "z") {
+        if (wordUndoStack.length > 0) {
+          e.preventDefault();
+          void handleUndoWordEdit();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [trimMode, wordUndoStack.length, handleUndoWordEdit]);
 
   const handleAddCutAtTime = (rawStartSec: number) => {
     if (!activeClip) return;
@@ -2806,7 +3198,11 @@ export default function ProjectStudioPage() {
     }
   };
 
-  const handleWordClick = (token: WordToken, idx: number) => {
+  const handleWordClick = (
+    token: WordToken,
+    idx: number,
+    event?: { shiftKey?: boolean },
+  ) => {
     if (trimMode === "new_clip") {
       if (newClipRange === null || newClipRange.endIdx !== null) {
         setNewClipRange({ startIdx: idx, endIdx: null });
@@ -2854,8 +3250,19 @@ export default function ProjectStudioPage() {
 
     if (trimMode === "edit_words") {
       wordEditCancelRef.current = false;
-      setEditingWordIdx(idx);
-      setEditingWordText(token.w);
+      setEditingWordIdx(null);
+      setTranscriptConflictNotice(null);
+      if (event?.shiftKey && wordEditRange !== null) {
+        const lo = Math.min(wordEditRange.startIdx, idx);
+        const hi = Math.max(wordEditRange.endIdx, idx);
+        setWordEditRange({ startIdx: lo, endIdx: hi });
+        // Default merge text to the first word if user already renamed it (e.g. "Nvidia" + "video" -> "Nvidia")
+        // or the joined phrase if distinct words
+        setWordEditDraftText(words[lo]?.w ?? token.w);
+      } else {
+        setWordEditRange({ startIdx: idx, endIdx: idx });
+        setWordEditDraftText(token.w);
+      }
       return;
     }
 
@@ -3553,6 +3960,9 @@ export default function ProjectStudioPage() {
     if (!seg) return [];
 
     const segWords = words.filter((w, idx) => {
+      if (w.hidden) {
+        return false;
+      }
       if (typeof seg.start_word_idx === "number" && idx < seg.start_word_idx) {
         return false;
       }
@@ -3829,6 +4239,11 @@ export default function ProjectStudioPage() {
             <div className="flex items-center gap-3">
               <Link
                 href="/dashboard"
+                onClick={(e) => {
+                  if (!confirmCancelActiveUpload("Returning to Dashboard")) {
+                    e.preventDefault();
+                  }
+                }}
                 className="flex h-9 w-9 items-center justify-center rounded-full border border-[#deded9] bg-white text-[#6f6f6d] shadow-sm hover:bg-[#ececea] hover:text-[#111111]"
               >
                 <Icon icon="solar:arrow-left-linear" className="h-4 w-4" />
@@ -4012,6 +4427,16 @@ export default function ProjectStudioPage() {
                             </span>
                           </div>
                         )}
+                        <div className="mt-3 flex items-start gap-2 rounded-xl border border-amber-300/70 bg-amber-50 px-3 py-2 text-[11px] leading-relaxed text-amber-900">
+                          <Icon
+                            icon="solar:info-circle-linear"
+                            className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600"
+                          />
+                          <div className="space-y-0.5">
+                            <p>{DURING_UPLOAD_NOTICE}</p>
+                            <p className="sm:hidden">{DURING_UPLOAD_MOBILE_NOTICE}</p>
+                          </div>
+                        </div>
                       </div>
                     );
                   }
@@ -4054,16 +4479,36 @@ export default function ProjectStudioPage() {
                                 : ""}
                             </p>
                           )}
+                          {project.has_rights_confirmation === false && (
+                            <label className="mt-2.5 flex cursor-pointer items-start gap-2 rounded-lg border border-black/10 bg-white/70 px-3 py-2 text-[11px] text-[#111111]">
+                              <input
+                                type="checkbox"
+                                checked={resumeRightsConfirmed}
+                                onChange={(e) => {
+                                  setResumeRightsConfirmed(e.target.checked);
+                                  if (e.target.checked) {
+                                    setResumeUploadError(null);
+                                  }
+                                }}
+                                className="mt-0.5 h-3.5 w-3.5 accent-[#f2503f]"
+                              />
+                              <span>{RIGHTS_CONFIRMATION_TEXT}</span>
+                            </label>
+                          )}
                         </div>
                         <div className="flex shrink-0 flex-wrap items-center gap-2">
                           <button
                             type="button"
+                            disabled={
+                              project.has_rights_confirmation === false &&
+                              !resumeRightsConfirmed
+                            }
                             onClick={() =>
                               void handleResumeProjectUpload(undefined, {
                                 restart: isExpired,
                               })
                             }
-                            className="inline-flex items-center gap-1.5 rounded-full bg-[#f2503f] px-4 py-2 text-xs font-semibold text-white transition hover:bg-[#d93a2a]"
+                            className="inline-flex items-center gap-1.5 rounded-full bg-[#f2503f] px-4 py-2 text-xs font-semibold text-white transition hover:bg-[#d93a2a] disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             <Icon
                               icon={
@@ -4171,6 +4616,20 @@ export default function ProjectStudioPage() {
                 </div>
               ) : (
                 <div>
+                  {uploadQueuedConfirmed &&
+                    (project.status === "ingesting" ||
+                      project.status === "transcribing" ||
+                      project.status === "analyzing") && (
+                      <div className="mb-4 flex items-start gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-900">
+                        <Icon
+                          icon="solar:check-circle-bold"
+                          className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600"
+                        />
+                        <span className="font-medium">
+                          {UPLOAD_COMPLETE_QUEUED_NOTICE}
+                        </span>
+                      </div>
+                    )}
                   {processingStuck && (
                     <div className="mb-4 flex flex-wrap items-center gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-amber-900">
                       <Icon
@@ -5247,6 +5706,8 @@ export default function ProjectStudioPage() {
                           type="button"
                           onClick={() => {
                             setEditingWordIdx(null);
+                            setWordEditRange(null);
+                            setTranscriptConflictNotice(null);
                             setTrimMode("edit_words");
                           }}
                           className={`font-geist rounded-full px-3 py-1 text-xs font-medium transition ${
@@ -5426,6 +5887,288 @@ export default function ProjectStudioPage() {
                           </button>
                         )}
                       </div>
+                    </div>
+                  )}
+
+                  {trimMode === "edit_words" && words.length > 0 && (
+                    <div className="mt-3 space-y-2.5 rounded-xl border border-[#deded9] bg-[#f8f8f6] px-3.5 py-3 text-xs text-[#111111]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-[#111111]">
+                            Edit Words
+                          </span>
+                          <span className="text-[11px] text-[#6f6f6d]">
+                            Text edits, merges, splits, and hiding apply to{" "}
+                            <strong className="text-[#111111]">
+                              every clip using these words
+                            </strong>
+                            . Click a word, or Shift-click to select neighbors to merge.
+                          </span>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={
+                              wordUndoStack.length === 0 ||
+                              transcriptSaveState === "saving"
+                            }
+                            onClick={() => void handleUndoWordEdit()}
+                            title={
+                              wordUndoStack.length > 0
+                                ? `Undo: ${wordUndoStack[wordUndoStack.length - 1]!.label} (Ctrl+Z)`
+                                : "Nothing to undo"
+                            }
+                            className="inline-flex items-center gap-1 rounded-full border border-[#deded9] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#111111] transition hover:border-[#111111] disabled:cursor-not-allowed disabled:opacity-45"
+                          >
+                            <Icon
+                              icon="solar:undo-left-round-linear"
+                              className="h-3.5 w-3.5"
+                            />
+                            Undo
+                            {wordUndoStack.length > 0
+                              ? ` (${wordUndoStack.length})`
+                              : ""}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setWordEditRange(null);
+                              setEditingWordIdx(null);
+                              setTrimMode("seek");
+                            }}
+                            className="rounded-full border border-[#deded9] bg-white px-2.5 py-1 text-[11px] font-medium text-[#6f6f6d] hover:text-[#111111]"
+                          >
+                            Done
+                          </button>
+                        </div>
+                      </div>
+
+                      {transcriptConflictNotice && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
+                          <span>{transcriptConflictNotice}</span>
+                          <button
+                            type="button"
+                            onClick={() => setTranscriptConflictNotice(null)}
+                            className="font-semibold underline"
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+                      )}
+
+                      {wordEditRange !== null &&
+                        words[wordEditRange.startIdx] &&
+                        words[wordEditRange.endIdx] && (() => {
+                          const lo = Math.min(
+                            wordEditRange.startIdx,
+                            wordEditRange.endIdx,
+                          );
+                          const hi = Math.max(
+                            wordEditRange.startIdx,
+                            wordEditRange.endIdx,
+                          );
+                          const isRange = hi > lo;
+                          const selectedSlice = words.slice(lo, hi + 1);
+                          const firstWord = selectedSlice[0]!;
+                          const lastWord = selectedSlice[selectedSlice.length - 1]!;
+                          const allHidden = selectedSlice.every((w) => w.hidden);
+                          const splitParts = wordEditDraftText
+                            .trim()
+                            .split(/\s+/)
+                            .filter(Boolean);
+                          const canSplit = !isRange && splitParts.length >= 2;
+
+                          return (
+                            <div className="space-y-2 rounded-lg border border-[#f2503f]/30 bg-white p-2.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                                <span className="font-medium text-[#111111]">
+                                  {isRange ? (
+                                    <>
+                                      Merging {selectedSlice.length} words:{" "}
+                                      <span className="font-semibold text-[#f2503f]">
+                                        {selectedSlice
+                                          .map((w) => `"${w.w}"`)
+                                          .join(" + ")}
+                                      </span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      Selected word:{" "}
+                                      <span className="font-semibold text-[#f2503f]">
+                                        &ldquo;{firstWord.w}&rdquo;
+                                      </span>
+                                      {firstWord.hidden && (
+                                        <span className="ml-1.5 rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
+                                          Hidden from captions
+                                        </span>
+                                      )}
+                                    </>
+                                  )}
+                                  <span className="font-mono-tech ml-2 text-[10px] text-[#6f6f6d]">
+                                    {formatTimecode(firstWord.s)}–
+                                    {formatTimecode(lastWord.e)}
+                                  </span>
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setWordEditRange(null)}
+                                  className="text-[11px] text-[#6f6f6d] hover:text-[#111111]"
+                                >
+                                  Clear
+                                </button>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-2">
+                                <input
+                                  type="text"
+                                  value={wordEditDraftText}
+                                  onChange={(e) =>
+                                    setWordEditDraftText(e.target.value)
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") {
+                                      e.preventDefault();
+                                      if (isRange) {
+                                        void handleMergeSelectedWords(
+                                          lo,
+                                          hi,
+                                          wordEditDraftText,
+                                        );
+                                      } else if (canSplit) {
+                                        void handleSplitSelectedWord(
+                                          lo,
+                                          wordEditDraftText,
+                                        );
+                                      } else {
+                                        void handleSaveWordEdit(
+                                          lo,
+                                          wordEditDraftText,
+                                        );
+                                      }
+                                    } else if (e.key === "Escape") {
+                                      e.preventDefault();
+                                      setWordEditRange(null);
+                                    }
+                                  }}
+                                  placeholder={
+                                    isRange
+                                      ? "Replacement word (e.g. Nvidia)"
+                                      : "Edit word or add a space to split"
+                                  }
+                                  className="min-w-[180px] flex-1 rounded-full border border-[#deded9] bg-white px-3 py-1.5 text-xs text-[#111111] focus:border-[#f2503f] focus:outline-none"
+                                />
+
+                                {isRange ? (
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      !wordEditDraftText.trim() ||
+                                      transcriptSaveState === "saving"
+                                    }
+                                    onClick={() =>
+                                      void handleMergeSelectedWords(
+                                        lo,
+                                        hi,
+                                        wordEditDraftText,
+                                      )
+                                    }
+                                    className="font-geist rounded-full bg-[#f2503f] px-3.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#d93a2a] disabled:opacity-50"
+                                  >
+                                    Merge words
+                                  </button>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={
+                                        !wordEditDraftText.trim() ||
+                                        wordEditDraftText.trim() ===
+                                          firstWord.w ||
+                                        transcriptSaveState === "saving"
+                                      }
+                                      onClick={() =>
+                                        void handleSaveWordEdit(
+                                          lo,
+                                          wordEditDraftText,
+                                        )
+                                      }
+                                      className="font-geist rounded-full bg-[#111111] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#222222] disabled:opacity-45"
+                                    >
+                                      Save text
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={
+                                        !canSplit ||
+                                        transcriptSaveState === "saving"
+                                      }
+                                      title="Type two or more words separated by a space in the box, then click Split word"
+                                      onClick={() =>
+                                        void handleSplitSelectedWord(
+                                          lo,
+                                          wordEditDraftText,
+                                        )
+                                      }
+                                      className="font-geist rounded-full border border-[#deded9] bg-white px-3 py-1.5 text-[11px] font-semibold text-[#111111] hover:border-[#111111] disabled:cursor-not-allowed disabled:opacity-45"
+                                    >
+                                      Split word
+                                    </button>
+                                    {hi + 1 < words.length && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setWordEditRange({
+                                            startIdx: lo,
+                                            endIdx: hi + 1,
+                                          });
+                                          setWordEditDraftText(firstWord.w);
+                                        }}
+                                        title={`Select "${firstWord.w}" + "${words[hi + 1]!.w}" to merge`}
+                                        className="font-geist rounded-full border border-[#f2503f]/50 bg-[#fdeae7]/60 px-3 py-1.5 text-[11px] font-semibold text-[#111111] hover:bg-[#f2503f] hover:text-white"
+                                      >
+                                        Merge with &ldquo;{words[hi + 1]!.w}
+                                        &rdquo;
+                                      </button>
+                                    )}
+                                  </>
+                                )}
+
+                                {isRange && hi + 1 < words.length && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setWordEditRange({
+                                        startIdx: lo,
+                                        endIdx: hi + 1,
+                                      })
+                                    }
+                                    className="rounded-full border border-[#deded9] bg-white px-2.5 py-1.5 text-[11px] font-medium text-[#6f6f6d] hover:text-[#111111]"
+                                  >
+                                    + Include &ldquo;{words[hi + 1]!.w}&rdquo;
+                                  </button>
+                                )}
+
+                                <button
+                                  type="button"
+                                  disabled={transcriptSaveState === "saving"}
+                                  title="Removes from captions only (preview, export, SRT); audio and video stay"
+                                  onClick={() =>
+                                    void handleToggleHideSelectedWords(
+                                      lo,
+                                      hi,
+                                      !allHidden,
+                                    )
+                                  }
+                                  className="font-geist rounded-full border border-[#deded9] bg-white px-3 py-1.5 text-[11px] font-semibold text-[#111111] hover:border-[#111111] disabled:opacity-45"
+                                >
+                                  {allHidden
+                                    ? "Show in captions"
+                                    : "Hide from captions"}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })()}
                     </div>
                   )}
 
@@ -5825,6 +6568,11 @@ export default function ProjectStudioPage() {
                                 ? idx === newClipRange.startIdx
                                 : idx >= newClipRange.startIdx &&
                                   idx <= newClipRange.endIdx);
+                            const inWordEditSelection =
+                              trimMode === "edit_words" &&
+                              wordEditRange !== null &&
+                              idx >= Math.min(wordEditRange.startIdx, wordEditRange.endIdx) &&
+                              idx <= Math.max(wordEditRange.startIdx, wordEditRange.endIdx);
                             const isFiller = isFillerWord(token.w);
 
                             if (editingWordIdx === idx) {
@@ -5903,7 +6651,11 @@ export default function ProjectStudioPage() {
                                   type="button"
                                   data-word-idx={idx}
                                   data-word-start={token.s}
-                                  onClick={() => handleWordClick(token, idx)}
+                                  onClick={(e) =>
+                                    handleWordClick(token, idx, {
+                                      shiftKey: e.shiftKey,
+                                    })
+                                  }
                                   onDragOver={(e) => {
                                     if (dragHandleMode) e.preventDefault();
                                   }}
@@ -5912,40 +6664,46 @@ export default function ProjectStudioPage() {
                                     handleDropTranscriptHandle(token, idx);
                                   }}
                                   title={
-                                    token.uncertain
-                                      ? token.suggestedCorrection
-                                        ? `Possibly misheard — suggested: "${token.suggestedCorrection}" (click in Edit Words to fix)`
-                                        : "Possibly misheard — review this word"
-                                      : trimMode === "edit_words"
-                                        ? `Click to edit "${token.w}"`
-                                        : isFiller && inActiveClip
-                                          ? `${token.s.toFixed(2)}s - ${token.e.toFixed(2)}s (filler word)`
-                                          : `${token.s.toFixed(2)}s - ${token.e.toFixed(2)}s`
+                                    token.hidden
+                                      ? `"${token.w}" is hidden from captions (audio & video stay)`
+                                      : token.uncertain
+                                        ? token.suggestedCorrection
+                                          ? `Possibly misheard — suggested: "${token.suggestedCorrection}" (click in Edit Words to fix)`
+                                          : "Possibly misheard — review this word"
+                                        : trimMode === "edit_words"
+                                          ? `Click to edit "${token.w}" (Shift-click another word to merge)`
+                                          : isFiller && inActiveClip
+                                            ? `${token.s.toFixed(2)}s - ${token.e.toFixed(2)}s (filler word)`
+                                            : `${token.s.toFixed(2)}s - ${token.e.toFixed(2)}s`
                                   }
                                   className={`rounded-md px-1.5 py-0.5 text-sm transition ${
                                     dragHandleMode
                                       ? "ring-1 ring-dashed ring-[#f2503f]"
                                       : ""
                                   } ${
-                                    isCurrent
-                                      ? "bg-[#111111] font-semibold text-white shadow-sm"
-                                      : inNewClipSelection
-                                        ? "bg-[#f2503f] font-medium text-white"
-                                        : isActiveSearchMatch
-                                          ? "bg-amber-300 font-semibold text-[#111111] ring-2 ring-amber-500"
-                                          : isSearchMatch
-                                            ? "bg-amber-100 text-[#111111] ring-1 ring-amber-300"
-                                            : inActiveClip
-                                              ? "bg-[#fdeae7] text-[#111111] hover:bg-[#e8e3df]"
-                                              : "text-[#6f6f6d] hover:bg-[#ececea] hover:text-[#111111]"
+                                    inWordEditSelection
+                                      ? "bg-[#f2503f] font-semibold text-white ring-2 ring-[#f2503f]/40"
+                                      : isCurrent
+                                        ? "bg-[#111111] font-semibold text-white shadow-sm"
+                                        : inNewClipSelection
+                                          ? "bg-[#f2503f] font-medium text-white"
+                                          : isActiveSearchMatch
+                                            ? "bg-amber-300 font-semibold text-[#111111] ring-2 ring-amber-500"
+                                            : isSearchMatch
+                                              ? "bg-amber-100 text-[#111111] ring-1 ring-amber-300"
+                                              : inActiveClip
+                                                ? "bg-[#fdeae7] text-[#111111] hover:bg-[#e8e3df]"
+                                                : "text-[#6f6f6d] hover:bg-[#ececea] hover:text-[#111111]"
                                   } ${
-                                    trimMode === "edit_words"
-                                      ? "underline decoration-[#f2503f]/40 decoration-dotted underline-offset-4"
-                                      : trimMode === "seek" &&
-                                          inActiveClip &&
-                                          isFiller
-                                        ? "underline decoration-amber-500/70 decoration-dashed underline-offset-4"
-                                        : ""
+                                    token.hidden
+                                      ? "line-through opacity-55"
+                                      : trimMode === "edit_words"
+                                        ? "underline decoration-[#f2503f]/40 decoration-dotted underline-offset-4"
+                                        : trimMode === "seek" &&
+                                            inActiveClip &&
+                                            isFiller
+                                          ? "underline decoration-amber-500/70 decoration-dashed underline-offset-4"
+                                          : ""
                                   }`}
                                 >
                                   {token.w}

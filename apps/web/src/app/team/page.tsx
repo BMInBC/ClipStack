@@ -69,6 +69,18 @@ export default function TeamPage() {
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<"editor" | "viewer">("editor");
   const [busy, setBusy] = useState(false);
+  const [resendingInviteId, setResendingInviteId] = useState<string | null>(null);
+  const [copiedInviteId, setCopiedInviteId] = useState<string | null>(null);
+  const [urlInviteToken, setUrlInviteToken] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const sp = new URLSearchParams(window.location.search);
+    const tok = sp.get("invite")?.trim();
+    if (tok) {
+      setUrlInviteToken(tok);
+    }
+  }, []);
 
   const loadTeam = useCallback(async () => {
     try {
@@ -121,20 +133,73 @@ export default function TeamPage() {
     setErrorMsg(null);
     setStatusMsg(null);
     try {
+      const targetEmail = inviteEmail.trim();
       const res = await fetch("/api/team/invites", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: inviteEmail.trim(), role: inviteRole }),
+        body: JSON.stringify({ email: targetEmail, role: inviteRole }),
       });
-      const json = (await res.json()) as { error?: string };
-      if (!res.ok) throw new Error(json.error || "Failed to send invite");
+      const json = (await res.json()) as {
+        error?: string;
+        emailSent?: boolean;
+        emailError?: string | null;
+      };
+      if (!res.ok) throw new Error(json.error || "Failed to create invite");
       setInviteEmail("");
-      setStatusMsg("Invite created.");
+      if (json.emailSent) {
+        setStatusMsg(`Invite sent to ${targetEmail}.`);
+      } else {
+        setErrorMsg(
+          json.emailError ||
+            "Invite was saved, but the email could not be sent. Use Copy invite link to share it manually.",
+        );
+      }
       await loadTeam();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to invite member");
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleResendInvite = async (inv: TeamInviteRow) => {
+    if (resendingInviteId || busy) return;
+    setResendingInviteId(inv.id);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await fetch(`/api/team/invites/${inv.id}/resend`, {
+        method: "POST",
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        emailSent?: boolean;
+      };
+      if (!res.ok || !json.emailSent) {
+        throw new Error(json.error || "Failed to resend invite email");
+      }
+      setStatusMsg(`Invite sent to ${inv.email}.`);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Failed to resend invite email",
+      );
+    } finally {
+      setResendingInviteId(null);
+    }
+  };
+
+  const handleCopyInviteLink = async (inv: TeamInviteRow) => {
+    if (typeof window === "undefined") return;
+    const url = `${window.location.origin}/team?invite=${encodeURIComponent(inv.token)}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedInviteId(inv.id);
+      setStatusMsg(`Invite link copied for ${inv.email}.`);
+      setTimeout(() => {
+        setCopiedInviteId((curr) => (curr === inv.id ? null : curr));
+      }, 2500);
+    } catch {
+      setErrorMsg(`Could not access clipboard. Copy this link: ${url}`);
     }
   };
 
@@ -149,6 +214,12 @@ export default function TeamPage() {
       });
       const json = (await res.json()) as { error?: string };
       if (!res.ok) throw new Error(json.error || "Failed to accept invite");
+      setUrlInviteToken(null);
+      if (typeof window !== "undefined") {
+        const url = new URL(window.location.href);
+        url.searchParams.delete("invite");
+        window.history.replaceState({}, "", url.pathname + url.search);
+      }
       setStatusMsg("Joined team workspace.");
       await Promise.all([loadTeam(), refreshSession()]);
     } catch (err) {
@@ -161,6 +232,7 @@ export default function TeamPage() {
   const handleRevokeInvite = async (inviteId: string) => {
     setBusy(true);
     setErrorMsg(null);
+    setStatusMsg(null);
     try {
       const res = await fetch(`/api/team/invites/${inviteId}`, {
         method: "DELETE",
@@ -169,6 +241,15 @@ export default function TeamPage() {
         const json = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(json.error || "Failed to revoke invite");
       }
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              invites: prev.invites.filter((inv) => inv.id !== inviteId),
+            }
+          : prev,
+      );
+      setStatusMsg("Invite revoked. Seat freed.");
       await loadTeam();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to revoke invite");
@@ -214,7 +295,10 @@ export default function TeamPage() {
   const planCfg = summary ? PLAN_CONFIG[summary.planTier] : PLAN_CONFIG.free;
   const team = summary?.team ?? null;
   const isOwner = team?.role === "owner";
-  const seatsUsed = (data?.members.length ?? 0) + (data?.invites.length ?? 0);
+  const memberCount = data?.members.length ?? 0;
+  const pendingCount = data?.invites.length ?? 0;
+  const seatsUsed = memberCount + pendingCount;
+  const seatCap = summary?.seatCap ?? planCfg.baseSeats;
 
   return (
     <div className="relative min-h-screen bg-[#ececea] text-[#111111]">
@@ -258,6 +342,28 @@ export default function TeamPage() {
             <div className="glass-card-subtle h-72 animate-pulse rounded-[28px]" />
           ) : (
             <div className="space-y-6">
+              {urlInviteToken && (
+                <div className="glass-card rounded-[28px] border border-[#f2503f]/40 p-6">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h2 className="text-base font-medium text-[#111111]">
+                        You&apos;ve been invited to join a team workspace
+                      </h2>
+                      <p className="mt-0.5 text-xs text-[#6f6f6d]">
+                        Click Accept Invite below to join using your signed-in account.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleAcceptInvite(urlInviteToken)}
+                      className="btn-coral rounded-full px-5 py-2 text-xs font-semibold disabled:opacity-50"
+                    >
+                      {busy ? "Joining..." : "Accept Invite"}
+                    </button>
+                  </div>
+                </div>
+              )}
               {data && data.incomingInvites.length > 0 && (
                 <div className="glass-card rounded-[28px] p-6">
                   <h2 className="text-base font-medium text-[#111111]">
@@ -353,15 +459,13 @@ export default function TeamPage() {
                           Members &amp; Per-Member Caps
                         </h2>
                         <p className="text-xs text-[#6f6f6d]">
-                          Seats used:{" "}
                           <span className="font-mono-tech font-bold text-[#111111]">
-                            {seatsUsed} / {summary?.seatCap}
-                          </span>{" "}
-                          ({planCfg.baseSeats} base
+                            {memberCount} {memberCount === 1 ? "member" : "members"},{" "}
+                            {pendingCount} pending ({seatsUsed} of {seatCap} seats)
+                          </span>
                           {summary && summary.extraSeats > 0
-                            ? ` + ${summary.extraSeats} extra`
+                            ? ` · ${planCfg.baseSeats} base + ${summary.extraSeats} extra`
                             : ""}
-                          )
                         </p>
                       </div>
                     </div>
@@ -493,19 +597,40 @@ export default function TeamPage() {
                         {data.invites.map((inv) => (
                           <div
                             key={inv.id}
-                            className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/10 px-3 py-2 text-xs"
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/10 px-3 py-2 text-xs"
                           >
-                            <span className="truncate text-white">
+                            <span className="min-w-0 flex-1 truncate text-white">
                               {inv.email} ({inv.role})
                             </span>
                             {isOwner && (
-                              <button
-                                type="button"
-                                onClick={() => void handleRevokeInvite(inv.id)}
-                                className="text-[#f2503f] hover:underline"
-                              >
-                                Revoke
-                              </button>
+                              <div className="flex shrink-0 items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={resendingInviteId === inv.id || busy}
+                                  onClick={() => void handleResendInvite(inv)}
+                                  className="rounded-full border border-white/20 px-2.5 py-0.5 text-[11px] font-medium text-white transition hover:border-white/50 hover:bg-white/10 disabled:opacity-50"
+                                >
+                                  {resendingInviteId === inv.id
+                                    ? "Sending..."
+                                    : "Resend invite"}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCopyInviteLink(inv)}
+                                  className="rounded-full border border-white/20 px-2.5 py-0.5 text-[11px] font-medium text-white transition hover:border-white/50 hover:bg-white/10"
+                                >
+                                  {copiedInviteId === inv.id
+                                    ? "Copied!"
+                                    : "Copy invite link"}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleRevokeInvite(inv.id)}
+                                  className="text-[#f2503f] hover:underline"
+                                >
+                                  Revoke
+                                </button>
+                              </div>
                             )}
                           </div>
                         ))}

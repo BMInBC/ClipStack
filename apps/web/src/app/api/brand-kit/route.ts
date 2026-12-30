@@ -6,6 +6,7 @@ import {
   hasPlanFeature,
 } from "@clipstack/shared";
 import { getPresignedGetUrl } from "@clipstack/shared/storage";
+import { evaluateAssetEditPermission } from "@/lib/asset-permissions";
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { COLLECTIONS, db } from "@/lib/db";
 import { getUserPlanAndCreditSummary } from "@/lib/workspace";
@@ -43,11 +44,18 @@ export async function GET(request: Request) {
       ? await getPresignedGetUrl(merged.logoR2Key, 3600).catch(() => null)
       : null;
 
+    const locked = !hasPlanFeature(summary.planTier, "brand_kits");
+    const teamRole = isTeamScope && summary.team ? summary.team.role : "owner";
+    const canEdit =
+      !locked && (!isTeamScope || teamRole === "owner" || teamRole === "editor");
+
     return NextResponse.json({
       brandKit: merged,
       logoUrl,
       planTier: summary.planTier,
-      locked: !hasPlanFeature(summary.planTier, "brand_kits"),
+      locked,
+      canEdit,
+      teamRole,
       scope: isTeamScope ? "team" : "personal",
       team: summary.team,
       monthlyCreditsTotal: summary.monthlyCreditsTotal,
@@ -97,12 +105,30 @@ export async function PATCH(request: Request) {
 
     const isTeamScope = Boolean(summary.team) && scopeParam !== "personal";
     if (isTeamScope && summary.team) {
-      if (summary.team.role === "viewer") {
+      const perm = evaluateAssetEditPermission({ role: summary.team.role });
+      if (!perm.allowed) {
         return NextResponse.json(
-          { error: "Viewers cannot edit the team Brand Kit." },
+          { error: "Only team owners and editors can edit the team Brand Kit." },
           { status: 403 },
         );
       }
+    }
+
+    const expectedPrefix =
+      isTeamScope && summary.team
+        ? `brand-kits/team-${summary.team.id}/`
+        : `brand-kits/user-${auth.user.id}/`;
+    if (
+      parsed.data.logoR2Key &&
+      !parsed.data.logoR2Key.startsWith(expectedPrefix)
+    ) {
+      return NextResponse.json(
+        { error: "Invalid logo reference for this workspace." },
+        { status: 403 },
+      );
+    }
+
+    if (isTeamScope && summary.team) {
       await db
         .collection(COLLECTIONS.teams)
         .doc(summary.team.id)
