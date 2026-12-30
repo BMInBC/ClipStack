@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { CLIP_HOOK_STYLES, CLIP_TITLE_MAX_CHARS } from "./clip-titles.js";
 import { RIGHTS_CONFIRMATION_VERSION } from "./imports.js";
 import { ALLOWED_VIDEO_MIME_TYPES } from "./types.js";
 
@@ -296,10 +297,18 @@ export const normalizedCropBoxSchema = z.object({
 
 export const clipUpdateSchema = z
   .object({
-    title: z.string().trim().min(1).max(180).optional(),
-    title_option_style: z
-      .enum(["curiosity", "direct_benefit", "story"])
+    title: z
+      .string()
+      .trim()
+      .min(1, "Title cannot be empty.")
+      .max(
+        CLIP_TITLE_MAX_CHARS,
+        `Title must be ${CLIP_TITLE_MAX_CHARS} characters or fewer.`,
+      )
       .optional(),
+    title_option_style: z.enum(CLIP_HOOK_STYLES).optional(),
+    restore_ai_title: z.boolean().optional(),
+    regenerate_title_options: z.boolean().optional(),
     start_sec: z.number().nonnegative().optional(),
     end_sec: z.number().positive().optional(),
     start_ms: z.number().int().nonnegative().optional(),

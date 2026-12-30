@@ -129,6 +129,7 @@ export async function processRemixJob(
         maxRemixes: mode === "single" ? 0 : 5,
         remixRequestPrompt: prompt,
         skipRemixStage: mode === "single",
+        allowRemixOverlapWithSingles: mode === "mix",
         callGroq: options?.callGroq ?? createGroqCompletionWithRetry,
         extractJson: extractJsonObject,
       });
@@ -200,10 +201,36 @@ export async function processRemixJob(
       if (mode === "mix" || mode === "both") {
         for (const remix of v2.remixes) {
           if (remix.segments.length < 2) continue;
+          const hookReason = (remix.judgeReason || remix.why).slice(0, 500);
           prepared.push({
             title: remix.title,
-            hook_reason: remix.why,
+            hook_reason: hookReason,
             segments: remix.segments,
+            ...(remix.editorialScore !== undefined && remix.editorialScore !== null
+              ? {
+                  score: {
+                    value: remix.editorialScore,
+                    hook:
+                      remix.hook !== undefined && remix.hook !== null
+                        ? Number((remix.hook * 2).toFixed(1))
+                        : null,
+                    completeness:
+                      remix.standalone !== undefined && remix.standalone !== null
+                        ? Number((remix.standalone * 2).toFixed(1))
+                        : null,
+                    payoff:
+                      remix.payoff !== undefined && remix.payoff !== null
+                        ? Number((remix.payoff * 2).toFixed(1))
+                        : null,
+                    relevance:
+                      remix.relevance !== undefined && remix.relevance !== null
+                        ? Number((remix.relevance * 2).toFixed(1))
+                        : null,
+                    reason: hookReason.slice(0, 220),
+                    ...(remix.judgeSource ? { judge_source: remix.judgeSource } : {}),
+                  },
+                }
+              : {}),
             ...(remix.titleOptions ? { titleOptions: remix.titleOptions } : {}),
           });
         }

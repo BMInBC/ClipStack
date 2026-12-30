@@ -56,6 +56,29 @@ export interface VideoProfile {
   summary: string;
 }
 
+export type RejectedCandidateStage =
+  | "extract_validation"
+  | "dedupe"
+  | "judge"
+  | "rejudge"
+  | "payoff_extension"
+  | "overlap_with_kept"
+  | "remix_validation"
+  | "remix_review"
+  | "remix_judge"
+  | "remix_overlap";
+
+export interface RejectedCandidateRecord {
+  stage: RejectedCandidateStage;
+  kind: "single" | "remix";
+  id: string;
+  title: string;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  reason: string;
+}
+
 export interface ExtractedCandidate {
   id: string;
   startId: string;
@@ -1170,11 +1193,201 @@ function candidatesOverlap(
     Math.min(a.endSec, b.endSec) - Math.max(a.startSec, b.startSec),
   );
   if (inter <= 0) return false;
-  const union = Math.max(a.endSec, b.endSec) - Math.min(a.startSec, b.startSec);
   const minDur = Math.min(a.endSec - a.startSec, b.endSec - b.startSec);
-  const iou = union > 0 ? inter / union : 0;
   const containment = minDur > 0 ? inter / minDur : 0;
-  return iou > 0.5 || containment >= 0.78;
+  return containment >= 0.25 || inter >= 5;
+}
+
+/**
+ * Checks whether two clips (single-segment or multi-segment remixes) repeat
+ * meaningful source material (more than `minOverlapRatio` of the shorter
+ * overlapping segment or more than `minOverlapSec` seconds).
+ */
+export function doSegmentSetsOverlap(
+  a: Array<{ start_sec: number; end_sec: number }>,
+  b: Array<{ start_sec: number; end_sec: number }>,
+  opts?: { minOverlapRatio?: number; minOverlapSec?: number },
+): boolean {
+  const minRatio = opts?.minOverlapRatio ?? 0.2;
+  const minSec = opts?.minOverlapSec ?? 4;
+  for (const sa of a) {
+    const durA = Math.max(0, sa.end_sec - sa.start_sec);
+    for (const sb of b) {
+      const inter = Math.max(
+        0,
+        Math.min(sa.end_sec, sb.end_sec) - Math.max(sa.start_sec, sb.start_sec),
+      );
+      if (inter <= 0) continue;
+      const durB = Math.max(0, sb.end_sec - sb.start_sec);
+      const minDur = Math.min(durA, durB);
+      if (inter >= minSec || (minDur > 0 && inter / minDur >= minRatio)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Eliminates repeated material across BOTH singles and remixes in a single pass.
+ * Competes clips strictly on editorialScore (on ties or within `singleTieMargin`,
+ * prefers the clean single clip over a stitched remix), ensuring zero overlapping
+ * segments or shared remix moment IDs across kept clips.
+ */
+export function suppressCrossClipMaterialDuplicates<
+  TSingle extends {
+    id: string;
+    title: string;
+    startSec: number;
+    endSec: number;
+    editorialScore: number | null;
+    payoff: number | null;
+  },
+  TRemix extends {
+    title: string;
+    segments: ClipSegment[];
+    momentIds: string[];
+    editorialScore?: number | null;
+    payoff?: number | null;
+    totalSec: number;
+  },
+>(params: {
+  singles: TSingle[];
+  remixes: TRemix[];
+  allowRemixOverlapWithSingles?: boolean;
+  singleTieMargin?: number;
+  minOverlapRatio?: number;
+  minOverlapSec?: number;
+}): {
+  keptSingles: TSingle[];
+  keptRemixes: TRemix[];
+  rejected: RejectedCandidateRecord[];
+} {
+  const {
+    singles,
+    remixes,
+    allowRemixOverlapWithSingles = false,
+    singleTieMargin = 4,
+    minOverlapRatio = 0.2,
+    minOverlapSec = 4,
+  } = params;
+
+  type PoolItem =
+    | {
+        kind: "single";
+        item: TSingle;
+        segments: Array<{ start_sec: number; end_sec: number }>;
+        momentIds: Set<string>;
+        score: number;
+        payoff: number;
+        startSec: number;
+      }
+    | {
+        kind: "remix";
+        item: TRemix;
+        segments: Array<{ start_sec: number; end_sec: number }>;
+        momentIds: Set<string>;
+        score: number;
+        payoff: number;
+        startSec: number;
+      };
+
+  const pool: PoolItem[] = [];
+  for (const s of singles) {
+    pool.push({
+      kind: "single",
+      item: s,
+      segments: [{ start_sec: s.startSec, end_sec: s.endSec }],
+      momentIds: new Set<string>(),
+      score: s.editorialScore ?? -1,
+      payoff: s.payoff ?? -1,
+      startSec: s.startSec,
+    });
+  }
+  for (const r of remixes) {
+    const startSec =
+      r.segments.length > 0
+        ? Math.min(...r.segments.map((seg) => seg.start_sec))
+        : 0;
+    pool.push({
+      kind: "remix",
+      item: r,
+      segments: r.segments,
+      momentIds: new Set(r.momentIds.map((m) => m.trim().toUpperCase())),
+      score: r.editorialScore ?? -1,
+      payoff: r.payoff ?? -1,
+      startSec,
+    });
+  }
+
+  pool.sort((a, b) => {
+    const scoreDiff = b.score - a.score;
+    if (Math.abs(scoreDiff) <= singleTieMargin && a.kind !== b.kind) {
+      return a.kind === "single" ? -1 : 1;
+    }
+    if (scoreDiff !== 0) return scoreDiff;
+    if (b.payoff !== a.payoff) return b.payoff - a.payoff;
+    return a.startSec - b.startSec;
+  });
+
+  const keptPool: PoolItem[] = [];
+  const rejected: RejectedCandidateRecord[] = [];
+
+  for (const cand of pool) {
+    const conflict = keptPool.find((k) => {
+      if (allowRemixOverlapWithSingles && k.kind !== cand.kind) return false;
+      if (cand.kind === "remix" && k.kind === "remix") {
+        for (const id of cand.momentIds) {
+          if (k.momentIds.has(id)) return true;
+        }
+      }
+      return doSegmentSetsOverlap(k.segments, cand.segments, {
+        minOverlapRatio,
+        minOverlapSec,
+      });
+    });
+
+    if (!conflict) {
+      keptPool.push(cand);
+      continue;
+    }
+
+    const startSec =
+      cand.segments.length > 0
+        ? Math.min(...cand.segments.map((s) => s.start_sec))
+        : 0;
+    const endSec =
+      cand.segments.length > 0
+        ? Math.max(...cand.segments.map((s) => s.end_sec))
+        : 0;
+    const durationSec = Number(
+      cand.segments
+        .reduce((sum, s) => sum + Math.max(0, s.end_sec - s.start_sec), 0)
+        .toFixed(1),
+    );
+    rejected.push({
+      stage: cand.kind === "remix" ? "remix_overlap" : "overlap_with_kept",
+      kind: cand.kind,
+      id: cand.kind === "single" ? cand.item.id : cand.item.momentIds.join("+"),
+      title: cand.item.title,
+      startSec,
+      endSec,
+      durationSec,
+      reason: `Repeated material already used in ${conflict.kind} clip "${conflict.item.title}".`,
+    });
+  }
+
+  const keptSingles = keptPool
+    .filter((p): p is Extract<PoolItem, { kind: "single" }> => p.kind === "single")
+    .map((p) => p.item)
+    .sort((a, b) => a.startSec - b.startSec);
+
+  const keptRemixes = keptPool
+    .filter((p): p is Extract<PoolItem, { kind: "remix" }> => p.kind === "remix")
+    .map((p) => p.item)
+    .sort((a, b) => (b.editorialScore ?? -1) - (a.editorialScore ?? -1));
+
+  return { keptSingles, keptRemixes, rejected };
 }
 
 function judgeSourceRank(c: JudgedCandidate): number {

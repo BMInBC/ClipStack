@@ -19,6 +19,7 @@ import {
   llmRemixResultSchema,
   locatePhraseInWords,
   normalizeClipEditData,
+  preserveManualTitlesOnReprocess,
   type ProjectLens,
   refineClipBoundaries,
   resolveWordTimestampOverlaps,
@@ -515,7 +516,41 @@ export function extractJsonObject(raw: string): unknown {
     firstBrace !== -1 && lastBrace > firstBrace
       ? cleaned.slice(firstBrace, lastBrace + 1)
       : cleaned;
-  return JSON.parse(slice) as unknown;
+  try {
+    return JSON.parse(slice) as unknown;
+  } catch (err) {
+    // Handle models that emit trailing commentary or a second JSON object after
+    // the first complete {...} object (e.g. "Unexpected non-whitespace character after JSON").
+    if (firstBrace !== -1) {
+      let depth = 0;
+      let inString = false;
+      let escaped = false;
+      for (let i = firstBrace; i < cleaned.length; i += 1) {
+        const ch = cleaned[i]!;
+        if (inString) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch === "\\") {
+            escaped = true;
+          } else if (ch === '"') {
+            inString = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inString = true;
+        } else if (ch === "{") {
+          depth += 1;
+        } else if (ch === "}") {
+          depth -= 1;
+          if (depth === 0) {
+            return JSON.parse(cleaned.slice(firstBrace, i + 1)) as unknown;
+          }
+        }
+      }
+    }
+    throw err;
+  }
 }
 
 function parseGroqRetryWaitMs(err: unknown): number {
@@ -1367,8 +1402,45 @@ export async function replaceDraftClipsTransactionally(
     const existingSnap = await tx.get(
       db.collection(COLLECTIONS.clips).where("project_id", "==", projectId),
     );
+    const existingDraftDocs = existingSnap.docs.filter(
+      (d) => d.data()?.status === "draft",
+    );
+
+    // Protect manually edited or user-selected draft titles during reprocessing
+    // and AI Remix replacement so user edits are never unexpectedly lost.
+    const preservation = deleteExistingDrafts
+      ? preserveManualTitlesOnReprocess(
+          existingDraftDocs.map((d) => {
+            const data = d.data() ?? {};
+            const ed = (data.edit_data as Partial<ClipEditData> | null) ?? null;
+            return {
+              id: d.id,
+              title: String(data.title ?? ""),
+              start_sec: Number(data.start_sec ?? 0),
+              end_sec: Number(data.end_sec ?? 0),
+              title_edited: Boolean(ed?.title_edited),
+              title_source: ed?.title_source ?? null,
+            };
+          }),
+          newClips.map((c) => ({
+            ...c,
+            title_edited: Boolean(c.edit_data?.title_edited),
+            title_source: c.edit_data?.title_source ?? null,
+          })),
+        )
+      : {
+          updatedNewClips: newClips.map((c) => ({
+            ...c,
+            title_edited: Boolean(c.edit_data?.title_edited),
+            title_source: c.edit_data?.title_source ?? null,
+          })),
+          protectedDraftIdsToKeep: new Set<string>(),
+        };
+
     const draftsToDelete = deleteExistingDrafts
-      ? existingSnap.docs.filter((d) => d.data()?.status === "draft")
+      ? existingDraftDocs.filter(
+          (d) => !preservation.protectedDraftIdsToKeep.has(d.id),
+        )
       : [];
     const remainingCount = existingSnap.size - draftsToDelete.length;
 
@@ -1376,8 +1448,13 @@ export async function replaceDraftClipsTransactionally(
       tx.delete(draftDoc.ref);
     }
 
-    for (const clip of newClips) {
+    for (const clip of preservation.updatedNewClips) {
       const clipId = newId();
+      const finalEditData: ClipEditData = {
+        ...clip.edit_data,
+        ...(clip.title_edited ? { title_edited: true } : {}),
+        ...(clip.title_source ? { title_source: clip.title_source } : {}),
+      };
       tx.set(db.collection(COLLECTIONS.clips).doc(clipId), {
         id: clipId,
         project_id: projectId,
@@ -1389,7 +1466,7 @@ export async function replaceDraftClipsTransactionally(
         layout_mode: "crop_9_16",
         crop_config: { xOffsetRatio: 0.5, autoTrack: true },
         caption_preset: "karaoke_lime",
-        edit_data: clip.edit_data,
+        edit_data: finalEditData,
         status: "draft",
         category: clip.category ?? null,
         output_r2_key: null,
@@ -1399,11 +1476,11 @@ export async function replaceDraftClipsTransactionally(
     }
 
     tx.update(db.collection(COLLECTIONS.projects).doc(projectId), {
-      clip_count: remainingCount + newClips.length,
+      clip_count: remainingCount + preservation.updatedNewClips.length,
       updated_at: ts,
     });
 
-    return newClips.length;
+    return preservation.updatedNewClips.length;
   });
 }
 
@@ -1748,9 +1825,34 @@ export async function processAnalyzeJob(
         // `segments` strictly retains play order (hook first, support(s), payoff last).
         const rangeStartSec = Math.min(...rClip.segments.map((s) => s.start_sec));
         const rangeEndSec = Math.max(...rClip.segments.map((s) => s.end_sec));
+        const hookReason = (rClip.judgeReason || rClip.why).slice(0, 500);
+        const remixScoreInput =
+          rClip.editorialScore !== undefined && rClip.editorialScore !== null
+            ? {
+                value: rClip.editorialScore,
+                hook:
+                  rClip.hook !== undefined && rClip.hook !== null
+                    ? Number((rClip.hook * 2).toFixed(1))
+                    : null,
+                completeness:
+                  rClip.standalone !== undefined && rClip.standalone !== null
+                    ? Number((rClip.standalone * 2).toFixed(1))
+                    : null,
+                payoff:
+                  rClip.payoff !== undefined && rClip.payoff !== null
+                    ? Number((rClip.payoff * 2).toFixed(1))
+                    : null,
+                relevance:
+                  rClip.relevance !== undefined && rClip.relevance !== null
+                    ? Number((rClip.relevance * 2).toFixed(1))
+                    : null,
+                reason: hookReason.slice(0, 220),
+                ...(rClip.judgeSource ? { judge_source: rClip.judgeSource } : {}),
+              }
+            : undefined;
         const clipScore = buildClipViralityScore(
-          undefined,
-          rClip.why,
+          remixScoreInput,
+          hookReason,
           rClip.segments,
         );
         const remixTranscriptSnippet = rClip.segments
@@ -1763,9 +1865,12 @@ export async function processAnalyzeJob(
           durationSec: getSegmentsTotalDuration(rClip.segments),
           segmentCount: rClip.segments.length,
           title: rClip.title,
-          hookReason: rClip.why,
+          hookReason,
           transcriptText: remixTranscriptSnippet,
           score: clipScore,
+          ...(rClip.bestPlatform
+            ? { raw: { best_platform: rClip.bestPlatform, reason: hookReason.slice(0, 220) } }
+            : {}),
         });
         const editData = normalizeClipEditData({
           raw: {

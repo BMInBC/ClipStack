@@ -5,6 +5,8 @@ export const CLIP_CONFLICT_MESSAGE = "This clip was changed by someone else";
 export interface ClipPatchDomainInput {
   title?: unknown;
   title_option_style?: unknown;
+  restore_ai_title?: unknown;
+  regenerate_title_options?: unknown;
   start_sec?: unknown;
   end_sec?: unknown;
   start_ms?: unknown;
@@ -31,7 +33,12 @@ export function getClipPatchDomains(
   patch: ClipPatchDomainInput,
 ): ClipFieldDomain[] {
   const domains: ClipFieldDomain[] = [];
-  if (patch.title !== undefined || patch.title_option_style !== undefined) {
+  if (
+    patch.title !== undefined ||
+    patch.title_option_style !== undefined ||
+    patch.restore_ai_title === true ||
+    patch.regenerate_title_options === true
+  ) {
     domains.push("title");
   }
   if (

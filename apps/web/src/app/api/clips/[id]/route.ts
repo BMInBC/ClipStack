@@ -12,14 +12,18 @@ import {
   computeClipExportSignature,
   extractClipOwnText,
   getClipPatchDomains,
+  getClipTitleCandidates,
   getPlanConfig,
+  getTitleForStyle,
   hasPlanFeature,
+  isClipTitleProtectedFromAutoOverwrite,
   isSplitScreenPlanFresh,
   type LayoutMode,
   normalizeClipEditData,
   normalizeClipSegments,
   normalizeCutTransitions,
   updateClipRangeMs,
+  validateManualClipTitle,
   type WordToken,
 } from "@clipstack/shared";
 import { getJsonFromS3 } from "@clipstack/shared/storage";
@@ -348,27 +352,125 @@ export async function PATCH(
       ),
     };
 
-    let nextTitle = updates.title ?? current.title;
+    let nextTitle = current.title;
+    let autoRegeneratedTitle = false;
 
-    if (updates.title !== undefined) {
-      if (updates.title_option_style && nextEditData.title_options) {
-        // User selected one of the 3 generated options; keep title_edited=false
-        // so future boundary changes can still regenerate fresh options.
+    if (updates.restore_ai_title === true) {
+      const candidates = getClipTitleCandidates(nextEditData.title_options);
+      if (candidates.length === 0 || !nextEditData.title_options) {
+        return NextResponse.json(
+          {
+            error:
+              "No AI title suggestions are available yet. Regenerate suggestions first.",
+          },
+          { status: 400 },
+        );
+      }
+      const targetStyle =
+        updates.title_option_style ?? nextEditData.title_options.selected_style;
+      const restored = getTitleForStyle(nextEditData.title_options, targetStyle);
+      if (!restored) {
+        return NextResponse.json(
+          { error: "Selected AI title option is unavailable." },
+          { status: 400 },
+        );
+      }
+      nextTitle = restored;
+      nextEditData = {
+        ...nextEditData,
+        title_options: {
+          ...nextEditData.title_options,
+          selected_style: targetStyle,
+        },
+        title_edited: false,
+        title_source: "ai_default",
+      };
+    } else if (updates.regenerate_title_options === true) {
+      const transcriptSnap = await db
+        .collection(COLLECTIONS.transcripts)
+        .doc(current.project_id)
+        .get();
+      const wordsKey = transcriptSnap.exists
+        ? (transcriptSnap.data()?.words_r2_key as string | undefined)
+        : undefined;
+      const blob = await getJsonFromS3<{ words?: WordToken[] }>(wordsKey).catch(
+        () => null,
+      );
+      const words = Array.isArray(blob?.words) ? blob.words : [];
+      const clipOwnText = extractClipOwnText(words, nextSegments);
+      if (!clipOwnText) {
+        return NextResponse.json(
+          {
+            error:
+              "Transcript text for this clip is unavailable for title generation.",
+          },
+          { status: 400 },
+        );
+      }
+      const regen = await regenerateClipTitlesFromText(clipOwnText);
+      if (!regen) {
+        return NextResponse.json(
+          {
+            error:
+              "Could not generate new AI title suggestions right now. Please try again.",
+          },
+          { status: 503 },
+        );
+      }
+      const isManual =
+        Boolean(nextEditData.title_edited) ||
+        nextEditData.title_source === "manual";
+      if (isManual) {
+        // Refresh alternatives ONLY; preserve the user's saved manual title.
         nextEditData = {
           ...nextEditData,
-          title_options: {
-            ...nextEditData.title_options,
-            selected_style: updates.title_option_style,
-          },
-          title_edited: false,
+          title_options: regen.options,
+          title_edited: true,
+          title_source: "manual",
         };
       } else {
-        // User manually typed a custom title; lock it so boundary edits never overwrite it.
+        nextTitle = regen.title;
         nextEditData = {
           ...nextEditData,
-          title_edited: true,
+          title_options: regen.options,
+          title_edited: false,
+          title_source: "ai_default",
         };
       }
+    } else if (updates.title_option_style && nextEditData.title_options) {
+      const optionTitle =
+        getTitleForStyle(nextEditData.title_options, updates.title_option_style) ??
+        updates.title;
+      if (!optionTitle) {
+        return NextResponse.json(
+          { error: "Selected AI title option is unavailable." },
+          { status: 400 },
+        );
+      }
+      // Deliberate user selection of an AI alternative: protect from background overwrites
+      // without marking it as a manually typed title.
+      nextTitle = optionTitle;
+      nextEditData = {
+        ...nextEditData,
+        title_options: {
+          ...nextEditData.title_options,
+          selected_style: updates.title_option_style,
+        },
+        title_edited: false,
+        title_source: "ai_selected",
+      };
+    } else if (updates.title !== undefined) {
+      const validated = validateManualClipTitle(updates.title);
+      if (!validated.ok) {
+        return NextResponse.json({ error: validated.error }, { status: 400 });
+      }
+      // User manually typed a custom title; lock it so automatic operations never overwrite it.
+      nextTitle = validated.title;
+      nextEditData = {
+        ...nextEditData,
+        title_edited: true,
+        title_source: "manual",
+      };
     } else {
       const boundariesChanged = didClipBoundariesChange({
         prevStartSec: currentStartSec,
@@ -382,6 +484,7 @@ export async function PATCH(
         shouldRegenerateClipTitle({
           boundariesChanged,
           titleEdited: Boolean(nextEditData.title_edited),
+          titleSource: nextEditData.title_source,
           explicitTitleProvided: false,
         })
       ) {
@@ -405,7 +508,9 @@ export async function PATCH(
               ...nextEditData,
               title_options: regen.options,
               title_edited: false,
+              title_source: "ai_default",
             };
+            autoRegeneratedTitle = true;
           }
         }
       }
@@ -510,9 +615,36 @@ export async function PATCH(
         captionPreset: latestCaptionPreset,
       });
 
-      const mergedTitle = touchedSet.has("title")
-        ? nextTitle
-        : String(latestData.title ?? nextTitle);
+      const latestTitleVersion =
+        typeof serverVersions.title === "number" ? serverVersions.title : 0;
+      const initialTitleVersion =
+        cData.field_versions &&
+        typeof (cData.field_versions as Record<string, unknown>).title === "number"
+          ? Number((cData.field_versions as Record<string, unknown>).title)
+          : 0;
+      const canApplyAutoRegenTitle =
+        autoRegeneratedTitle &&
+        !touchedSet.has("title") &&
+        latestTitleVersion === initialTitleVersion &&
+        !isClipTitleProtectedFromAutoOverwrite({
+          titleEdited: latestEditData.title_edited,
+          titleSource: latestEditData.title_source,
+        });
+
+      const applyTitleChange = touchedSet.has("title") || canApplyAutoRegenTitle;
+
+      // If regenerate_title_options ran on a clip whose title was edited concurrently,
+      // preserve the latest manual title while still saving the refreshed options.
+      const latestIsManual =
+        Boolean(latestEditData.title_edited) ||
+        latestEditData.title_source === "manual";
+      const preserveLatestTitleOnRegen =
+        updates.regenerate_title_options === true && latestIsManual;
+
+      const mergedTitle =
+        applyTitleChange && !preserveLatestTitleOnRegen
+          ? nextTitle
+          : String(latestData.title ?? nextTitle);
       const mergedStartSec = touchedSet.has("segments")
         ? nextStartSec
         : latestStartSec;
@@ -534,10 +666,15 @@ export async function PATCH(
 
       const mergedEditData: ClipEditData = {
         ...latestEditData,
-        ...(touchedSet.has("title")
+        ...(applyTitleChange
           ? {
               title_options: nextEditData.title_options,
-              title_edited: nextEditData.title_edited,
+              title_edited: preserveLatestTitleOnRegen
+                ? true
+                : nextEditData.title_edited,
+              title_source: preserveLatestTitleOnRegen
+                ? "manual"
+                : nextEditData.title_source,
             }
           : {}),
         ...(touchedSet.has("segments")
@@ -590,7 +727,9 @@ export async function PATCH(
             }
           : {}),
       };
-      if (touchedSet.has("title")) txPatch.title = mergedTitle;
+      if (applyTitleChange && !preserveLatestTitleOnRegen) {
+        txPatch.title = mergedTitle;
+      }
       if (touchedSet.has("segments")) {
         txPatch.start_sec = mergedStartSec;
         txPatch.end_sec = mergedEndSec;

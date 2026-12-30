@@ -1,5 +1,5 @@
 import type { AspectRatio, ExportResolution } from "./plans.js";
-import type { ClipTitleOptions } from "./clip-titles.js";
+import type { ClipTitleOptions, ClipTitleSource } from "./clip-titles.js";
 import type { SplitScreenPlan } from "./split-screen.js";
 import type {
   ClipPlatformFit,
@@ -125,6 +125,7 @@ export interface ClipEditData {
   category_reason?: string | null;
   title_options?: ClipTitleOptions | null;
   title_edited?: boolean;
+  title_source?: ClipTitleSource;
   score: ClipViralityScore | null;
   platform_fit?: ClipPlatformFit | null;
   packaging: ClipPackagingData | null;
@@ -158,6 +159,7 @@ export interface TimelineClip {
   category_reason?: string | null;
   title_options?: ClipTitleOptions | null;
   title_edited?: boolean;
+  title_source?: ClipTitleSource;
   score: ClipViralityScore | null;
   platform_fit?: ClipPlatformFit | null;
   packaging: ClipPackagingData | null;
@@ -359,6 +361,11 @@ export function normalizeClipEditData(input: {
     ...(raw.title_options ? { title_options: raw.title_options } : {}),
     ...(typeof raw.title_edited === "boolean"
       ? { title_edited: raw.title_edited }
+      : {}),
+    ...(raw.title_source === "ai_default" ||
+    raw.title_source === "ai_selected" ||
+    raw.title_source === "manual"
+      ? { title_source: raw.title_source }
       : {}),
     score: raw.score ?? null,
     platform_fit: raw.platform_fit ?? null,

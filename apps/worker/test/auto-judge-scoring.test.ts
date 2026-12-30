@@ -149,6 +149,12 @@ describe("Priority 1 — Auto-Lens Judge Scoring & Diagnostics", () => {
           ],
         });
       }
+      if (params.systemPrompt.includes("checking whether each standalone clip stops TOO EARLY")) {
+        return JSON.stringify({ adjustments: [] });
+      }
+      if (params.systemPrompt.includes("short-form video clip titles")) {
+        return JSON.stringify({ titles: [] });
+      }
       judgeCalls += 1;
       // Malformed JSON (missing results array)
       return JSON.stringify({ unexpected: "shape" });
@@ -271,6 +277,12 @@ describe("Priority 1 — Auto-Lens Judge Scoring & Diagnostics", () => {
           ],
         });
       }
+      if (params.systemPrompt.includes("checking whether each standalone clip stops TOO EARLY")) {
+        return JSON.stringify({ adjustments: [] });
+      }
+      if (params.systemPrompt.includes("short-form video clip titles")) {
+        return JSON.stringify({ titles: [] });
+      }
       judgeCallIdx += 1;
       if (judgeCallIdx === 1) {
         // Truncated response: only C1 and C2 returned, C3 and C4 omitted
@@ -330,6 +342,12 @@ describe("Priority 1 — Auto-Lens Judge Scoring & Diagnostics", () => {
             { start_id: "S0010", end_id: "S0014", category: "story", title: "Batch B", why: "wb", opening_quote: "" },
           ],
         });
+      }
+      if (params.systemPrompt.includes("checking whether each standalone clip stops TOO EARLY")) {
+        return JSON.stringify({ adjustments: [] });
+      }
+      if (params.systemPrompt.includes("short-form video clip titles")) {
+        return JSON.stringify({ titles: [] });
       }
       judgeCallIdx += 1;
       if (judgeCallIdx === 1) {

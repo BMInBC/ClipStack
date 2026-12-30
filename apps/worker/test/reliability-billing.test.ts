@@ -298,9 +298,10 @@ describe("Clipping Reliability & Billing Fixes", () => {
       maxClipSec: 120,
       minRemixTotalSec: 20,
       maxRemixTotalSec: 120,
+      allowRemixOverlapWithSingles: true,
       callGroq: async (_groq, params) => {
         if (params.systemPrompt.includes("strict second editor")) {
-          const ids = [...params.userPrompt.matchAll(/--- (C\d+)/g)].map((m) => m[1]!);
+          const ids = [...params.userPrompt.matchAll(/--- ((?:C|RMX)\d+)/g)].map((m) => m[1]!);
           return JSON.stringify({
             results: ids.map((id) => ({
               candidate_id: id,
@@ -314,7 +315,7 @@ describe("Clipping Reliability & Billing Fixes", () => {
             })),
           });
         }
-        if (params.systemPrompt.includes("Build highlight remixes by combining")) {
+        if (params.systemPrompt.includes("Build highlight remixes ONLY when")) {
           seenRemixPrompts.push(params.userPrompt);
           const ids = [...params.userPrompt.matchAll(/^(M\d+) \(\d+s\)/gm)].map((m) => m[1]!);
           if (ids.length >= 2) {
@@ -339,9 +340,13 @@ describe("Clipping Reliability & Billing Fixes", () => {
             reviews: rIds.map((id) => ({
               remix_id: id,
               verdict: "keep",
+              single_idea: true,
               reason: "Coherent ending.",
             })),
           });
+        }
+        if (params.systemPrompt.includes("checking whether each standalone clip stops TOO EARLY")) {
+          return JSON.stringify({ adjustments: [] });
         }
         // Extract stage: return a match ONLY in the final section (where S0235-S0240 live)
         if (params.userPrompt.includes("S0235") && params.userPrompt.includes("S0240")) {
@@ -411,9 +416,10 @@ describe("Clipping Reliability & Billing Fixes", () => {
       maxClipSec: 40,
       minRemixTotalSec: 35,
       maxRemixTotalSec: 95,
+      allowRemixOverlapWithSingles: true,
       callGroq: async (_groq, params) => {
         if (params.systemPrompt.includes("strict second editor")) {
-          const ids = [...params.userPrompt.matchAll(/--- (C\d+)/g)].map((m) => m[1]!);
+          const ids = [...params.userPrompt.matchAll(/--- ((?:C|RMX)\d+)/g)].map((m) => m[1]!);
           return JSON.stringify({
             results: ids.map((id) => ({
               candidate_id: id,
@@ -427,7 +433,7 @@ describe("Clipping Reliability & Billing Fixes", () => {
             })),
           });
         }
-        if (params.systemPrompt.includes("Build highlight remixes by combining")) {
+        if (params.systemPrompt.includes("Build highlight remixes ONLY when")) {
           return JSON.stringify({
             remixes: [
               // Invalid role order -> MUST be dropped in code
@@ -470,10 +476,13 @@ describe("Clipping Reliability & Billing Fixes", () => {
           seenReviewPrompts.push(params.userPrompt);
           return JSON.stringify({
             reviews: [
-              { remix_id: "R1", verdict: "reject", reason: "Transition changes meaning" },
-              { remix_id: "R2", verdict: "keep", reason: "Flows cleanly" },
+              { remix_id: "R1", verdict: "reject", single_idea: false, reason: "Transition changes meaning" },
+              { remix_id: "R2", verdict: "keep", single_idea: true, reason: "Flows cleanly" },
             ],
           });
+        }
+        if (params.systemPrompt.includes("checking whether each standalone clip stops TOO EARLY")) {
+          return JSON.stringify({ adjustments: [] });
         }
         // Extract 3 non-overlapping moments: S0001-S0007, S0021-S0027, S0041-S0047
         const cands: unknown[] = [];

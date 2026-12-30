@@ -12,9 +12,12 @@ import {
   canUseExportResolution,
   CAPTION_PRESETS,
   type CaptionPresetId,
+  CLIP_HOOK_STYLE_LABELS,
+  CLIP_TITLE_MAX_CHARS,
   type ClipEditData,
   type ClipSegment,
   type ClipStatus,
+  type ClipTitleStyle,
   computeClipExportSignature,
   computeRestorePauseBounds,
   computeSentenceExpansionBounds,
@@ -32,6 +35,7 @@ import {
   formatUploadMb,
   formatUserFriendlyError,
   getCreditsConfig,
+  getClipTitleCandidates,
   getPlanConfig,
   getSegmentsTotalDuration,
   getTransitionSettingForJoin,
@@ -66,6 +70,7 @@ import {
   type TranscriptTimingGranularity,
   type TransitionMode,
   type UploadEtaState,
+  validateManualClipTitle,
   type WordToken,
 } from "@clipstack/shared";
 import { useAuth } from "@/components/AuthProvider";
@@ -195,7 +200,9 @@ interface StudioAccessInfo {
 
 interface ClipPatch {
   title?: string;
-  title_option_style?: "curiosity" | "direct_benefit" | "story";
+  title_option_style?: ClipTitleStyle;
+  restore_ai_title?: boolean;
+  regenerate_title_options?: boolean;
   start_sec?: number;
   end_sec?: number;
   start_ms?: number;
@@ -558,6 +565,18 @@ export default function ProjectStudioPage() {
     null,
   );
   const [editingTitleText, setEditingTitleText] = useState("");
+  const [titleSavingClipId, setTitleSavingClipId] = useState<string | null>(
+    null,
+  );
+  const [titleRegeneratingClipId, setTitleRegeneratingClipId] = useState<
+    string | null
+  >(null);
+  const [openTitleSuggestionsClipId, setOpenTitleSuggestionsClipId] = useState<
+    string | null
+  >(null);
+  const [titleFeedback, setTitleFeedback] = useState<
+    Record<string, { type: "saved" | "error"; message: string }>
+  >({});
   const [confirmDeleteClipId, setConfirmDeleteClipId] = useState<string | null>(
     null,
   );
@@ -2517,12 +2536,19 @@ export default function ProjectStudioPage() {
     };
   }, [openClipMenuId]);
 
-  const patchClip = async (clipId: string, patch: ClipPatch) => {
+  const patchClip = async (clipId: string, patch: ClipPatch): Promise<boolean> => {
     const snapshot = clipsRef.current.find((c) => c.id === clipId);
     const version = (patchVersionsRef.current[clipId] ?? 0) + 1;
     patchVersionsRef.current[clipId] = version;
 
-    if (snapshot) {
+    // Do not optimistically overwrite title before DB confirms manual edits / restores / regens
+    const isTitleAction =
+      patch.title !== undefined ||
+      patch.title_option_style !== undefined ||
+      patch.restore_ai_title === true ||
+      patch.regenerate_title_options === true;
+
+    if (snapshot && !isTitleAction) {
       const optimistic = applyOptimisticClipPatch(snapshot, patch);
       clipsRef.current = clipsRef.current.map((c) =>
         c.id === clipId ? optimistic : c,
@@ -2588,7 +2614,7 @@ export default function ProjectStudioPage() {
           expected_field_versions: snapshot?.field_versions ?? {},
         }),
       });
-      if (patchVersionsRef.current[clipId] !== version) return;
+      if (patchVersionsRef.current[clipId] !== version) return false;
       if (res.ok) {
         const data = (await res.json()) as {
           clip: ClipItem;
@@ -2606,6 +2632,7 @@ export default function ProjectStudioPage() {
         if (isBoundaryPatch) {
           setBoundarySaveState("saved");
         }
+        return true;
       } else {
         const err = (await res.json().catch(() => ({}))) as {
           code?: string;
@@ -2628,6 +2655,7 @@ export default function ProjectStudioPage() {
         } else if (err.error) {
           setClipActionError((prev) => ({ ...prev, [clipId]: err.error! }));
         }
+        return false;
       }
     } catch {
       if (patchVersionsRef.current[clipId] === version && snapshot) {
@@ -2642,6 +2670,7 @@ export default function ProjectStudioPage() {
           [clipId]: "Failed to save clip update. Please try again.",
         }));
       }
+      return false;
     } finally {
       setSavingClipId((curr) => (curr === clipId ? null : curr));
     }
@@ -7285,113 +7314,450 @@ export default function ProjectStudioPage() {
                                     #{clipIdx + 1}
                                   </span>
                                   {editingTitleClipId === clip.id ? (
-                                    <div
-                                      className="flex min-w-0 flex-1 items-center gap-1.5"
-                                      onClick={(e) => e.stopPropagation()}
-                                    >
-                                      <input
-                                        type="text"
-                                        autoFocus
-                                        value={editingTitleText}
-                                        onChange={(e) =>
-                                          setEditingTitleText(e.target.value)
+                                    (() => {
+                                      const trimmedLen = editingTitleText
+                                        .trim()
+                                        .replace(/\s+/g, " ").length;
+                                      const rawLen = editingTitleText.length;
+                                      const overLimit =
+                                        trimmedLen > CLIP_TITLE_MAX_CHARS;
+                                      const isEmpty = trimmedLen === 0;
+                                      const isSaving =
+                                        titleSavingClipId === clip.id;
+                                      const submitManualTitle = async () => {
+                                        const check =
+                                          validateManualClipTitle(
+                                            editingTitleText,
+                                          );
+                                        if (!check.ok) {
+                                          setTitleFeedback((prev) => ({
+                                            ...prev,
+                                            [clip.id]: {
+                                              type: "error",
+                                              message: check.error,
+                                            },
+                                          }));
+                                          return;
                                         }
-                                        onKeyDown={(e) => {
-                                          if (e.key === "Enter") {
-                                            e.preventDefault();
-                                            const clean =
-                                              editingTitleText.trim();
-                                            setEditingTitleClipId(null);
-                                            if (clean && clean !== clip.title) {
-                                              void patchClip(clip.id, {
-                                                title: clean,
-                                              });
-                                            }
-                                          } else if (e.key === "Escape") {
-                                            e.preventDefault();
-                                            setEditingTitleClipId(null);
-                                          }
-                                        }}
-                                        className="min-w-0 flex-1 rounded-lg border border-[#f2503f] bg-white px-2.5 py-1 text-xs font-semibold text-[#111111] focus:outline-none"
-                                      />
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          const clean =
-                                            editingTitleText.trim();
+                                        if (check.title === clip.title) {
                                           setEditingTitleClipId(null);
-                                          if (clean && clean !== clip.title) {
-                                            void patchClip(clip.id, {
-                                              title: clean,
-                                            });
-                                          }
-                                        }}
-                                        className="rounded-lg bg-[#111111] px-2 py-1 text-[11px] font-semibold text-white"
-                                      >
-                                        Save
-                                      </button>
-                                    </div>
-                                  ) : (
-                                    <div className="min-w-0 flex-1">
-                                      <h3 className="font-geist text-sm font-semibold text-[#111111]">
-                                        {clip.title}
-                                      </h3>
-                                      {clip.edit_data?.title_options && (
+                                          setTitleFeedback((prev) => {
+                                            const next = { ...prev };
+                                            delete next[clip.id];
+                                            return next;
+                                          });
+                                          return;
+                                        }
+                                        setTitleSavingClipId(clip.id);
+                                        setTitleFeedback((prev) => {
+                                          const next = { ...prev };
+                                          delete next[clip.id];
+                                          return next;
+                                        });
+                                        const ok = await patchClip(clip.id, {
+                                          title: check.title,
+                                        });
+                                        setTitleSavingClipId(null);
+                                        if (ok) {
+                                          setEditingTitleClipId(null);
+                                          setTitleFeedback((prev) => ({
+                                            ...prev,
+                                            [clip.id]: {
+                                              type: "saved",
+                                              message: "Title saved",
+                                            },
+                                          }));
+                                        } else {
+                                          setTitleFeedback((prev) => ({
+                                            ...prev,
+                                            [clip.id]: {
+                                              type: "error",
+                                              message:
+                                                "Couldn't save title. Your edit is still in the box.",
+                                            },
+                                          }));
+                                        }
+                                      };
+                                      return (
                                         <div
-                                          className="mt-1.5 flex flex-wrap items-center gap-1"
+                                          className="flex min-w-0 flex-1 flex-col gap-1.5"
                                           onClick={(e) => e.stopPropagation()}
                                         >
-                                          {(
-                                            [
-                                              {
-                                                key: "curiosity" as const,
-                                                label: "Curiosity",
-                                              },
-                                              {
-                                                key: "direct_benefit" as const,
-                                                label: "Benefit",
-                                              },
-                                              {
-                                                key: "story" as const,
-                                                label: "Story",
-                                              },
-                                            ] as const
-                                          ).map((opt) => {
-                                            const opts =
-                                              clip.edit_data!.title_options!;
-                                            const text = opts[opt.key];
-                                            const isChosen =
-                                              !clip.edit_data?.title_edited &&
-                                              opts.selected_style === opt.key;
-                                            return (
+                                          <input
+                                            type="text"
+                                            autoFocus
+                                            aria-label="Edit clip title"
+                                            value={editingTitleText}
+                                            disabled={isSaving}
+                                            onChange={(e) => {
+                                              setEditingTitleText(
+                                                e.target.value,
+                                              );
+                                              if (titleFeedback[clip.id]) {
+                                                setTitleFeedback((prev) => {
+                                                  const next = { ...prev };
+                                                  delete next[clip.id];
+                                                  return next;
+                                                });
+                                              }
+                                            }}
+                                            onKeyDown={(e) => {
+                                              if (e.key === "Enter") {
+                                                e.preventDefault();
+                                                void submitManualTitle();
+                                              } else if (e.key === "Escape") {
+                                                e.preventDefault();
+                                                setEditingTitleClipId(null);
+                                              }
+                                            }}
+                                            className={`min-w-0 w-full rounded-lg border bg-white px-2.5 py-1.5 text-xs font-semibold text-[#111111] focus:outline-none focus:ring-2 ${
+                                              overLimit
+                                                ? "border-red-500 focus:ring-red-500/30"
+                                                : "border-[#f2503f] focus:ring-[#f2503f]/30"
+                                            }`}
+                                          />
+                                          <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <span
+                                              className={`text-[10px] font-medium ${
+                                                overLimit
+                                                  ? "text-red-600 font-semibold"
+                                                  : "text-[#6b6b68]"
+                                              }`}
+                                            >
+                                              {trimmedLen || rawLen}/
+                                              {CLIP_TITLE_MAX_CHARS} characters
+                                              {overLimit
+                                                ? ` (max ${CLIP_TITLE_MAX_CHARS})`
+                                                : ""}
+                                            </span>
+                                            <div className="flex items-center gap-1.5">
                                               <button
-                                                key={opt.key}
                                                 type="button"
-                                                title={text}
+                                                disabled={isSaving}
                                                 onClick={() => {
-                                                  void patchClip(clip.id, {
-                                                    title: text,
-                                                    title_option_style: opt.key,
+                                                  setEditingTitleClipId(null);
+                                                  setTitleFeedback((prev) => {
+                                                    const next = { ...prev };
+                                                    delete next[clip.id];
+                                                    return next;
                                                   });
                                                 }}
-                                                className={`rounded-full border px-2 py-0.5 text-[10px] font-medium transition ${
-                                                  isChosen
-                                                    ? "border-[#111111] bg-[#111111] text-white"
-                                                    : "border-[#deded9] bg-white text-[#555553] hover:border-[#111111] hover:text-[#111111]"
+                                                className="rounded-lg border border-[#deded9] bg-white px-2.5 py-1 text-[11px] font-medium text-[#555553] hover:border-[#111111] hover:text-[#111111] disabled:opacity-50"
+                                              >
+                                                Cancel
+                                              </button>
+                                              <button
+                                                type="button"
+                                                disabled={
+                                                  isSaving ||
+                                                  isEmpty ||
+                                                  overLimit
+                                                }
+                                                onClick={() =>
+                                                  void submitManualTitle()
+                                                }
+                                                className="rounded-lg bg-[#111111] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#2a2a2a] disabled:cursor-not-allowed disabled:opacity-45"
+                                              >
+                                                {isSaving
+                                                  ? "Saving…"
+                                                  : "Save title"}
+                                              </button>
+                                            </div>
+                                          </div>
+                                          {titleFeedback[clip.id]?.type ===
+                                            "error" && (
+                                            <p className="text-[11px] font-medium text-red-600">
+                                              {titleFeedback[clip.id]!.message}
+                                            </p>
+                                          )}
+                                        </div>
+                                      );
+                                    })()
+                                  ) : (
+                                    (() => {
+                                      const titleCandidates =
+                                        getClipTitleCandidates(
+                                          clip.edit_data?.title_options,
+                                        );
+                                      const isManualTitle =
+                                        Boolean(clip.edit_data?.title_edited) ||
+                                        clip.edit_data?.title_source ===
+                                          "manual";
+                                      const suggestionsOpen =
+                                        openTitleSuggestionsClipId === clip.id;
+                                      const isRegenerating =
+                                        titleRegeneratingClipId === clip.id;
+                                      const feedback = titleFeedback[clip.id];
+                                      return (
+                                        <div className="min-w-0 flex-1">
+                                          <div className="flex flex-wrap items-center gap-1.5">
+                                            <h3 className="font-geist text-sm font-semibold text-[#111111]">
+                                              {clip.title}
+                                            </h3>
+                                            <span
+                                              className={`rounded-full px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide ${
+                                                isManualTitle
+                                                  ? "border border-[#f2503f]/40 bg-[#f2503f]/10 text-[#d83e2e]"
+                                                  : "border border-[#deded9] bg-[#f1f1ef] text-[#6b6b68]"
+                                              }`}
+                                            >
+                                              {isManualTitle ? "Edited" : "AI"}
+                                            </span>
+                                          </div>
+                                          <div
+                                            className="mt-1.5 flex flex-wrap items-center gap-1.5"
+                                            onClick={(e) => e.stopPropagation()}
+                                          >
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setEditingTitleClipId(clip.id);
+                                                setEditingTitleText(clip.title);
+                                                setTitleFeedback((prev) => {
+                                                  const next = { ...prev };
+                                                  delete next[clip.id];
+                                                  return next;
+                                                });
+                                              }}
+                                              className="rounded-full border border-[#deded9] bg-white px-2 py-0.5 text-[10px] font-medium text-[#555553] transition hover:border-[#111111] hover:text-[#111111]"
+                                            >
+                                              Edit
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                setOpenTitleSuggestionsClipId(
+                                                  suggestionsOpen
+                                                    ? null
+                                                    : clip.id,
+                                                )
+                                              }
+                                              className={`rounded-full border px-2 py-0.5 text-[10px] font-medium transition ${
+                                                suggestionsOpen
+                                                  ? "border-[#111111] bg-[#111111] text-white"
+                                                  : "border-[#deded9] bg-white text-[#555553] hover:border-[#111111] hover:text-[#111111]"
+                                              }`}
+                                            >
+                                              AI Suggestions
+                                              {titleCandidates.length > 0
+                                                ? ` (${titleCandidates.length})`
+                                                : ""}
+                                            </button>
+                                            {isManualTitle &&
+                                              titleCandidates.length > 0 && (
+                                                <button
+                                                  type="button"
+                                                  disabled={
+                                                    titleSavingClipId ===
+                                                    clip.id
+                                                  }
+                                                  onClick={async () => {
+                                                    setTitleSavingClipId(
+                                                      clip.id,
+                                                    );
+                                                    const ok = await patchClip(
+                                                      clip.id,
+                                                      {
+                                                        restore_ai_title: true,
+                                                      },
+                                                    );
+                                                    setTitleSavingClipId(null);
+                                                    setTitleFeedback(
+                                                      (prev) => ({
+                                                        ...prev,
+                                                        [clip.id]: ok
+                                                          ? {
+                                                              type: "saved",
+                                                              message:
+                                                                "Restored AI title",
+                                                            }
+                                                          : {
+                                                              type: "error",
+                                                              message:
+                                                                "Couldn't restore AI title",
+                                                            },
+                                                      }),
+                                                    );
+                                                  }}
+                                                  className="rounded-full border border-[#deded9] bg-white px-2 py-0.5 text-[10px] font-medium text-[#555553] transition hover:border-[#111111] hover:text-[#111111] disabled:opacity-50"
+                                                >
+                                                  Restore AI title
+                                                </button>
+                                              )}
+                                            {feedback && (
+                                              <span
+                                                className={`text-[10px] font-medium ${
+                                                  feedback.type === "error"
+                                                    ? "text-red-600"
+                                                    : "text-emerald-700"
                                                 }`}
                                               >
-                                                {opt.label}:{" "}
-                                                <span className="font-normal">
-                                                  {text.length > 34
-                                                    ? `${text.slice(0, 33)}…`
-                                                    : text}
+                                                {feedback.message}
+                                              </span>
+                                            )}
+                                          </div>
+                                          {suggestionsOpen && (
+                                            <div
+                                              className="mt-2 space-y-1.5 rounded-xl border border-[#deded9] bg-white p-2.5"
+                                              onClick={(e) =>
+                                                e.stopPropagation()
+                                              }
+                                            >
+                                              <div className="flex items-center justify-between gap-2">
+                                                <span className="text-[10px] font-semibold uppercase tracking-wide text-[#6b6b68]">
+                                                  AI title suggestions
                                                 </span>
-                                              </button>
-                                            );
-                                          })}
+                                                <button
+                                                  type="button"
+                                                  disabled={isRegenerating}
+                                                  onClick={async () => {
+                                                    setTitleRegeneratingClipId(
+                                                      clip.id,
+                                                    );
+                                                    const ok = await patchClip(
+                                                      clip.id,
+                                                      {
+                                                        regenerate_title_options: true,
+                                                      },
+                                                    );
+                                                    setTitleRegeneratingClipId(
+                                                      null,
+                                                    );
+                                                    setTitleFeedback(
+                                                      (prev) => ({
+                                                        ...prev,
+                                                        [clip.id]: ok
+                                                          ? {
+                                                              type: "saved",
+                                                              message:
+                                                                isManualTitle
+                                                                  ? "Suggestions refreshed (your manual title was kept)"
+                                                                  : "Suggestions refreshed",
+                                                            }
+                                                          : {
+                                                              type: "error",
+                                                              message:
+                                                                "Couldn't refresh AI suggestions",
+                                                            },
+                                                      }),
+                                                    );
+                                                  }}
+                                                  className="rounded-md border border-[#deded9] px-2 py-0.5 text-[10px] font-medium text-[#555553] hover:border-[#111111] hover:text-[#111111] disabled:opacity-50"
+                                                >
+                                                  {isRegenerating
+                                                    ? "Regenerating…"
+                                                    : "Regenerate"}
+                                                </button>
+                                              </div>
+                                              {titleCandidates.length === 0 ? (
+                                                <p className="text-[11px] text-[#6b6b68]">
+                                                  No AI title suggestions saved
+                                                  for this clip yet. Click
+                                                  Regenerate to create 3
+                                                  options.
+                                                </p>
+                                              ) : (
+                                                <div className="space-y-1">
+                                                  {titleCandidates.map(
+                                                    (cand) => {
+                                                      const opts =
+                                                        clip.edit_data
+                                                          ?.title_options;
+                                                      const isActive =
+                                                        !isManualTitle &&
+                                                        opts?.selected_style ===
+                                                          cand.style &&
+                                                        clip.title ===
+                                                          cand.title;
+                                                      const styleLabel =
+                                                        CLIP_HOOK_STYLE_LABELS[
+                                                          cand.style
+                                                        ] ?? cand.style;
+                                                      return (
+                                                        <div
+                                                          key={`${cand.style}-${cand.title}`}
+                                                          className={`flex items-center justify-between gap-2 rounded-lg border px-2 py-1.5 ${
+                                                            isActive
+                                                              ? "border-[#111111] bg-[#f5f5f3]"
+                                                              : "border-[#ececea] bg-[#fafaf8]"
+                                                          }`}
+                                                        >
+                                                          <div className="min-w-0 flex-1">
+                                                            <span className="mr-1.5 inline-block rounded bg-[#ececea] px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-[#555553]">
+                                                              {styleLabel}
+                                                            </span>
+                                                            <span className="text-xs font-medium text-[#111111]">
+                                                              {cand.title}
+                                                            </span>
+                                                          </div>
+                                                          <button
+                                                            type="button"
+                                                            disabled={
+                                                              isActive ||
+                                                              titleSavingClipId ===
+                                                                clip.id
+                                                            }
+                                                            onClick={async () => {
+                                                              setTitleSavingClipId(
+                                                                clip.id,
+                                                              );
+                                                              const ok =
+                                                                await patchClip(
+                                                                  clip.id,
+                                                                  isManualTitle
+                                                                    ? {
+                                                                        restore_ai_title: true,
+                                                                        title_option_style:
+                                                                          cand.style,
+                                                                      }
+                                                                    : {
+                                                                        title:
+                                                                          cand.title,
+                                                                        title_option_style:
+                                                                          cand.style,
+                                                                      },
+                                                                );
+                                                              setTitleSavingClipId(
+                                                                null,
+                                                              );
+                                                              setTitleFeedback(
+                                                                (prev) => ({
+                                                                  ...prev,
+                                                                  [clip.id]: ok
+                                                                    ? {
+                                                                        type: "saved",
+                                                                        message:
+                                                                          "Title updated",
+                                                                      }
+                                                                    : {
+                                                                        type: "error",
+                                                                        message:
+                                                                          "Couldn't update title",
+                                                                      },
+                                                                }),
+                                                              );
+                                                            }}
+                                                            className={`shrink-0 rounded-md px-2 py-0.5 text-[10px] font-semibold transition ${
+                                                              isActive
+                                                                ? "bg-[#111111] text-white"
+                                                                : "border border-[#deded9] bg-white text-[#111111] hover:border-[#111111]"
+                                                            }`}
+                                                          >
+                                                            {isActive
+                                                              ? "Active"
+                                                              : "Use title"}
+                                                          </button>
+                                                        </div>
+                                                      );
+                                                    },
+                                                  )}
+                                                </div>
+                                              )}
+                                            </div>
+                                          )}
                                         </div>
-                                      )}
-                                    </div>
+                                      );
+                                    })()
                                   )}
                                 </div>
                                 <div

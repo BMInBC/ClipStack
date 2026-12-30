@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
-import { Caveat, Geist, Inter, JetBrains_Mono, Urbanist } from "next/font/google";
+import { Caveat, JetBrains_Mono, Urbanist } from "next/font/google";
+import localFont from "next/font/local";
 import { AuthProvider } from "@/components/AuthProvider";
 import { StudioSupportFooter } from "@/components/StudioSupportFooter";
 import { ThemeProvider } from "@/components/ThemeProvider";
@@ -23,16 +24,22 @@ const jetbrainsMono = JetBrains_Mono({
   variable: "--font-mono",
 });
 
-const inter = Inter({
-  subsets: ["latin"],
-  weight: ["400", "500", "600", "700", "800"],
+const inter = localFont({
+  src: [
+    { path: "./fonts/Inter-Regular.ttf", weight: "400", style: "normal" },
+    { path: "./fonts/Inter-Bold.ttf", weight: "700", style: "normal" },
+  ],
   variable: "--font-inter",
+  display: "swap",
 });
 
-const geistSans = Geist({
-  subsets: ["latin"],
-  weight: ["400", "500", "600", "700", "800"],
+const geistSans = localFont({
+  src: [
+    { path: "./fonts/Geist-Regular.ttf", weight: "400", style: "normal" },
+    { path: "./fonts/Geist-Bold.ttf", weight: "700", style: "normal" },
+  ],
   variable: "--font-geist-sans",
+  display: "swap",
 });
 
 export const metadata: Metadata = {
