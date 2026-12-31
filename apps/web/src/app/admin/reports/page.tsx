@@ -199,6 +199,35 @@ interface PendingRemovalTarget {
   fromManualForm?: boolean;
 }
 
+const SEEN_FAILED_JOBS_STORAGE_KEY = "clipstack.admin.seenFailedJobs.v1";
+
+function failedJobKey(job: FailedJobSummary): string {
+  return `${job.queue}:${job.id}:${job.finishedOn ?? job.timestamp ?? ""}`;
+}
+
+function readSeenFailedJobKeys(): Set<string> {
+  if (typeof window === "undefined") return new Set();
+  try {
+    const raw = window.localStorage.getItem(SEEN_FAILED_JOBS_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((v): v is string => typeof v === "string"));
+  } catch {
+    return new Set();
+  }
+}
+
+function writeSeenFailedJobKeys(keys: Set<string>): void {
+  if (typeof window === "undefined") return;
+  try {
+    const arr = Array.from(keys).slice(-200);
+    window.localStorage.setItem(SEEN_FAILED_JOBS_STORAGE_KEY, JSON.stringify(arr));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 const PLAN_BADGE: Record<PlanTier, string> = {
   free: "bg-black/5 text-text-main dark:bg-white/10 dark:text-zinc-200",
   starter: "bg-[#f2503f]/15 text-[#f2503f]",
@@ -222,6 +251,10 @@ export default function AdminReportsPage() {
   const [auditLogs, setAuditLogs] = useState<AdminAuditLogRow[]>([]);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [loadingHealth, setLoadingHealth] = useState(false);
+  const [failedJobsOpen, setFailedJobsOpen] = useState(false);
+  const [seenFailedJobKeys, setSeenFailedJobKeys] = useState<Set<string>>(() =>
+    readSeenFailedJobKeys(),
+  );
   const [threshold, setThreshold] = useState(2);
 
   const [userSearch, setUserSearch] = useState("");
@@ -922,48 +955,98 @@ export default function AdminReportsPage() {
                     </div>
                   )}
 
-                  {health.failedJobs.length > 0 && (
-                    <div className="rounded-2xl border border-red-200/70 bg-red-50/40 p-4 dark:border-red-500/30 dark:bg-red-950/20">
-                      <p className="font-mono-tech text-[10px] font-bold uppercase tracking-wider text-red-700 dark:text-red-300">
-                        Failed Jobs ({health.failedJobs.length})
-                      </p>
-                      <div className="mt-2 space-y-2 text-xs">
-                        {health.failedJobs.map((job) => (
-                          <div
-                            key={`${job.queue}-${job.id}`}
-                            className="rounded-xl border border-surface-border bg-surface-card p-3"
-                          >
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className="rounded-full bg-red-500/15 px-2 py-0.5 font-mono-tech text-[10px] font-bold text-red-700 dark:text-red-300">
-                                  {job.queue}
-                                </span>
-                                <span className="font-semibold text-text-main">
-                                  {job.name}
-                                </span>
-                                {job.projectId && (
-                                  <span className="font-mono text-[10px] text-text-muted">
-                                    project: {job.projectId}
-                                  </span>
-                                )}
-                                <span className="text-[10px] text-text-muted">
-                                  attempts: {job.attemptsMade}
-                                </span>
-                              </div>
-                              {job.finishedOn && (
-                                <span className="text-[10px] text-text-muted">
-                                  {new Date(job.finishedOn).toLocaleString()}
-                                </span>
-                              )}
-                            </div>
-                            <p className="mt-1 break-words text-[11px] text-red-700 dark:text-red-300">
-                              {job.failedReason}
-                            </p>
+                  {health.failedJobs.length > 0 && (() => {
+                    const unseenFailedCount = health.failedJobs.reduce(
+                      (count, job) =>
+                        seenFailedJobKeys.has(failedJobKey(job)) ? count : count + 1,
+                      0,
+                    );
+                    const handleToggleFailedJobs = () => {
+                      const nextOpen = !failedJobsOpen;
+                      setFailedJobsOpen(nextOpen);
+                      if (nextOpen && health.failedJobs.length > 0) {
+                        const updated = new Set(seenFailedJobKeys);
+                        for (const job of health.failedJobs) {
+                          updated.add(failedJobKey(job));
+                        }
+                        setSeenFailedJobKeys(updated);
+                        writeSeenFailedJobKeys(updated);
+                      }
+                    };
+
+                    return (
+                      <div className="rounded-2xl border border-red-200/70 bg-red-50/40 dark:border-red-500/30 dark:bg-red-950/20">
+                        <button
+                          type="button"
+                          aria-expanded={failedJobsOpen}
+                          onClick={handleToggleFailedJobs}
+                          className="flex w-full items-center justify-between gap-3 rounded-2xl px-4 py-3 text-left transition hover:bg-red-100/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500 dark:hover:bg-red-900/20"
+                        >
+                          <div className="flex items-center gap-2.5">
+                            <span className="font-mono-tech text-[11px] font-bold uppercase tracking-wider text-red-700 dark:text-red-300">
+                              Failed Jobs ({health.failedJobs.length})
+                            </span>
+                            {!failedJobsOpen && unseenFailedCount > 0 && (
+                              <span
+                                title={`${unseenFailedCount} new failed ${unseenFailedCount === 1 ? "job" : "jobs"}`}
+                                aria-label={`${unseenFailedCount} new failed ${unseenFailedCount === 1 ? "job" : "jobs"}`}
+                                className="inline-flex h-5 min-w-[20px] items-center justify-center rounded-full bg-[#f2503f] px-1.5 font-mono-tech text-[11px] font-bold leading-none text-white shadow-sm"
+                              >
+                                {unseenFailedCount}
+                              </span>
+                            )}
                           </div>
-                        ))}
+                          <div className="flex items-center gap-1.5 text-[11px] font-medium text-red-700/80 dark:text-red-300/80">
+                            <span>{failedJobsOpen ? "Hide" : "Show"}</span>
+                            <Icon
+                              icon="solar:alt-arrow-down-linear"
+                              className={`h-4 w-4 transition-transform ${
+                                failedJobsOpen ? "rotate-180" : ""
+                              }`}
+                            />
+                          </div>
+                        </button>
+
+                        {failedJobsOpen && (
+                          <div className="max-h-[420px] space-y-2 overflow-y-auto border-t border-red-200/70 p-4 text-xs dark:border-red-500/25">
+                            {health.failedJobs.map((job) => (
+                              <div
+                                key={`${job.queue}-${job.id}`}
+                                className="rounded-xl border border-surface-border bg-surface-card p-3"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="rounded-full bg-red-500/15 px-2 py-0.5 font-mono-tech text-[10px] font-bold text-red-700 dark:text-red-300">
+                                      {job.queue}
+                                    </span>
+                                    <span className="font-semibold text-text-main">
+                                      {job.name}
+                                    </span>
+                                    {job.projectId && (
+                                      <span className="font-mono text-[10px] text-text-muted">
+                                        project: {job.projectId}
+                                      </span>
+                                    )}
+                                    <span className="text-[10px] text-text-muted">
+                                      attempts: {job.attemptsMade}
+                                    </span>
+                                  </div>
+                                  {job.finishedOn && (
+                                    <span className="text-[10px] text-text-muted">
+                                      {new Date(job.finishedOn).toLocaleString()}
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="mt-1 break-words text-[11px] text-red-700 dark:text-red-300">
+                                  {job.failedReason}
+                                </p>
+                              </div>
+                            ))}
+                          </div>
+                        )}
                       </div>
-                    </div>
-                  )}
+                    );
+                  })()}
                 </div>
               )}
             </section>

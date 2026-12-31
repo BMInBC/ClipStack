@@ -1,6 +1,7 @@
 "use client";
 
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Icon } from "@iconify/react";
 import {
   type BrandCaptionStyle,
   type BrandKit,
@@ -207,6 +208,31 @@ export function CaptionStylePicker({
   popularOnClipStack = [],
   disabled,
 }: CaptionStylePickerProps) {
+  const [open, setOpen] = useState(false);
+  const [showAllStyles, setShowAllStyles] = useState(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (containerRef.current && target && !containerRef.current.contains(target)) {
+        setOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [open]);
+
   const allBuiltIn = useMemo(
     () =>
       (Object.values(CAPTION_PRESETS) as CaptionPresetConfig[]).map((p) =>
@@ -226,6 +252,8 @@ export function CaptionStylePicker({
     for (const c of customCards) map.set(c.id, c);
     return map;
   }, [allBuiltIn, customCards]);
+
+  const selectedCard = cardById.get(value) ?? allBuiltIn[0] ?? null;
 
   const mostUsedCards = useMemo(() => {
     const out: PreviewCardItem[] = [];
@@ -258,6 +286,11 @@ export function CaptionStylePicker({
     return out;
   }, [popularOnClipStack, cardById]);
 
+  const handleSelectStyle = (styleId: string) => {
+    onChange(styleId);
+    setOpen(false);
+  };
+
   const renderSection = (title: string, items: PreviewCardItem[]) => {
     if (items.length === 0) return null;
     return (
@@ -272,7 +305,7 @@ export function CaptionStylePicker({
               item={item}
               selected={value === item.id}
               disabled={disabled}
-              onSelect={() => onChange(item.id)}
+              onSelect={() => handleSelectStyle(item.id)}
             />
           ))}
         </div>
@@ -281,12 +314,106 @@ export function CaptionStylePicker({
   };
 
   return (
-    <div className="space-y-3">
-      {renderSection("Your most used", mostUsedCards)}
-      {renderSection("Recommended", recommendedCards)}
-      {renderSection("Brand presets", customCards)}
-      {renderSection("Popular on ClipStack", popularCards)}
-      {renderSection("All styles", allBuiltIn)}
+    <div ref={containerRef} className="relative">
+      <button
+        type="button"
+        disabled={disabled}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onClick={() => {
+          if (disabled) return;
+          setOpen((prev) => !prev);
+        }}
+        className="flex w-full items-center justify-between gap-2.5 rounded-xl border border-[var(--surface-border)] bg-[var(--surface-card)] px-3 py-2 text-left transition hover:border-[#f2503f]/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#f2503f] disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        <div className="flex min-w-0 items-center gap-2.5">
+          {selectedCard && (
+            <span
+              aria-hidden="true"
+              className="inline-flex h-7 shrink-0 items-center rounded-lg px-2 text-[10px] font-extrabold leading-none"
+              style={{
+                background: "linear-gradient(135deg, #1b1b20 0%, #0f0f12 100%)",
+                fontFamily: `"${selectedCard.fontName}", system-ui, sans-serif`,
+              }}
+            >
+              <span style={{ color: selectedCard.secondaryHex }}>
+                {selectedCard.uppercase ? "AA" : selectedCard.lowercase ? "aa" : "Aa"}
+              </span>
+              <span
+                className="ml-0.5 rounded px-0.5"
+                style={{
+                  color: selectedCard.activeWordBoxHex ? "#ffffff" : selectedCard.primaryHex,
+                  backgroundColor: selectedCard.activeWordBoxHex ?? "transparent",
+                }}
+              >
+                {selectedCard.uppercase ? "BB" : selectedCard.lowercase ? "bb" : "Bb"}
+              </span>
+            </span>
+          )}
+          <div className="min-w-0">
+            <p className="truncate text-xs font-semibold text-[var(--text-main)]">
+              {selectedCard?.label ?? value}
+            </p>
+            <p className="text-[10px] text-[var(--text-muted)]">
+              {open ? "Choose a caption style" : "Click to change caption style"}
+            </p>
+          </div>
+        </div>
+        <Icon
+          icon="solar:alt-arrow-down-linear"
+          className={`h-4 w-4 shrink-0 text-[var(--text-muted)] transition-transform ${
+            open ? "rotate-180" : ""
+          }`}
+        />
+      </button>
+
+      {open && (
+        <div className="mt-2 max-h-[460px] space-y-3 overflow-y-auto rounded-2xl border border-[var(--surface-border)] bg-[var(--surface-card)] p-3 shadow-lg">
+          {renderSection("Your most used", mostUsedCards)}
+          {renderSection("Recommended", recommendedCards)}
+          {renderSection("Brand presets", customCards)}
+          {renderSection("Popular on ClipStack", popularCards)}
+
+          {/* Expandable "All styles" dropdown */}
+          <div className="rounded-xl border border-[var(--surface-border)] bg-[var(--surface-raised)]/40">
+            <button
+              type="button"
+              aria-expanded={showAllStyles}
+              onClick={() => setShowAllStyles((prev) => !prev)}
+              className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left transition hover:bg-black/[0.04] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#f2503f] dark:hover:bg-white/[0.06]"
+            >
+              <span className="font-mono-tech text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                All styles ({allBuiltIn.length})
+              </span>
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--text-muted)]">
+                <span>{showAllStyles ? "Hide" : "Show all"}</span>
+                <Icon
+                  icon="solar:alt-arrow-down-linear"
+                  className={`h-3.5 w-3.5 transition-transform ${
+                    showAllStyles ? "rotate-180" : ""
+                  }`}
+                />
+              </span>
+            </button>
+
+            {showAllStyles && (
+              <div className="border-t border-[var(--surface-border)] p-2.5">
+                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                  {allBuiltIn.map((item) => (
+                    <CaptionStyleCard
+                      key={`all-${item.id}`}
+                      item={item}
+                      selected={value === item.id}
+                      disabled={disabled}
+                      onSelect={() => handleSelectStyle(item.id)}
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
