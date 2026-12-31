@@ -4,6 +4,7 @@ import localFont from "next/font/local";
 import { AuthProvider } from "@/components/AuthProvider";
 import { StudioSupportFooter } from "@/components/StudioSupportFooter";
 import { ThemeProvider } from "@/components/ThemeProvider";
+import { UploadManagerProvider } from "@/components/UploadManagerProvider";
 import "./globals.css";
 
 const urbanist = Urbanist({
@@ -75,8 +76,10 @@ export default function RootLayout({
       <body className="antialiased selection:bg-[#f2503f] selection:text-white">
         <ThemeProvider>
           <AuthProvider>
-            {children}
-            <StudioSupportFooter />
+            <UploadManagerProvider>
+              {children}
+              <StudioSupportFooter />
+            </UploadManagerProvider>
           </AuthProvider>
         </ThemeProvider>
       </body>

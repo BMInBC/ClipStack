@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import {
+  computeMemberCapAvailability,
   DEFAULT_BRAND_KIT,
-  getCurrentPeriodKey,
   hasPlanFeature,
   teamCreateSchema,
 } from "@clipstack/shared";
@@ -14,15 +14,21 @@ import {
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { COLLECTIONS, db } from "@/lib/db";
 import { isTeamInviteExpired } from "@/lib/team-invites";
-import { getUserPlanAndCreditSummary } from "@/lib/workspace";
+import {
+  getUserPlanAndCreditSummary,
+  getUserRemovedTeamNotice,
+} from "@/lib/workspace";
 
 export async function GET(request: Request) {
   try {
     const auth = await requireAuthenticatedUser(request);
     if (auth.response) return auth.response;
 
-    const summary = await getUserPlanAndCreditSummary(auth.user.id);
-    const periodKey = getCurrentPeriodKey();
+    const [summary, removedTeamNotice] = await Promise.all([
+      getUserPlanAndCreditSummary(auth.user.id),
+      getUserRemovedTeamNotice(auth.user.id).catch(() => null),
+    ]);
+    const periodKey = summary.periodKey;
 
     let members: Array<{
       id: string;
@@ -31,8 +37,14 @@ export async function GET(request: Request) {
       role: string;
       monthly_credit_cap: number | null;
       used_credits_this_month: number;
+      remaining_cap: number | null;
+      available_credits: number;
+      limited_by_pool: boolean;
       created_at: string;
     }> = [];
+    let ownerPersonalUsedThisMonth = 0;
+    let teamUsedThisMonth = 0;
+    const poolUsedThisMonth = summary.usedCreditsThisMonth;
 
     let invites: Array<{
       id: string;
@@ -46,7 +58,7 @@ export async function GET(request: Request) {
 
     if (summary.team) {
       const teamId = summary.team.id;
-      const [mSnap, iSnap, lSnap] = await Promise.all([
+      const [mSnap, iSnap, lSnap, ownerPersonalLedgerSnap] = await Promise.all([
         db
           .collection(COLLECTIONS.teamMembers)
           .where("team_id", "==", teamId)
@@ -59,6 +71,12 @@ export async function GET(request: Request) {
         db
           .collection(COLLECTIONS.creditLedger)
           .where("team_id", "==", teamId)
+          .where("period_key", "==", periodKey)
+          .get(),
+        db
+          .collection(COLLECTIONS.creditLedger)
+          .where("user_id", "==", summary.team.owner_user_id)
+          .where("team_id", "==", null)
           .where("period_key", "==", periodKey)
           .get(),
       ]);
@@ -107,16 +125,25 @@ export async function GET(request: Request) {
             typeof counterVal === "number" && Number.isFinite(counterVal)
               ? Math.max(0, counterVal)
               : Math.max(0, usedByUser.get(uid) ?? 0);
+          const cap =
+            d.monthly_credit_cap !== null && d.monthly_credit_cap !== undefined
+              ? Number(d.monthly_credit_cap)
+              : null;
+          const capInfo = computeMemberCapAvailability({
+            poolRemaining: summary.remainingCredits,
+            memberMonthlyCap: cap,
+            memberUsed: used,
+          });
           return {
             id: doc.id,
             user_id: uid,
             email: String(user?.email ?? ""),
             role: String(d.role ?? "viewer"),
-            monthly_credit_cap:
-              d.monthly_credit_cap !== null && d.monthly_credit_cap !== undefined
-                ? Number(d.monthly_credit_cap)
-                : null,
+            monthly_credit_cap: cap,
             used_credits_this_month: used,
+            remaining_cap: capInfo.remainingCap,
+            available_credits: capInfo.available,
+            limited_by_pool: capInfo.limitedByPool,
             created_at: String(d.created_at ?? ""),
           };
         })
@@ -126,6 +153,27 @@ export async function GET(request: Request) {
           if (aOwner !== bOwner) return bOwner - aOwner;
           return a.created_at.localeCompare(b.created_at);
         });
+
+      teamUsedThisMonth = members.reduce(
+        (sum, m) => sum + m.used_credits_this_month,
+        0,
+      );
+      let personalFromLedger = 0;
+      for (const pDoc of ownerPersonalLedgerSnap.docs) {
+        const d = pDoc.data() as Record<string, unknown>;
+        const amount = Number(d.amount ?? 0);
+        if (!Number.isFinite(amount)) continue;
+        if (amount < 0 || d.reason === "analysis_refund") {
+          personalFromLedger += -amount;
+        }
+      }
+      // Reconcile against the authoritative shared pool counter so owner personal + team = pool total.
+      ownerPersonalUsedThisMonth = Math.max(
+        0,
+        poolUsedThisMonth >= teamUsedThisMonth
+          ? poolUsedThisMonth - teamUsedThisMonth
+          : personalFromLedger,
+      );
 
       invites = iSnap.docs
         .filter((doc) => !isTeamInviteExpired(doc.data() as Record<string, unknown>))
@@ -182,6 +230,17 @@ export async function GET(request: Request) {
       members,
       invites,
       incomingInvites,
+      usageBreakdown: summary.team
+        ? {
+            periodKey,
+            ownerPersonalUsedThisMonth,
+            teamUsedThisMonth,
+            poolUsedThisMonth,
+            poolTotal: summary.monthlyCreditsTotal,
+            poolRemaining: summary.remainingCredits,
+          }
+        : null,
+      removedTeamNotice,
     });
   } catch (err) {
     console.error("[GET /api/team]", err);

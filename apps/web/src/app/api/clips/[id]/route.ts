@@ -37,6 +37,7 @@ import { COLLECTIONS, db } from "@/lib/db";
 import { addMediaFastJob } from "@/lib/redis";
 import { syncWebProjectEditTimeline } from "@/lib/timeline-sync";
 import {
+  buildRemovedTeamResponseIfNeeded,
   requireProjectRole,
   resolveProjectAccess,
 } from "@/lib/workspace";
@@ -90,6 +91,11 @@ export async function PATCH(
 
     const access = await resolveProjectAccess(auth.user.id, current.project_id);
     if (!access) {
+      const removedRes = await buildRemovedTeamResponseIfNeeded(
+        auth.user.id,
+        current.project_id,
+      );
+      if (removedRes) return removedRes;
       return NextResponse.json({ error: "Clip not found" }, { status: 404 });
     }
     const roleErr = requireProjectRole(access.role, ["owner", "editor"]);
@@ -844,6 +850,11 @@ export async function DELETE(
 
     const access = await resolveProjectAccess(auth.user.id, projectId);
     if (!access) {
+      const removedRes = await buildRemovedTeamResponseIfNeeded(
+        auth.user.id,
+        projectId,
+      );
+      if (removedRes) return removedRes;
       return NextResponse.json({ error: "Clip not found" }, { status: 404 });
     }
     const roleErr = requireProjectRole(access.role, ["owner", "editor"]);

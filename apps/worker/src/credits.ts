@@ -104,6 +104,11 @@ async function loadProjectCreditContext(
       .where("user_id", "==", userId)
       .limit(1);
     const memberSnap = tx ? await tx.get(memberQuery) : await memberQuery.get();
+    if (memberSnap.empty && userId !== billingOwnerId) {
+      throw new InsufficientCreditsError(
+        "You no longer have access to this team workspace.",
+      );
+    }
     const memberData = memberSnap.docs[0]?.data() as Record<string, unknown> | undefined;
     if (
       memberData &&

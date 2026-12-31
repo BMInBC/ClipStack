@@ -5,7 +5,10 @@ import {
   upsertUserFromFirebaseToken,
   verifyFirebaseIdToken,
 } from "@/lib/auth";
-import { getUserPlanAndCreditSummary } from "@/lib/workspace";
+import {
+  getUserRemovedTeamNotice,
+  getUserWorkspaceSummaries,
+} from "@/lib/workspace";
 
 function safeErrorCode(err: unknown): string {
   if (err && typeof err === "object" && "code" in err) {
@@ -45,10 +48,18 @@ export async function GET(request: Request) {
     );
     return clearSessionCookie(response);
   }
-  const planSummary = await getUserPlanAndCreditSummary(session.user.id).catch(
-    () => null,
-  );
-  return NextResponse.json({ user: session.user, planSummary, authenticated: true });
+  const [workspaces, removedTeamNotice] = await Promise.all([
+    getUserWorkspaceSummaries(session.user.id).catch(() => null),
+    getUserRemovedTeamNotice(session.user.id).catch(() => null),
+  ]);
+  return NextResponse.json({
+    user: session.user,
+    planSummary: workspaces?.personal ?? null,
+    personalPlanSummary: workspaces?.personal ?? null,
+    teamPlanSummary: workspaces?.team ?? null,
+    removedTeamNotice,
+    authenticated: true,
+  });
 }
 
 export async function POST(request: Request) {
@@ -84,11 +95,18 @@ export async function POST(request: Request) {
 
   try {
     const user = await upsertUserFromFirebaseToken(verified);
-    const planSummary = await getUserPlanAndCreditSummary(user.id).catch(
-      () => null,
-    );
+    const [workspaces, removedTeamNotice] = await Promise.all([
+      getUserWorkspaceSummaries(user.id).catch(() => null),
+      getUserRemovedTeamNotice(user.id).catch(() => null),
+    ]);
 
-    const response = NextResponse.json({ user, planSummary });
+    const response = NextResponse.json({
+      user,
+      planSummary: workspaces?.personal ?? null,
+      personalPlanSummary: workspaces?.personal ?? null,
+      teamPlanSummary: workspaces?.team ?? null,
+      removedTeamNotice,
+    });
     response.cookies.set({
       name: SESSION_COOKIE_NAME,
       value: idToken,

@@ -14,6 +14,7 @@ import {
   type TeamRole,
 } from "@clipstack/shared";
 import { StudioNav } from "@/components/StudioNav";
+import { useAuth } from "@/components/AuthProvider";
 import {
   buildBrandKitSavePayload,
   canSaveBrandKitSettings,
@@ -166,9 +167,13 @@ function SampleVideoBackdrop({ aspect }: { aspect: AspectRatio }) {
 }
 
 export default function SettingsPage() {
+  const { activeWorkspaceId, setActiveWorkspaceId, teamPlanSummary } =
+    useAuth();
   const [kit, setKit] = useState<BrandKit>(DEFAULT_BRAND_KIT);
   const [savedKit, setSavedKit] = useState<BrandKit | null>(null);
-  const [scope, setScope] = useState<"personal" | "team">("team");
+  const [scope, setScope] = useState<"personal" | "team">(() =>
+    activeWorkspaceId ? "team" : "personal",
+  );
   const [hasTeam, setHasTeam] = useState(false);
   const [teamName, setTeamName] = useState<string | null>(null);
   const [teamRole, setTeamRole] = useState<TeamRole>("owner");
@@ -293,9 +298,12 @@ export default function SettingsPage() {
   }, []);
 
   useEffect(() => {
-    void loadBrandKit(scope);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    const targetScope: "personal" | "team" = activeWorkspaceId
+      ? "team"
+      : "personal";
+    setScope(targetScope);
+    void loadBrandKit(targetScope);
+  }, [activeWorkspaceId, loadBrandKit]);
 
   const handleScopeSwitch = (nextScope: "personal" | "team") => {
     if (nextScope === scope) return;
@@ -307,6 +315,9 @@ export default function SettingsPage() {
     ) {
       return;
     }
+    setActiveWorkspaceId(
+      nextScope === "team" ? (teamPlanSummary?.team?.id ?? "") : "",
+    );
     void loadBrandKit(nextScope);
   };
 

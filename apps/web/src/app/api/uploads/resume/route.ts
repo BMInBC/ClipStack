@@ -13,12 +13,17 @@ import {
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { COLLECTIONS, db } from "@/lib/db";
 import { validateResumeFileMatch } from "@/lib/multipart-upload";
-import { resolveR2MultipartUploadState } from "@/lib/upload-server";
+import {
+  chooseUploadPartSizeBytes,
+  resolveR2MultipartUploadState,
+} from "@/lib/upload-server";
 import {
   getUserPlanAndCreditSummary,
   requireProjectRole,
   resolveProjectAccess,
 } from "@/lib/workspace";
+
+export const maxDuration = 60;
 
 const PART_URL_EXPIRES_IN_SECONDS = 6 * 3600;
 
@@ -34,11 +39,6 @@ const uploadResumeSchema = z.object({
   rightsConfirmed: z.boolean().optional(),
   rightsTextVersion: z.string().trim().min(1).max(64).optional(),
 });
-
-function chooseRestartPartSizeBytes(sizeBytes: number): number {
-  if (sizeBytes <= 500 * 1024 * 1024) return 8 * 1024 * 1024;
-  return 16 * 1024 * 1024;
-}
 
 export async function POST(request: Request) {
   try {
@@ -160,7 +160,7 @@ export async function POST(request: Request) {
         );
       }
 
-      const partSize = chooseRestartPartSizeBytes(sizeBytes);
+      const partSize = chooseUploadPartSizeBytes(sizeBytes);
       const totalParts = Math.max(1, Math.ceil(sizeBytes / partSize));
       const newUploadId = await initMultipartUpload(
         access.project.source_r2_key,

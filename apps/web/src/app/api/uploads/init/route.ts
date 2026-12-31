@@ -1,5 +1,8 @@
 import { NextResponse } from "next/server";
 import {
+  calculateVideoCredits,
+  evaluateCreditCheck,
+  formatMemberCapSummary,
   RIGHTS_CONFIRMATION_TEXT,
   uploadInitSchema,
 } from "@clipstack/shared";
@@ -11,15 +14,14 @@ import {
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { COLLECTIONS, db } from "@/lib/db";
 import { sanitizeFilename } from "@/lib/format";
+import { chooseUploadPartSizeBytes } from "@/lib/upload-server";
 import {
   getUserPlanAndCreditSummary,
   requireProjectRole,
+  TeamAccessRemovedError,
 } from "@/lib/workspace";
 
-function choosePartSizeBytes(sizeBytes: number): number {
-  if (sizeBytes <= 500 * 1024 * 1024) return 8 * 1024 * 1024;
-  return 16 * 1024 * 1024;
-}
+export const maxDuration = 60;
 
 export async function POST(request: Request) {
   try {
@@ -41,6 +43,7 @@ export async function POST(request: Request) {
       mimeType,
       sizeBytes,
       lastModified,
+      durationSec,
       title,
       lens,
       customPrompt,
@@ -48,10 +51,23 @@ export async function POST(request: Request) {
       rightsTextVersion,
     } = parsed.data;
 
-    const summary = await getUserPlanAndCreditSummary(
-      user.id,
-      teamId ?? null,
-    );
+    let summary;
+    try {
+      summary = await getUserPlanAndCreditSummary(user.id, teamId ?? null);
+    } catch (err) {
+      if (err instanceof TeamAccessRemovedError) {
+        return NextResponse.json(
+          {
+            error: err.message,
+            code: "TEAM_ACCESS_REMOVED",
+            teamId: err.teamId,
+            teamName: err.teamName,
+          },
+          { status: 403 },
+        );
+      }
+      throw err;
+    }
     if (teamId) {
       const roleErr = requireProjectRole(summary.memberRole, [
         "owner",
@@ -73,21 +89,33 @@ export async function POST(request: Request) {
       );
     }
 
-    if (summary.remainingCredits < 1) {
+    const requiredCredits =
+      typeof durationSec === "number" && Number.isFinite(durationSec) && durationSec > 0
+        ? calculateVideoCredits(durationSec)
+        : 1;
+    const creditCheck = evaluateCreditCheck({
+      planTier: summary.planTier,
+      extraSeats: summary.extraSeats,
+      usedCreditsInPeriod: summary.usedCreditsThisMonth,
+      requiredCredits,
+      memberMonthlyCap: summary.team ? summary.memberMonthlyCap : null,
+      memberUsedInPeriod: summary.team ? summary.memberUsedThisMonth : undefined,
+    });
+    if (!creditCheck.allowed) {
       return NextResponse.json(
         {
-          error: `Insufficient credits on ${summary.planConfig.label} plan (${summary.usedCreditsThisMonth}/${summary.monthlyCreditsTotal} credits used this month).`,
-        },
-        { status: 403 },
-      );
-    }
-    if (
-      summary.memberMonthlyCap !== null &&
-      summary.memberUsedThisMonth >= summary.memberMonthlyCap
-    ) {
-      return NextResponse.json(
-        {
-          error: `Your per-member monthly credit cap (${summary.memberMonthlyCap} credits) has been reached.`,
+          error:
+            creditCheck.reason ||
+            (summary.team && summary.memberMonthlyCap !== null
+              ? formatMemberCapSummary({
+                  limit: summary.memberMonthlyCap,
+                  used: summary.memberUsedThisMonth,
+                  available: summary.memberAvailableCredits,
+                })
+              : `Insufficient credits on ${summary.planConfig.label} plan (${summary.usedCreditsThisMonth}/${summary.monthlyCreditsTotal} credits used this month).`),
+          memberLimit: summary.memberMonthlyCap,
+          memberUsed: summary.memberUsedThisMonth,
+          memberAvailable: summary.memberAvailableCredits,
         },
         { status: 403 },
       );
@@ -146,7 +174,7 @@ export async function POST(request: Request) {
     });
     await batch.commit();
 
-    const partSize = choosePartSizeBytes(sizeBytes);
+    const partSize = chooseUploadPartSizeBytes(sizeBytes);
     const expiresInSeconds = 6 * 3600;
     const expiresAt = new Date(Date.now() + expiresInSeconds * 1000).toISOString();
     let uploadId: string;

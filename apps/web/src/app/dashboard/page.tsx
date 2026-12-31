@@ -5,7 +5,9 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Icon } from "@iconify/react";
 import {
+  calculateVideoCredits,
   classifyAndNormalizeImportUrl,
+  formatMemberCapSummary,
   formatUploadMb,
   formatUserFriendlyError,
   isInternalNetworkError,
@@ -13,28 +15,20 @@ import {
   type ProjectStatus,
   RIGHTS_CONFIRMATION_TEXT,
   RIGHTS_CONFIRMATION_VERSION,
-  type UploadEtaState,
 } from "@clipstack/shared";
-import { useAuth } from "@/components/AuthProvider";
+import { useAuth, type RemovedTeamNoticeClient } from "@/components/AuthProvider";
 import { StudioNav } from "@/components/StudioNav";
+import { useUploadManager } from "@/components/UploadManagerProvider";
 import { YoutubeFileHelpPanel } from "@/components/YoutubeFileHelpPanel";
 import {
-  beginActiveUpload,
-  confirmCancelActiveUpload,
   DURING_UPLOAD_MOBILE_NOTICE,
   DURING_UPLOAD_NOTICE,
-  UPLOAD_COMPLETE_QUEUED_NOTICE,
 } from "@/lib/active-upload-guard";
 import { formatBytes, formatTimecode } from "@/lib/format";
 import {
   clearPersistedUploadMeta,
   makeUploadFileKey,
-  type PersistedUploadMeta,
   readPersistedUploadMetas,
-  type ResumableUploadSession,
-  runMultipartUpload,
-  savePersistedUploadMeta,
-  validateResumeFileMatch,
 } from "@/lib/multipart-upload";
 import { consumePendingUploadFile } from "@/lib/pending-upload";
 
@@ -77,6 +71,11 @@ interface DashboardPlanSummary {
   monthlyCreditsTotal: number;
   usedCreditsThisMonth: number;
   remainingCredits: number;
+  memberMonthlyCap?: number | null;
+  memberUsedThisMonth?: number;
+  memberRemainingCap?: number | null;
+  memberAvailableCredits?: number;
+  memberLimitedByPool?: boolean;
   team: { id: string; name: string; role: string } | null;
 }
 
@@ -230,7 +229,12 @@ function inferMimeType(file: File): string {
 
 export default function DashboardPage() {
   const router = useRouter();
-  const { profile } = useAuth();
+  const {
+    profile,
+    reportRemovedTeamNotice,
+    activeWorkspaceId,
+    setActiveWorkspaceId,
+  } = useAuth();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const activeSseRef = useRef<Map<string, EventSource>>(new Map());
 
@@ -240,8 +244,32 @@ export default function DashboardPage() {
   const [deletingProjectId, setDeletingProjectId] = useState<string | null>(null);
   const fetchProjectsInFlightRef = useRef<boolean>(false);
 
+  const {
+    uploading,
+    paused,
+    uploadPercent,
+    uploadBytesSent,
+    uploadTotalBytes,
+    uploadEtaLabel,
+    uploadEtaState,
+    uploadStatusText,
+    uploadSession,
+    selectedFile,
+    setSelectedFile,
+    persistedUploads,
+    errorMsg,
+    setErrorMsg,
+    expiredResumePrompt,
+    uploadQueuedNotice,
+    uploadVersion,
+    activeProgressSnapshot,
+    startUpload,
+    resumeUpload,
+    clearUploadState,
+    clearPersistedForProject,
+  } = useUploadManager();
+
   const [sourceMode, setSourceMode] = useState<"upload" | "link">("upload");
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [linkUrl, setLinkUrl] = useState("");
   const [importingLink, setImportingLink] = useState(false);
   const [rightsConfirmed, setRightsConfirmed] = useState(false);
@@ -251,19 +279,6 @@ export default function DashboardPage() {
   const [customPrompt, setCustomPrompt] = useState("");
   const [dragging, setDragging] = useState(false);
 
-  const [uploading, setUploading] = useState(false);
-  const [uploadPercent, setUploadPercent] = useState(0);
-  const [uploadBytesSent, setUploadBytesSent] = useState(0);
-  const [uploadTotalBytes, setUploadTotalBytes] = useState(0);
-  const [uploadEtaLabel, setUploadEtaLabel] = useState("");
-  const [uploadEtaState, setUploadEtaState] =
-    useState<UploadEtaState>("calculating");
-  const [uploadStatusText, setUploadStatusText] = useState("");
-  const [uploadSession, setUploadSession] =
-    useState<ResumableUploadSession | null>(null);
-  const [persistedUploads, setPersistedUploads] = useState<
-    Record<string, PersistedUploadMeta>
-  >({});
   const [resumeTargetProjectId, setResumeTargetProjectId] = useState<
     string | null
   >(null);
@@ -271,22 +286,49 @@ export default function DashboardPage() {
     projectId: string;
     restart: boolean;
   } | null>(null);
-  const [expiredResumePrompt, setExpiredResumePrompt] = useState<{
-    projectId: string;
-    file: File;
-  } | null>(null);
-  const [autoResumeProjectId, setAutoResumeProjectId] = useState<string | null>(
-    null,
-  );
-  const [uploadQueuedNotice, setUploadQueuedNotice] = useState<string | null>(
-    null,
-  );
   const resumeFileInputRef = useRef<HTMLInputElement | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [planSummary, setPlanSummary] = useState<DashboardPlanSummary | null>(null);
+  const [teamPlanSummary, setTeamPlanSummary] = useState<DashboardPlanSummary | null>(null);
   const [selectedTeamId, setSelectedTeamId] = useState<string>("");
+  const [selectedFileDurationSec, setSelectedFileDurationSec] = useState<number | null>(null);
 
-  const linkImportAllowed = Boolean(planSummary?.planConfig?.features?.link_import);
+  const activeUploadSummary =
+    selectedTeamId && teamPlanSummary?.team?.id === selectedTeamId
+      ? teamPlanSummary
+      : planSummary;
+  const activeMemberCap =
+    selectedTeamId &&
+    teamPlanSummary?.team?.id === selectedTeamId &&
+    teamPlanSummary.memberMonthlyCap !== null &&
+    teamPlanSummary.memberMonthlyCap !== undefined
+      ? {
+          limit: teamPlanSummary.memberMonthlyCap,
+          used: teamPlanSummary.memberUsedThisMonth ?? 0,
+          available:
+            teamPlanSummary.memberAvailableCredits ??
+            Math.max(
+              0,
+              Math.min(
+                Math.max(0, teamPlanSummary.memberMonthlyCap - (teamPlanSummary.memberUsedThisMonth ?? 0)),
+                teamPlanSummary.remainingCredits,
+              ),
+            ),
+          limitedByPool: Boolean(teamPlanSummary.memberLimitedByPool),
+        }
+      : null;
+  const estimatedRequiredCredits =
+    selectedFileDurationSec && selectedFileDurationSec > 0
+      ? calculateVideoCredits(selectedFileDurationSec)
+      : null;
+  const uploadCreditsAvailable = activeMemberCap
+    ? activeMemberCap.available
+    : activeUploadSummary?.remainingCredits ?? null;
+  const videoNeedsMoreCredits =
+    estimatedRequiredCredits !== null &&
+    uploadCreditsAvailable !== null &&
+    estimatedRequiredCredits > uploadCreditsAvailable;
+
+  const linkImportAllowed = Boolean(activeUploadSummary?.planConfig?.features?.link_import);
   const isAccountSuspended = Boolean(profile?.suspended_at);
 
   const fetchProjects = useCallback(async () => {
@@ -304,10 +346,12 @@ export default function DashboardPage() {
       const data = (await res.json()) as {
         projects: ProjectSummary[];
         planSummary?: DashboardPlanSummary;
+        personalPlanSummary?: DashboardPlanSummary;
+        teamPlanSummary?: DashboardPlanSummary | null;
+        removedTeamNotice?: RemovedTeamNoticeClient | null;
       };
       const storedUploads = readStoredUploadProgress();
       const persistedMap = readPersistedUploadMetas();
-      setPersistedUploads(persistedMap);
       const mergedProjects = (data.projects || []).map((proj) => {
         if (proj.status === "uploading") {
           const saved = storedUploads[proj.id];
@@ -338,13 +382,21 @@ export default function DashboardPage() {
       });
       setProjectsError(null);
       setProjects(mergedProjects);
-      if (data.planSummary) {
-        setPlanSummary(data.planSummary);
-        setSelectedTeamId((prev) =>
-          prev === "" && data.planSummary?.team?.id
-            ? data.planSummary.team.id
-            : prev,
-        );
+      if (data.removedTeamNotice) {
+        reportRemovedTeamNotice(data.removedTeamNotice);
+        setTeamPlanSummary(null);
+        setSelectedTeamId("");
+      }
+      const nextPersonal = data.personalPlanSummary ?? data.planSummary ?? null;
+      if (nextPersonal) {
+        setPlanSummary(nextPersonal);
+      }
+      const nextTeam = data.teamPlanSummary ?? null;
+      setTeamPlanSummary(nextTeam);
+      if (nextTeam?.team?.id) {
+        setSelectedTeamId((prev) => (prev === "" ? nextTeam.team!.id : prev));
+      } else {
+        setSelectedTeamId("");
       }
     } catch {
       setProjectsError(
@@ -354,7 +406,7 @@ export default function DashboardPage() {
       fetchProjectsInFlightRef.current = false;
       setLoadingProjects(false);
     }
-  }, []);
+  }, [reportRemovedTeamNotice]);
 
   useEffect(() => {
     void fetchProjects();
@@ -554,7 +606,7 @@ export default function DashboardPage() {
         activeSseRef.current.delete(proj.id);
       }
 
-      clearStoredUploadProgress(proj.id);
+      clearPersistedForProject(proj.id);
       setProjects((prev) => prev.filter((item) => item.id !== proj.id));
     } catch (err) {
       setErrorMsg(
@@ -565,16 +617,50 @@ export default function DashboardPage() {
     }
   };
 
+  // Refresh project list when the app-level upload manager initializes, pauses, completes, or cancels.
+  useEffect(() => {
+    if (uploadVersion === 0) return;
+    void fetchProjects();
+  }, [uploadVersion, fetchProjects]);
+
+  // Mirror live upload progress from the app-level manager onto the matching Recent Projects row.
+  useEffect(() => {
+    if (!activeProgressSnapshot) return;
+    setProjects((prev) =>
+      prev.map((item) =>
+        item.id === activeProgressSnapshot.projectId
+          ? {
+              ...item,
+              status: "uploading",
+              progress_percent: activeProgressSnapshot.percent,
+              progress_label: activeProgressSnapshot.label,
+            }
+          : item,
+      ),
+    );
+  }, [activeProgressSnapshot]);
+
   const handleFilePick = (file: File | undefined) => {
     if (!file) return;
-    const nextKey = makeUploadFileKey(file);
-    if (!uploadSession || uploadSession.fileKey !== nextKey) {
-      setUploadSession(null);
-      setUploadPercent(0);
-      setUploadStatusText("");
-    }
-    setErrorMsg(null);
     setSelectedFile(file);
+    setSelectedFileDurationSec(null);
+    if (typeof window !== "undefined") {
+      const probeUrl = URL.createObjectURL(file);
+      const vid = document.createElement("video");
+      vid.preload = "metadata";
+      const cleanup = () => {
+        URL.revokeObjectURL(probeUrl);
+        vid.removeAttribute("src");
+      };
+      vid.onloadedmetadata = () => {
+        if (Number.isFinite(vid.duration) && vid.duration > 0) {
+          setSelectedFileDurationSec(vid.duration);
+        }
+        cleanup();
+      };
+      vid.onerror = () => cleanup();
+      vid.src = probeUrl;
+    }
     if (!title.trim()) {
       setTitle(file.name.replace(/\.[^/.]+$/, "").replace(/[_-]+/g, " "));
     }
@@ -600,258 +686,6 @@ export default function DashboardPage() {
     }
   };
 
-  // Warn before closing/refreshing the tab or using in-app nav/sign-out while an upload is running,
-  // and remove the guard immediately once the upload finishes or pauses.
-  useEffect(() => {
-    if (!uploading) return;
-    const releaseGuard = beginActiveUpload();
-    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-      e.preventDefault();
-      e.returnValue =
-        "Your video is still uploading. Leaving this tab will pause the upload.";
-      return e.returnValue;
-    };
-    window.addEventListener("beforeunload", handleBeforeUnload);
-    return () => {
-      releaseGuard();
-      window.removeEventListener("beforeunload", handleBeforeUnload);
-    };
-  }, [uploading]);
-
-  const executeMultipartUpload = async (
-    fileToUpload: File,
-    activeSession: ResumableUploadSession,
-  ) => {
-    const fileKey = makeUploadFileKey(fileToUpload);
-    const persistSnapshot = (
-      snap: ResumableUploadSession,
-      percent: number,
-      lastErrorReason: string | null,
-    ) => {
-      const meta: PersistedUploadMeta = {
-        projectId: snap.projectId,
-        uploadId: snap.uploadId,
-        partSize: snap.partSize,
-        fileKey,
-        fileName: fileToUpload.name,
-        fileSize: fileToUpload.size,
-        fileLastModified: fileToUpload.lastModified,
-        uploadedParts: Object.keys(snap.completedParts).length,
-        totalParts: snap.parts.length,
-        percent: Math.min(99, Math.max(0, Math.round(percent))),
-        lastErrorReason,
-        updatedAt: Date.now(),
-      };
-      savePersistedUploadMeta(meta);
-      setPersistedUploads((prev) => ({ ...prev, [snap.projectId]: meta }));
-    };
-
-    const keptCount = Object.keys(activeSession.completedParts).length;
-    const keptBytes = activeSession.parts.reduce((sum, p) => {
-      if (!activeSession.completedParts[p.partNumber]) return sum;
-      const start = (p.partNumber - 1) * activeSession.partSize;
-      const end = Math.min(fileToUpload.size, start + activeSession.partSize);
-      return sum + Math.max(0, end - start);
-    }, 0);
-    const initialPct = Math.min(
-      99,
-      Math.round((keptBytes / Math.max(1, fileToUpload.size)) * 100),
-    );
-    activeSession.highestPercent = Math.max(
-      activeSession.highestPercent ?? 0,
-      initialPct,
-    );
-    setUploadPercent(initialPct);
-    setUploadBytesSent(keptBytes);
-    setUploadTotalBytes(fileToUpload.size);
-    setUploadEtaState("calculating");
-    setUploadEtaLabel("Calculating...");
-    setUploadStatusText(
-      keptCount > 0
-        ? `Resuming (${keptCount}/${activeSession.parts.length} parts kept)...`
-        : "Uploading your video...",
-    );
-    setUploadSession(activeSession);
-    persistSnapshot(activeSession, initialPct, null);
-
-    const refreshPartUrl = async (partNumber: number) => {
-      const res = await fetch("/api/uploads/sign-part", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          projectId: activeSession.projectId,
-          uploadId: activeSession.uploadId,
-          partNumber,
-        }),
-      });
-      const data = (await res.json()) as {
-        url?: string;
-        expiresAt?: string;
-        error?: string;
-      };
-      if (!res.ok || !data.url) {
-        throw new Error(data.error || "Failed to refresh upload link");
-      }
-      return { url: data.url, expiresAt: data.expiresAt };
-    };
-
-    let latestPercent = initialPct;
-    setAutoResumeProjectId(null);
-    setUploadQueuedNotice(null);
-    const runResult = await runMultipartUpload({
-      file: fileToUpload,
-      session: activeSession,
-      refreshPartUrl,
-      maxConcurrency: 2,
-      degradedConcurrency: 1,
-      degradeAfterFailures: 2,
-      maxRetriesPerPart: 4,
-      baseRetryDelayMs: 1500,
-      stallTimeoutMs: 30_000,
-      onProgress: ({
-        percent,
-        bytesSent,
-        totalBytes,
-        etaState,
-        etaLabel,
-        statusText,
-      }) => {
-        latestPercent = percent;
-        setUploadPercent(percent);
-        setUploadBytesSent(bytesSent);
-        setUploadTotalBytes(totalBytes);
-        setUploadEtaState(etaState);
-        setUploadEtaLabel(etaLabel);
-        setUploadStatusText(statusText);
-        const rowLabel = etaLabel || statusText;
-        writeStoredUploadProgress(activeSession.projectId, percent, rowLabel);
-        setProjects((prev) =>
-          prev.map((item) =>
-            item.id === activeSession.projectId
-              ? {
-                  ...item,
-                  status: "uploading",
-                  progress_percent: Math.min(
-                    100,
-                    Math.max(0, Math.round(percent)),
-                  ),
-                  progress_label: rowLabel,
-                }
-              : item,
-          ),
-        );
-      },
-      onSessionUpdate: (snapshot) => {
-        setUploadSession(snapshot);
-        persistSnapshot(snapshot, latestPercent, null);
-      },
-    });
-
-    const finalSession: ResumableUploadSession = {
-      ...runResult.session,
-      completedParts: { ...runResult.session.completedParts },
-      failedPartNumbers: [...runResult.failedPartNumbers],
-    };
-    setUploadSession(finalSession);
-
-    if (!runResult.completedAll) {
-      const reason =
-        runResult.lastErrorMessage || "Network error during chunk upload";
-      const friendlyReason = formatUserFriendlyError(reason, {
-        context: "upload",
-      });
-      const failedSummary =
-        runResult.failedPartNumbers.length > 0
-          ? `Part${runResult.failedPartNumbers.length === 1 ? "" : "s"} ${runResult.failedPartNumbers.slice(0, 4).join(", ")}${runResult.failedPartNumbers.length > 4 ? "…" : ""} failed`
-          : friendlyReason;
-      const stopReason = runResult.pausedForOffline
-        ? `Offline (${runResult.uploadedParts}/${runResult.totalParts} parts saved) — will resume automatically when internet returns`
-        : `${failedSummary} (${runResult.uploadedParts}/${runResult.totalParts} parts saved) — ${friendlyReason}`;
-      persistSnapshot(finalSession, latestPercent, stopReason);
-      writeStoredUploadProgress(
-        finalSession.projectId,
-        latestPercent,
-        stopReason,
-      );
-      setUploadStatusText(
-        runResult.pausedForOffline
-          ? `Paused offline (${runResult.uploadedParts}/${runResult.totalParts} parts saved) — waiting for internet...`
-          : `Paused (${runResult.uploadedParts}/${runResult.totalParts} parts saved)`,
-      );
-      if (runResult.pausedForOffline || (typeof navigator !== "undefined" && !navigator.onLine)) {
-        setAutoResumeProjectId(finalSession.projectId);
-      }
-      setErrorMsg(
-        runResult.pausedForOffline
-          ? `${runResult.uploadedParts} of ${runResult.totalParts} parts saved. Internet connection dropped — upload will continue automatically when back online, or click Resume.`
-          : `${runResult.uploadedParts} of ${runResult.totalParts} parts saved — ${failedSummary} (${friendlyReason}). Click Resume to continue from saved parts.`,
-      );
-      return;
-    }
-
-    const completedParts = Object.entries(runResult.session.completedParts)
-      .map(([pn, etag]) => ({
-        PartNumber: Number(pn),
-        ETag: etag,
-      }))
-      .sort((a, b) => a.PartNumber - b.PartNumber);
-
-    setUploadStatusText("Finishing upload...");
-    const completeRes = await fetch("/api/uploads/complete", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        projectId: runResult.session.projectId,
-        uploadId: runResult.session.uploadId,
-        parts: completedParts,
-      }),
-    });
-
-    if (!completeRes.ok) {
-      const errData = (await completeRes.json()) as { error?: string };
-      const errReason =
-        errData.error || "Failed to complete multipart upload";
-      persistSnapshot(finalSession, latestPercent, errReason);
-      throw new Error(errReason);
-    }
-
-    const completeData = (await completeRes.json().catch(() => ({}))) as {
-      status?: string;
-      queueState?: string;
-    };
-    const isSafelyQueued =
-      completeData.status === "ingesting" ||
-      (typeof completeData.queueState === "string" &&
-        completeData.queueState !== "none");
-
-    setUploadPercent(100);
-    setUploadBytesSent(fileToUpload.size);
-    setUploadTotalBytes(fileToUpload.size);
-    setUploadEtaState("finishing");
-    setUploadEtaLabel("Upload complete");
-    clearStoredUploadProgress(runResult.session.projectId);
-    clearPersistedUploadMeta(runResult.session.projectId);
-    setPersistedUploads((prev) => {
-      const next = { ...prev };
-      delete next[runResult.session.projectId];
-      return next;
-    });
-    setUploadSession(null);
-    setSelectedFile(null);
-    setTitle("");
-    setRightsConfirmed(false);
-    setUploading(false);
-    if (isSafelyQueued) {
-      setUploadQueuedNotice(UPLOAD_COMPLETE_QUEUED_NOTICE);
-    }
-    await fetchProjects();
-    router.push(
-      isSafelyQueued
-        ? `/projects/${runResult.session.projectId}?uploaded=1`
-        : `/projects/${runResult.session.projectId}`,
-    );
-  };
-
   const handleResumeStoppedProject = async (
     projectId: string,
     file?: File,
@@ -872,166 +706,39 @@ export default function DashboardPage() {
       setRightsConfirmed(true);
     }
 
-    // Fast path: the exact file & session are still in memory (not restarting)
-    if (
+    const canFastResume = Boolean(
       !file &&
-      !isRestart &&
-      selectedFile &&
-      uploadSession &&
-      uploadSession.projectId === projectId
-    ) {
-      setErrorMsg(null);
-      setExpiredResumePrompt(null);
-      setAutoResumeProjectId(null);
-      setUploading(true);
-      try {
-        await executeMultipartUpload(selectedFile, {
-          ...uploadSession,
-          parts: uploadSession.parts.map((p) => ({ ...p })),
-          completedParts: { ...uploadSession.completedParts },
-          failedPartNumbers: [],
-        });
-      } catch (err) {
-        setErrorMsg(
-          formatUserFriendlyError(
-            err instanceof Error ? err.message : "Upload resume failed",
-            { context: "upload" },
-          ),
-        );
-      } finally {
-        setUploading(false);
-      }
-      return;
-    }
-
-    // If user is restarting an expired session with a file they just picked, reuse it
-    if (
+        !isRestart &&
+        selectedFile &&
+        uploadSession &&
+        uploadSession.projectId === projectId,
+    );
+    const hasExpiredFile = Boolean(
       !file &&
-      isRestart &&
-      expiredResumePrompt &&
-      expiredResumePrompt.projectId === projectId
-    ) {
-      file = expiredResumePrompt.file;
-    }
+        isRestart &&
+        expiredResumePrompt &&
+        expiredResumePrompt.projectId === projectId,
+    );
 
-    // Open file picker so the user can select the original video file
-    if (!file) {
+    if (!file && !canFastResume && !hasExpiredFile) {
       resumeTargetRef.current = { projectId, restart: isRestart };
       setResumeTargetProjectId(projectId);
       resumeFileInputRef.current?.click();
       return;
     }
 
-    const persisted = persistedUploads[projectId];
-
-    // Verify it is the same file (name, size, lastModified) before resuming
-    if (!isRestart) {
-      const match = validateResumeFileMatch(file, {
-        fileName: proj?.upload_file_name ?? persisted?.fileName ?? null,
-        fileSize: proj?.upload_file_size ?? persisted?.fileSize ?? null,
-        fileLastModified:
-          proj?.upload_file_last_modified ?? persisted?.fileLastModified ?? null,
-      });
-      if (!match.ok) {
-        setErrorMsg(match.reason);
-        setResumeTargetProjectId(null);
-        resumeTargetRef.current = null;
-        return;
-      }
-    }
-
-    setErrorMsg(null);
-    setExpiredResumePrompt(null);
-    setAutoResumeProjectId(null);
-    setUploading(true);
-    setSelectedFile(file);
-    try {
-      const mimeType = inferMimeType(file);
-      const resumeRes = await fetch("/api/uploads/resume", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          projectId,
-          uploadId: persisted?.uploadId,
-          filename: file.name,
-          sizeBytes: file.size,
-          lastModified: file.lastModified,
-          mimeType,
-          partSize: proj?.upload_part_size ?? persisted?.partSize ?? undefined,
-          restart: isRestart,
-          rightsConfirmed: rightsConfirmed || hasEarlierConsent,
-          rightsTextVersion: RIGHTS_CONFIRMATION_VERSION,
-        }),
-      });
-      const resumeData = (await resumeRes.json()) as {
-        error?: string;
-        code?: string;
-        projectId?: string;
-        uploadId?: string;
-        partSize?: number;
-        completedParts?: Record<number, string>;
-        parts?: Array<{ partNumber: number; url: string }>;
-        percent?: number;
-        expiresAt?: string;
-      };
-
-      if (resumeRes.status === 410 || resumeData.code === "UPLOAD_SESSION_EXPIRED") {
-        setExpiredResumePrompt({ projectId, file });
-        setProjects((prev) =>
-          prev.map((item) =>
-            item.id === projectId
-              ? { ...item, upload_session_expired: true }
-              : item,
-          ),
-        );
-        setErrorMsg(
-          resumeData.error ||
-            "The previous upload session has expired in storage. Start a fresh upload to continue.",
-        );
-        return;
-      }
-
-      if (
-        !resumeRes.ok ||
-        !resumeData.projectId ||
-        !resumeData.uploadId ||
-        !resumeData.partSize ||
-        !resumeData.parts
-      ) {
-        throw new Error(resumeData.error || "Could not resume upload session");
-      }
-
-      const parsedExpiry = resumeData.expiresAt
-        ? Date.parse(resumeData.expiresAt)
-        : NaN;
-      const resumedSession: ResumableUploadSession = {
-        fileKey: makeUploadFileKey(file),
-        projectId: resumeData.projectId,
-        uploadId: resumeData.uploadId,
-        partSize: resumeData.partSize,
-        parts: resumeData.parts,
-        urlExpiresAtMs: Number.isFinite(parsedExpiry)
-          ? parsedExpiry
-          : Date.now() + 6 * 3600 * 1000,
-        completedParts: resumeData.completedParts ?? {},
-        failedPartNumbers: [],
-        highestPercent: isRestart
-          ? 0
-          : Math.max(resumeData.percent ?? 0, persisted?.percent ?? 0),
-      };
-      await executeMultipartUpload(file, resumedSession);
-    } catch (err) {
-      setErrorMsg(
-        formatUserFriendlyError(
-          err instanceof Error ? err.message : "Failed to resume upload",
-          { context: "upload" },
-        ),
-      );
-    } finally {
-      setUploading(false);
-      setResumeTargetProjectId(null);
-      resumeTargetRef.current = null;
-    }
+    await resumeUpload({
+      projectId,
+      file,
+      restart: isRestart,
+      expectedFileName: proj?.upload_file_name ?? null,
+      expectedFileSize: proj?.upload_file_size ?? null,
+      expectedFileLastModified: proj?.upload_file_last_modified ?? null,
+      expectedPartSize: proj?.upload_part_size ?? null,
+      rightsConfirmed: rightsConfirmed || hasEarlierConsent,
+    });
+    setResumeTargetProjectId(null);
+    resumeTargetRef.current = null;
   };
 
   const handleStartUpload = async () => {
@@ -1048,95 +755,26 @@ export default function DashboardPage() {
       );
       return;
     }
-    setErrorMsg(null);
-    setUploading(true);
-
-    try {
-      const fileKey = makeUploadFileKey(selectedFile);
-      let activeSession: ResumableUploadSession;
-
-      if (uploadSession && uploadSession.fileKey === fileKey) {
-        activeSession = {
-          ...uploadSession,
-          parts: uploadSession.parts.map((p) => ({ ...p })),
-          completedParts: { ...uploadSession.completedParts },
-          failedPartNumbers: [],
-        };
-      } else {
-        setUploadPercent(0);
-        setUploadBytesSent(0);
-        setUploadTotalBytes(selectedFile.size);
-        setUploadEtaState("calculating");
-        setUploadEtaLabel("Calculating...");
-        setUploadStatusText("Preparing upload...");
-        const mimeType = inferMimeType(selectedFile);
-        const initRes = await fetch("/api/uploads/init", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            filename: selectedFile.name,
-            mimeType,
-            sizeBytes: selectedFile.size,
-            lastModified: selectedFile.lastModified,
-            title: title.trim() || undefined,
-            lens,
-            customPrompt: lens === "custom_prompt" ? customPrompt : undefined,
-            teamId: selectedTeamId || undefined,
-            rightsConfirmed: true,
-            rightsTextVersion: RIGHTS_CONFIRMATION_VERSION,
-          }),
-        });
-
-        const initData = (await initRes.json()) as {
-          error?: string;
-          projectId?: string;
-          uploadId?: string;
-          partSize?: number;
-          parts?: Array<{ partNumber: number; url: string }>;
-          expiresAt?: string;
-        };
-
-        if (
-          !initRes.ok ||
-          !initData.projectId ||
-          !initData.uploadId ||
-          !initData.partSize ||
-          !initData.parts
-        ) {
-          throw new Error(initData.error || "Failed to initialize upload");
-        }
-
-        const parsedExpiry = initData.expiresAt
-          ? Date.parse(initData.expiresAt)
-          : NaN;
-        activeSession = {
-          fileKey,
-          projectId: initData.projectId,
-          uploadId: initData.uploadId,
-          partSize: initData.partSize,
-          parts: initData.parts,
-          urlExpiresAtMs: Number.isFinite(parsedExpiry)
-            ? parsedExpiry
-            : Date.now() + 6 * 3600 * 1000,
-          completedParts: {},
-          failedPartNumbers: [],
-          highestPercent: 0,
-        };
-        setUploadSession(activeSession);
-        void fetchProjects();
-      }
-
-      await executeMultipartUpload(selectedFile, activeSession);
-    } catch (err) {
+    if (videoNeedsMoreCredits && estimatedRequiredCredits !== null) {
       setErrorMsg(
-        formatUserFriendlyError(
-          err instanceof Error ? err.message : "Upload failed",
-          { context: "upload" },
-        ),
+        activeMemberCap
+          ? `This video needs about ${estimatedRequiredCredits} credits. ${formatMemberCapSummary(activeMemberCap)}.`
+          : `This video needs about ${estimatedRequiredCredits} credits, but only ${uploadCreditsAvailable ?? 0} remain this month.`,
       );
-    } finally {
-      setUploading(false);
+      return;
     }
+
+    await startUpload({
+      file: selectedFile,
+      durationSec:
+        selectedFileDurationSec && selectedFileDurationSec > 0
+          ? selectedFileDurationSec
+          : undefined,
+      title: title.trim() || undefined,
+      lens,
+      customPrompt: lens === "custom_prompt" ? customPrompt : undefined,
+      teamId: selectedTeamId || undefined,
+    });
   };
 
   const handleStartLinkImport = async () => {
@@ -1225,16 +863,6 @@ export default function DashboardPage() {
       uploadSession.fileKey === makeUploadFileKey(selectedFile),
   );
 
-  // Automatically continue uploading when internet connectivity returns
-  useEffect(() => {
-    if (!autoResumeProjectId || uploading || !hasResumableSession) return;
-    const onOnline = () => {
-      void handleResumeStoppedProject(autoResumeProjectId);
-    };
-    window.addEventListener("online", onOnline, { once: true });
-    return () => window.removeEventListener("online", onOnline);
-  }, [autoResumeProjectId, uploading, hasResumableSession]);
-
   return (
     <div className="relative min-h-screen bg-[#ececea] text-[#111111]">
       <div className="relative z-10 flex min-h-screen flex-col">
@@ -1268,6 +896,33 @@ export default function DashboardPage() {
                 "Uploads and imports are disabled due to repeated rights policy violations."}
             </div>
           )}
+
+          {teamPlanSummary?.team &&
+            teamPlanSummary.memberMonthlyCap !== null &&
+            teamPlanSummary.memberMonthlyCap !== undefined && (
+              <div className="mb-6 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-black/10 bg-white/80 px-5 py-3 text-sm text-[#111111] dark:border-white/15 dark:bg-[#191918] dark:text-[#f5f5f3]">
+                <div className="flex items-center gap-2">
+                  <Icon
+                    icon="solar:shield-check-linear"
+                    className="h-4 w-4 shrink-0 text-[#f2503f]"
+                  />
+                  <span>
+                    <strong className="font-semibold">
+                      {teamPlanSummary.team.name}:
+                    </strong>{" "}
+                    {formatMemberCapSummary({
+                      limit: teamPlanSummary.memberMonthlyCap,
+                      used: teamPlanSummary.memberUsedThisMonth ?? 0,
+                      available:
+                        teamPlanSummary.memberAvailableCredits ?? 0,
+                    })}
+                    {teamPlanSummary.memberLimitedByPool
+                      ? " (limited by the shared pool remainder)."
+                      : "."}
+                  </span>
+                </div>
+              </div>
+            )}
 
           {/* Uploader + Lens Section */}
           <div className="grid gap-6 lg:grid-cols-12">
@@ -1493,7 +1148,7 @@ export default function DashboardPage() {
 
               {/* Project Title & Workspace */}
               <div className="mt-5 grid gap-4 sm:grid-cols-2">
-                <div className={planSummary?.team ? "" : "sm:col-span-2"}>
+                <div className={teamPlanSummary?.team ? "" : "sm:col-span-2"}>
                   <label className="font-mono-tech block text-[10px] font-medium uppercase tracking-wider text-[#6f6f6d]">
                     {sourceMode === "link"
                       ? "Project Title (Optional)"
@@ -1512,7 +1167,7 @@ export default function DashboardPage() {
                     className="mt-2 w-full rounded-xl border border-black/10 bg-[#ececea]/50 px-4 py-2.5 text-sm text-[#111111] placeholder:text-[#9a9a98] focus:border-[#f2503f] focus:bg-white focus:outline-none"
                   />
                 </div>
-                {planSummary?.team && (
+                {teamPlanSummary?.team && (
                   <div>
                     <label className="font-mono-tech block text-[10px] font-medium uppercase tracking-wider text-[#6f6f6d]">
                       Workspace Pool
@@ -1520,17 +1175,48 @@ export default function DashboardPage() {
                     <select
                       value={selectedTeamId}
                       disabled={isSubmitting}
-                      onChange={(e) => setSelectedTeamId(e.target.value)}
+                      onChange={(e) => setActiveWorkspaceId(e.target.value)}
                       className="mt-2 w-full rounded-xl border border-black/10 bg-[#ececea]/50 px-3.5 py-2.5 text-sm text-[#111111] focus:border-[#f2503f] focus:bg-white focus:outline-none"
                     >
-                      <option value={planSummary.team.id}>
-                        Team: {planSummary.team.name} (Shared pool)
+                      <option value={teamPlanSummary.team.id}>
+                        Team: {teamPlanSummary.team.name} (Shared pool)
                       </option>
                       <option value="">Personal Workspace</option>
                     </select>
                   </div>
                 )}
               </div>
+
+              {(activeMemberCap || videoNeedsMoreCredits) && (
+                <div
+                  className={`mt-4 rounded-xl border px-4 py-2.5 text-xs ${
+                    videoNeedsMoreCredits
+                      ? "border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-500/40 dark:bg-amber-950/40 dark:text-amber-200"
+                      : "border-black/10 bg-[#ececea]/60 text-[#111111] dark:border-white/15 dark:bg-white/5 dark:text-white/85"
+                  }`}
+                >
+                  {activeMemberCap && (
+                    <p className="font-medium">
+                      {formatMemberCapSummary(activeMemberCap)}
+                      {activeMemberCap.limitedByPool
+                        ? " (limited by shared pool remainder)"
+                        : ""}
+                    </p>
+                  )}
+                  {videoNeedsMoreCredits && estimatedRequiredCredits !== null && (
+                    <p className={activeMemberCap ? "mt-1" : "font-medium"}>
+                      This video needs about{" "}
+                      <strong>{estimatedRequiredCredits} credits</strong>
+                      {selectedFileDurationSec
+                        ? ` (~${Math.ceil(selectedFileDurationSec / 60)} min)`
+                        : ""}
+                      , which is more than the{" "}
+                      <strong>{uploadCreditsAvailable ?? 0}</strong> you can use
+                      right now.
+                    </p>
+                  )}
+                </div>
+              )}
 
               {/* Required Rights Confirmation */}
               {(sourceMode === "upload" || linkImportAllowed) && (
@@ -1666,15 +1352,8 @@ export default function DashboardPage() {
                       <button
                         type="button"
                         onClick={() => {
-                          setSelectedFile(null);
-                          setUploadSession(null);
-                          setUploadPercent(0);
-                          setUploadBytesSent(0);
-                          setUploadTotalBytes(0);
-                          setUploadEtaLabel("");
-                          setUploadEtaState("calculating");
-                          setUploadStatusText("");
-                          setErrorMsg(null);
+                          clearUploadState();
+                          setSelectedFileDurationSec(null);
                           setTitle("");
                         }}
                         className="rounded-full border border-black/10 bg-white px-5 py-2.5 text-sm font-medium text-[#6f6f6d] hover:text-[#111111]"
@@ -1688,7 +1367,8 @@ export default function DashboardPage() {
                         !selectedFile ||
                         !rightsConfirmed ||
                         isSubmitting ||
-                        isAccountSuspended
+                        isAccountSuspended ||
+                        videoNeedsMoreCredits
                       }
                       onClick={handleStartUpload}
                       className="btn-dark inline-flex items-center gap-2 rounded-full px-6 py-3 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-45"
@@ -1706,9 +1386,11 @@ export default function DashboardPage() {
                       <span>
                         {uploading
                           ? "Uploading..."
-                          : hasResumableSession
-                            ? "Retry Upload"
-                            : "Upload & Start Pipeline"}
+                          : paused && hasResumableSession
+                            ? "Resume Upload"
+                            : hasResumableSession
+                              ? "Retry Upload"
+                              : "Upload & Start Pipeline"}
                       </span>
                     </button>
                   </>
@@ -1920,15 +1602,6 @@ export default function DashboardPage() {
                           <h3 className="truncate text-sm font-medium tracking-tight text-[#111111] group-hover:text-[#f2503f] lg:text-[15px]">
                             <Link
                               href={`/projects/${proj.id}`}
-                              onClick={(e) => {
-                                if (
-                                  !confirmCancelActiveUpload(
-                                    "Opening another project",
-                                  )
-                                ) {
-                                  e.preventDefault();
-                                }
-                              }}
                               className="after:absolute after:inset-0 focus:outline-none"
                             >
                               {proj.title}

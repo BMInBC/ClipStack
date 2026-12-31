@@ -21,9 +21,13 @@ export async function POST(request: Request) {
     const url = new URL(request.url);
     const scopeParam = url.searchParams.get("scope");
     const teamIdParam = url.searchParams.get("teamId");
+    const requestedTeam =
+      scopeParam === "team" || Boolean(teamIdParam)
+        ? teamIdParam || undefined
+        : null;
     const summary = await getUserPlanAndCreditSummary(
       auth.user.id,
-      scopeParam === "personal" ? null : teamIdParam || undefined,
+      requestedTeam,
     );
 
     if (!hasPlanFeature(summary.planTier, "brand_kits")) {
@@ -33,7 +37,7 @@ export async function POST(request: Request) {
       );
     }
 
-    const isTeamScope = Boolean(summary.team) && scopeParam !== "personal";
+    const isTeamScope = Boolean(summary.team) && requestedTeam !== null;
     if (isTeamScope && summary.team) {
       const perm = evaluateAssetEditPermission({ role: summary.team.role });
       if (!perm.allowed) {

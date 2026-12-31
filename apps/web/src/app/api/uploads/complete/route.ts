@@ -17,6 +17,8 @@ import {
   resolveProjectAccess,
 } from "@/lib/workspace";
 
+export const maxDuration = 60;
+
 export async function POST(request: Request) {
   try {
     const auth = await requireAuthenticatedUser(request);
@@ -42,6 +44,12 @@ export async function POST(request: Request) {
 
     if (!access.project.source_r2_key) {
       return NextResponse.json({ error: "Missing source key" }, { status: 400 });
+    }
+    if (access.project.status !== "uploading") {
+      return NextResponse.json({
+        projectId,
+        status: access.project.status,
+      });
     }
 
     const existingQueue = await getProjectPipelineQueueState(projectId);

@@ -460,6 +460,12 @@ export async function downloadObjectToFile(
     }
     const body = res.Body as Readable;
     const totalBytes = Number(res.ContentLength ?? 0);
+    // Allow up to 2 hours for actively streaming multi-GB (up to 10 GiB) files;
+    // stalled connections still abort after `stallTimeoutMs` (60s) of zero bytes.
+    const effectiveOverallTimeoutMs =
+      totalBytes >= 4 * 1024 * 1024 * 1024
+        ? Math.max(overallTimeoutMs, 2 * 60 * 60 * 1000)
+        : overallTimeoutMs;
     let lastActivity = Date.now();
 
     const onData = (chunk: Buffer) => {
@@ -481,9 +487,9 @@ export async function downloadObjectToFile(
         abortError = abortError ?? err;
         body.destroy(err);
         controller.abort();
-      } else if (now - startedAt > overallTimeoutMs) {
+      } else if (now - startedAt > effectiveOverallTimeoutMs) {
         const err = makeTimeoutError(
-          `Storage download timed out after ${Math.round(overallTimeoutMs / 1000)}s (ETIMEDOUT)`,
+          `Storage download timed out after ${Math.round(effectiveOverallTimeoutMs / 1000)}s (ETIMEDOUT)`,
         );
         abortError = abortError ?? err;
         body.destroy(err);

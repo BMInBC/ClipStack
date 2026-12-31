@@ -6,6 +6,22 @@ import {
 export interface MultipartPartSpec {
   partNumber: number;
   url: string;
+  /** Per-part presigned URL expiry (ms). Falls back to session.urlExpiresAtMs when unset. */
+  expiresAtMs?: number;
+}
+
+/**
+ * Adaptive multipart chunk sizing (all within R2/S3 5 MiB..5 GiB bounds):
+ * - <= 500 MiB -> 8 MiB
+ * - <= 2 GiB   -> 16 MiB
+ * - <= 5 GiB   -> 32 MiB
+ * - > 5 GiB (up to 10 GiB) -> 64 MiB (160 parts for a 10 GiB file)
+ */
+export function chooseUploadPartSizeBytes(sizeBytes: number): number {
+  if (sizeBytes <= 500 * 1024 * 1024) return 8 * 1024 * 1024;
+  if (sizeBytes <= 2 * 1024 * 1024 * 1024) return 16 * 1024 * 1024;
+  if (sizeBytes <= 5 * 1024 * 1024 * 1024) return 32 * 1024 * 1024;
+  return 64 * 1024 * 1024;
 }
 
 export interface ResumableUploadSession {
@@ -21,7 +37,7 @@ export interface ResumableUploadSession {
   highestPercent: number;
 }
 
-export type PartUploadErrorKind = "network" | "timeout" | "expired" | "http";
+export type PartUploadErrorKind = "network" | "timeout" | "expired" | "http" | "aborted";
 
 export class PartUploadError extends Error {
   readonly kind: PartUploadErrorKind;
@@ -182,6 +198,7 @@ export function makeUploadFileKey(file: {
 export interface UploadPartXhrOptions {
   /** Abort only if zero bytes progress for this long (never a hard wall-clock cutoff) */
   stallTimeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 /**
@@ -195,9 +212,15 @@ export function uploadPartXhr(
   onProgress: (loadedBytes: number) => void,
   opts?: UploadPartXhrOptions,
 ): Promise<string> {
-  const stallTimeoutMs = opts?.stallTimeoutMs ?? 30_000;
+  const stallTimeoutMs = opts?.stallTimeoutMs ?? 45_000;
+  const signal = opts?.signal;
 
   return new Promise<string>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new PartUploadError("aborted", "Upload paused", { retryable: false }));
+      return;
+    }
+
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", url, true);
     xhr.timeout = 0;
@@ -213,10 +236,17 @@ export function uploadPartXhr(
       }
     };
 
+    const cleanupSignal = () => {
+      if (signal) {
+        signal.removeEventListener("abort", handleAbort);
+      }
+    };
+
     const finishReject = (err: Error) => {
       if (settled) return;
       settled = true;
       clearWatchdog();
+      cleanupSignal();
       reject(err);
     };
 
@@ -224,8 +254,23 @@ export function uploadPartXhr(
       if (settled) return;
       settled = true;
       clearWatchdog();
+      cleanupSignal();
       resolve(etag);
     };
+
+    const handleAbort = () => {
+      try {
+        xhr.abort();
+      } catch {
+        // ignore abort errors
+      }
+      finishReject(
+        new PartUploadError("aborted", "Upload paused", { retryable: false }),
+      );
+    };
+    if (signal) {
+      signal.addEventListener("abort", handleAbort, { once: true });
+    }
 
     const resetWatchdog = () => {
       clearWatchdog();
@@ -346,6 +391,7 @@ export interface MultipartUploadProgress {
 
 export interface MultipartUploadRunResult {
   completedAll: boolean;
+  aborted: boolean;
   uploadedParts: number;
   totalParts: number;
   failedPartNumbers: number[];
@@ -357,6 +403,7 @@ export interface MultipartUploadRunResult {
 export interface RunMultipartUploadParams {
   file: Pick<Blob, "slice" | "size">;
   session: ResumableUploadSession;
+  signal?: AbortSignal;
   uploadPart?: (
     url: string,
     blob: Blob,
@@ -418,6 +465,7 @@ export async function runMultipartUpload(
   const {
     file,
     session,
+    signal,
     uploadPart = uploadPartXhr,
     refreshPartUrl,
     maxConcurrency = 2,
@@ -545,6 +593,7 @@ export async function runMultipartUpload(
       failedPartNumbers: [],
       lastErrorMessage: null,
       pausedForOffline: false,
+      aborted: false,
       session,
     };
   }
@@ -579,9 +628,11 @@ export async function runMultipartUpload(
   };
 
   const maybeRefreshUrl = async (part: MultipartPartSpec, force: boolean) => {
+    const partExpiresAtMs = part.expiresAtMs ?? session.urlExpiresAtMs;
+    const missingUrl = !part.url || !part.url.trim();
     const expiringSoon =
-      now() >= session.urlExpiresAtMs - EXPIRY_REFRESH_MARGIN_MS;
-    if (!force && !expiringSoon) return;
+      now() >= partExpiresAtMs - EXPIRY_REFRESH_MARGIN_MS;
+    if (!force && !missingUrl && !expiringSoon) return;
     let timer: ReturnType<typeof setTimeout> | null = null;
     try {
       const fresh = await Promise.race([
@@ -602,8 +653,12 @@ export async function runMultipartUpload(
       if (fresh.expiresAt) {
         const parsed = Date.parse(fresh.expiresAt);
         if (Number.isFinite(parsed)) {
-          session.urlExpiresAtMs = parsed;
+          // Track expiry per part so refreshing part 1 never masks expired URLs
+          // on remaining parts during multi-hour 10 GiB uploads.
+          part.expiresAtMs = parsed;
         }
+      } else {
+        part.expiresAtMs = now() + 6 * 3600 * 1000;
       }
     } finally {
       if (timer !== null) clearTimeout(timer);
@@ -613,6 +668,7 @@ export async function runMultipartUpload(
   const totalAttemptsPerPart = maxRetriesPerPart + 1;
 
   const uploadSinglePart = async (partIdx: number) => {
+    if (signal?.aborted) return;
     const part = session.parts[partIdx]!;
     const start = (part.partNumber - 1) * session.partSize;
     const end = Math.min(file.size, start + session.partSize);
@@ -620,8 +676,13 @@ export async function runMultipartUpload(
 
     let retriesUsed = 0;
     while (true) {
+      if (signal?.aborted) return;
       const attemptNum = retriesUsed + 1;
       await acquireAttemptSlot();
+      if (signal?.aborted) {
+        releaseAttemptSlot();
+        return;
+      }
       let slotHeld = true;
       const releaseOnce = () => {
         if (slotHeld) {
@@ -631,6 +692,7 @@ export async function runMultipartUpload(
       };
       try {
         await maybeRefreshUrl(part, false);
+        if (signal?.aborted) return;
         const attemptStatus =
           retriesUsed > 0
             ? `Retrying part ${part.partNumber}/${totalParts} (attempt ${attemptNum}/${totalAttemptsPerPart})...`
@@ -654,7 +716,10 @@ export async function runMultipartUpload(
             }
             emitProgress(attemptStatus);
           },
-          stallTimeoutMs !== undefined ? { stallTimeoutMs } : undefined,
+          {
+            ...(stallTimeoutMs !== undefined ? { stallTimeoutMs } : {}),
+            ...(signal ? { signal } : {}),
+          },
         );
 
         inFlightLoaded.delete(part.partNumber);
@@ -670,6 +735,13 @@ export async function runMultipartUpload(
         return;
       } catch (err) {
         inFlightLoaded.set(part.partNumber, 0);
+        if (
+          signal?.aborted ||
+          (err instanceof PartUploadError && err.kind === "aborted")
+        ) {
+          retryingParts.delete(part.partNumber);
+          return;
+        }
         failureCount += 1;
         if (failureCount >= degradeAfterFailures && currentConcurrency > degradedConcurrency) {
           currentConcurrency = Math.max(1, degradedConcurrency);
@@ -742,9 +814,20 @@ export async function runMultipartUpload(
   }, 1000);
 
   try {
-    // Run all pending parts through the dynamic concurrency semaphore so lowering
-    // `currentConcurrency` from 2 -> 1 immediately limits both new starts and retries.
-    await Promise.all(pendingIndices.map((idx) => uploadSinglePart(idx)));
+    // Bounded worker pool: only `maxConcurrency` parts are sliced and in flight
+    // at a time (never eagerly allocating hundreds of Blob slices for a 10 GiB file),
+    // while `acquireAttemptSlot()` still honors dynamic degradation to 1 stream.
+    let nextQueuePos = 0;
+    const workerCount = Math.max(1, Math.min(maxConcurrency, pendingIndices.length));
+    const runWorker = async () => {
+      while (!signal?.aborted) {
+        const qIdx = nextQueuePos;
+        if (qIdx >= pendingIndices.length) return;
+        nextQueuePos += 1;
+        await uploadSinglePart(pendingIndices[qIdx]!);
+      }
+    };
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
   } finally {
     clearInterval(tickTimer);
   }
@@ -757,13 +840,15 @@ export async function runMultipartUpload(
     failedPartNumbers: [...failedPartNumbers],
   });
 
+  const wasAborted = Boolean(signal?.aborted);
   return {
-    completedAll: failedPartNumbers.length === 0,
+    completedAll: !wasAborted && failedPartNumbers.length === 0 && getUploadedPartsCount() === totalParts,
+    aborted: wasAborted,
     uploadedParts: getUploadedPartsCount(),
     totalParts,
     failedPartNumbers,
     lastErrorMessage,
-    pausedForOffline: pausedForOffline && failedPartNumbers.length > 0,
+    pausedForOffline: !wasAborted && pausedForOffline && failedPartNumbers.length > 0,
     session,
   };
 }

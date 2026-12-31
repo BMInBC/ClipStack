@@ -7,6 +7,8 @@ import {
   resolveProjectAccess,
 } from "@/lib/workspace";
 
+export const maxDuration = 60;
+
 const PART_URL_EXPIRES_IN_SECONDS = 6 * 3600;
 
 export async function POST(request: Request) {

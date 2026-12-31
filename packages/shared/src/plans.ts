@@ -279,6 +279,55 @@ export function getResolutionDimensions(
   return table[aspectRatio][resolution];
 }
 
+export interface MemberCapAvailability {
+  hasCap: boolean;
+  limit: number | null;
+  used: number;
+  remainingCap: number | null;
+  poolRemaining: number;
+  /** Lower of remaining cap and shared pool remainder (or pool remainder if uncapped). */
+  available: number;
+  /** True when the member has a cap and the shared pool remainder is strictly tighter than their cap remainder. */
+  limitedByPool: boolean;
+}
+
+export function computeMemberCapAvailability(input: {
+  poolRemaining: number;
+  memberMonthlyCap?: number | null;
+  memberUsed?: number;
+}): MemberCapAvailability {
+  const poolRemaining = Math.max(0, Math.floor(input.poolRemaining || 0));
+  const hasCap =
+    input.memberMonthlyCap !== undefined &&
+    input.memberMonthlyCap !== null &&
+    Number.isFinite(input.memberMonthlyCap) &&
+    input.memberMonthlyCap >= 0;
+  const limit = hasCap ? Math.floor(input.memberMonthlyCap!) : null;
+  const used = Math.max(0, Math.floor(input.memberUsed || 0));
+  const remainingCap = limit !== null ? Math.max(0, limit - used) : null;
+  const available =
+    remainingCap !== null ? Math.min(remainingCap, poolRemaining) : poolRemaining;
+  const limitedByPool = remainingCap !== null && poolRemaining < remainingCap;
+
+  return {
+    hasCap,
+    limit,
+    used,
+    remainingCap,
+    poolRemaining,
+    available,
+    limitedByPool,
+  };
+}
+
+export function formatMemberCapSummary(info: {
+  limit: number;
+  used: number;
+  available: number;
+}): string {
+  return `Your limit: ${info.limit}. Used: ${info.used}. You can use: ${info.available}`;
+}
+
 export interface CreditCheckInput {
   planTier: PlanTier | string | null | undefined;
   extraSeats?: number;
@@ -313,7 +362,42 @@ export function evaluateCreditCheck(input: CreditCheckInput): CreditCheckResult 
   }
 
   const required = Math.max(1, Math.floor(input.requiredCredits || 0));
+  const capInfo = computeMemberCapAvailability({
+    poolRemaining: remainingCredits,
+    memberMonthlyCap: input.memberMonthlyCap,
+    memberUsed: input.memberUsedInPeriod,
+  });
+
+  if (capInfo.hasCap && capInfo.limit !== null && capInfo.used + required > capInfo.limit) {
+    const summaryText = formatMemberCapSummary({
+      limit: capInfo.limit,
+      used: capInfo.used,
+      available: capInfo.available,
+    });
+    return {
+      allowed: false,
+      chargeAmount: 0,
+      remainingCredits,
+      poolTotal,
+      reason: `This video needs ${required} credit(s). ${summaryText}.`,
+    };
+  }
+
   if (used + required > poolTotal) {
+    if (capInfo.hasCap && capInfo.limit !== null) {
+      const summaryText = formatMemberCapSummary({
+        limit: capInfo.limit,
+        used: capInfo.used,
+        available: capInfo.available,
+      });
+      return {
+        allowed: false,
+        chargeAmount: 0,
+        remainingCredits,
+        poolTotal,
+        reason: `This video needs ${required} credit(s), more than the shared pool has left. ${summaryText}.`,
+      };
+    }
     return {
       allowed: false,
       chargeAmount: 0,
@@ -321,25 +405,6 @@ export function evaluateCreditCheck(input: CreditCheckInput): CreditCheckResult 
       poolTotal,
       reason: `Insufficient monthly credits on ${getPlanConfig(tier).label} plan: needs ${required} credit(s), but only ${remainingCredits} of ${poolTotal} remaining this month.`,
     };
-  }
-
-  if (
-    input.memberMonthlyCap !== undefined &&
-    input.memberMonthlyCap !== null &&
-    Number.isFinite(input.memberMonthlyCap) &&
-    input.memberMonthlyCap >= 0
-  ) {
-    const memberUsed = Math.max(0, Math.floor(input.memberUsedInPeriod || 0));
-    const cap = Math.floor(input.memberMonthlyCap);
-    if (memberUsed + required > cap) {
-      return {
-        allowed: false,
-        chargeAmount: 0,
-        remainingCredits,
-        poolTotal,
-        reason: `Per-member monthly credit cap reached: needs ${required} credit(s), member has used ${memberUsed} of ${cap} allowed credits this month.`,
-      };
-    }
   }
 
   return {

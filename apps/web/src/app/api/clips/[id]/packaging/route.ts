@@ -22,6 +22,7 @@ import { requireAuthenticatedUser } from "@/lib/auth";
 import { COLLECTIONS, db } from "@/lib/db";
 import { syncWebProjectEditTimeline } from "@/lib/timeline-sync";
 import {
+  buildRemovedTeamResponseIfNeeded,
   requireProjectRole,
   resolveProjectAccess,
 } from "@/lib/workspace";
@@ -147,6 +148,11 @@ export async function POST(
 
     const access = await resolveProjectAccess(auth.user.id, projectId);
     if (!access) {
+      const removedRes = await buildRemovedTeamResponseIfNeeded(
+        auth.user.id,
+        projectId,
+      );
+      if (removedRes) return removedRes;
       return NextResponse.json({ error: "Clip not found" }, { status: 404 });
     }
     const roleErr = requireProjectRole(access.role, ["owner", "editor"]);

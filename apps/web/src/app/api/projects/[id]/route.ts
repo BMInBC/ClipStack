@@ -28,6 +28,7 @@ import { COLLECTIONS, db } from "@/lib/db";
 import { getProjectPipelineQueueState } from "@/lib/redis";
 import { resolveR2MultipartUploadState } from "@/lib/upload-server";
 import {
+  getRemovedTeamNoticeForProject,
   requireProjectRole,
   resolveProjectAccess,
 } from "@/lib/workspace";
@@ -46,6 +47,18 @@ export async function GET(
       includeFaceTrack: true,
     });
     if (!access) {
+      const removed = await getRemovedTeamNoticeForProject(auth.user.id, id);
+      if (removed) {
+        return NextResponse.json(
+          {
+            error: `You no longer have access to ${removed.teamName}. Your personal workspace and projects are unaffected.`,
+            code: "TEAM_ACCESS_REMOVED",
+            teamId: removed.teamId,
+            teamName: removed.teamName,
+          },
+          { status: 403 },
+        );
+      }
       return NextResponse.json({ error: "Project not found" }, { status: 404 });
     }
     const projectRow = access.project;
@@ -414,6 +427,18 @@ export async function DELETE(
 
     const access = await resolveProjectAccess(auth.user.id, id);
     if (!access) {
+      const removed = await getRemovedTeamNoticeForProject(auth.user.id, id);
+      if (removed) {
+        return NextResponse.json(
+          {
+            error: `You no longer have access to ${removed.teamName}. Your personal workspace and projects are unaffected.`,
+            code: "TEAM_ACCESS_REMOVED",
+            teamId: removed.teamId,
+            teamName: removed.teamName,
+          },
+          { status: 403 },
+        );
+      }
       return NextResponse.json({ error: "Project not found" }, { status: 404 });
     }
     const roleErr = requireProjectRole(access.role, ["owner"]);

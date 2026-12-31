@@ -14,6 +14,7 @@ import { addMediaFastJob } from "@/lib/redis";
 import {
   getUserPlanAndCreditSummary,
   requireProjectRole,
+  TeamAccessRemovedError,
 } from "@/lib/workspace";
 
 export async function POST(request: Request) {
@@ -45,10 +46,23 @@ export async function POST(request: Request) {
       rightsTextVersion,
     } = parsed.data;
 
-    const summary = await getUserPlanAndCreditSummary(
-      user.id,
-      teamId ?? null,
-    );
+    let summary;
+    try {
+      summary = await getUserPlanAndCreditSummary(user.id, teamId ?? null);
+    } catch (err) {
+      if (err instanceof TeamAccessRemovedError) {
+        return NextResponse.json(
+          {
+            error: err.message,
+            code: "TEAM_ACCESS_REMOVED",
+            teamId: err.teamId,
+            teamName: err.teamName,
+          },
+          { status: 403 },
+        );
+      }
+      throw err;
+    }
 
     if (!hasPlanFeature(summary.planTier, "link_import")) {
       return NextResponse.json(
@@ -78,12 +92,13 @@ export async function POST(request: Request) {
       );
     }
     if (
+      summary.team &&
       summary.memberMonthlyCap !== null &&
       summary.memberUsedThisMonth >= summary.memberMonthlyCap
     ) {
       return NextResponse.json(
         {
-          error: `Your per-member monthly credit cap (${summary.memberMonthlyCap} credits) has been reached.`,
+          error: `Your monthly limit has been reached. Your limit: ${summary.memberMonthlyCap}. Used: ${summary.memberUsedThisMonth}. You can use: ${summary.memberAvailableCredits}.`,
         },
         { status: 403 },
       );

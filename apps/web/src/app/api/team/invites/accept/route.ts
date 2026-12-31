@@ -125,6 +125,15 @@ export async function POST(request: Request) {
         });
       }
 
+      const memberUserRef = db.collection(COLLECTIONS.users).doc(auth.user.id);
+      const memberUserSnap = await tx.get(memberUserRef);
+      const existingNotice = memberUserSnap.data()?.removed_team_notice as
+        | Record<string, unknown>
+        | undefined;
+      if (existingNotice && String(existingNotice.team_id ?? "") === teamId) {
+        tx.update(memberUserRef, { removed_team_notice: null });
+      }
+
       tx.update(invDoc.ref, { status: "accepted" });
       return {
         status: 200 as const,

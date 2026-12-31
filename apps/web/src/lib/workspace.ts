@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import {
+  computeMemberCapAvailability,
   getEffectiveMonthlyCredits,
   getEffectiveSeatCap,
   getPlanConfig,
@@ -27,6 +28,95 @@ export interface TeamSummary {
   monthly_credit_cap: number | null;
 }
 
+export interface RemovedTeamNotice {
+  teamId: string;
+  teamName: string;
+  removedAt: string;
+}
+
+export class TeamAccessRemovedError extends Error {
+  readonly teamId: string;
+  readonly teamName: string;
+
+  constructor(teamId: string, teamName: string) {
+    super(
+      `You no longer have access to ${teamName}. Your personal workspace and projects are unaffected.`,
+    );
+    this.name = "TeamAccessRemovedError";
+    this.teamId = teamId;
+    this.teamName = teamName;
+  }
+}
+
+export function getPendingRemovedTeamNotice(
+  userData?: Record<string, unknown> | null,
+): RemovedTeamNotice | null {
+  const raw = userData?.removed_team_notice;
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.dismissed_at) return null;
+  const teamId = typeof obj.team_id === "string" ? obj.team_id.trim() : "";
+  const teamName = typeof obj.team_name === "string" ? obj.team_name.trim() : "";
+  if (!teamId || !teamName) return null;
+  return {
+    teamId,
+    teamName,
+    removedAt: typeof obj.removed_at === "string" ? obj.removed_at : "",
+  };
+}
+
+export async function getUserRemovedTeamNotice(
+  userId: string,
+): Promise<RemovedTeamNotice | null> {
+  if (!userId) return null;
+  const snap = await db.collection(COLLECTIONS.users).doc(userId).get();
+  if (!snap.exists) return null;
+  return getPendingRemovedTeamNotice(snap.data() as Record<string, unknown>);
+}
+
+export async function getRemovedTeamNoticeForProject(
+  userId: string,
+  projectId: string,
+): Promise<RemovedTeamNotice | null> {
+  if (!userId || !projectId) return null;
+  const [projSnap, userSnap] = await Promise.all([
+    db.collection(COLLECTIONS.projects).doc(projectId).get(),
+    db.collection(COLLECTIONS.users).doc(userId).get(),
+  ]);
+  if (!projSnap.exists || !userSnap.exists) return null;
+  const projTeamId = String(projSnap.data()?.team_id ?? "").trim();
+  if (!projTeamId) return null;
+  const raw = (userSnap.data() as Record<string, unknown>)?.removed_team_notice;
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const noticeTeamId = typeof obj.team_id === "string" ? obj.team_id.trim() : "";
+  const noticeTeamName =
+    typeof obj.team_name === "string" ? obj.team_name.trim() : "";
+  if (!noticeTeamId || noticeTeamId !== projTeamId) return null;
+  return {
+    teamId: noticeTeamId,
+    teamName: noticeTeamName || "this team",
+    removedAt: typeof obj.removed_at === "string" ? obj.removed_at : "",
+  };
+}
+
+export async function buildRemovedTeamResponseIfNeeded(
+  userId: string,
+  projectId: string,
+): Promise<NextResponse | null> {
+  const removed = await getRemovedTeamNoticeForProject(userId, projectId);
+  if (!removed) return null;
+  return NextResponse.json(
+    {
+      error: `You no longer have access to ${removed.teamName}. Your personal workspace and projects are unaffected.`,
+      code: "TEAM_ACCESS_REMOVED",
+      teamId: removed.teamId,
+      teamName: removed.teamName,
+    },
+    { status: 403 },
+  );
+}
+
 export interface PlanAndCreditSummary {
   userId: string;
   personalPlanTier: PlanTier;
@@ -43,6 +133,9 @@ export interface PlanAndCreditSummary {
   memberRole: TeamRole;
   memberMonthlyCap: number | null;
   memberUsedThisMonth: number;
+  memberRemainingCap: number | null;
+  memberAvailableCredits: number;
+  memberLimitedByPool: boolean;
 }
 
 function netLedgerDelta(d: Record<string, unknown>): number {
@@ -272,6 +365,16 @@ export async function getUserPlanAndCreditSummary(
         memberMonthlyCap = team.monthly_credit_cap;
       }
     } else if (requestedTeamId) {
+      const removedNoticeRaw = userRow.removed_team_notice;
+      if (removedNoticeRaw && typeof removedNoticeRaw === "object") {
+        const obj = removedNoticeRaw as Record<string, unknown>;
+        if (String(obj.team_id ?? "").trim() === requestedTeamId) {
+          throw new TeamAccessRemovedError(
+            requestedTeamId,
+            String(obj.team_name ?? "").trim() || "this team",
+          );
+        }
+      }
       throw new Error("Team not found or access denied");
     }
   }
@@ -309,6 +412,11 @@ export async function getUserPlanAndCreditSummary(
   const monthlyCreditsTotal = getEffectiveMonthlyCredits(planTier, extraSeats);
   const seatCap = getEffectiveSeatCap(planTier, extraSeats);
   const remainingCredits = Math.max(0, monthlyCreditsTotal - usedCreditsThisMonth);
+  const capInfo = computeMemberCapAvailability({
+    poolRemaining: remainingCredits,
+    memberMonthlyCap: team ? memberMonthlyCap : null,
+    memberUsed: team ? memberUsedThisMonth : usedCreditsThisMonth,
+  });
 
   return {
     userId,
@@ -326,6 +434,32 @@ export async function getUserPlanAndCreditSummary(
     memberRole,
     memberMonthlyCap,
     memberUsedThisMonth,
+    memberRemainingCap: capInfo.remainingCap,
+    memberAvailableCredits: capInfo.available,
+    memberLimitedByPool: capInfo.limitedByPool,
+  };
+}
+
+export interface UserWorkspaceSummaries {
+  personal: PlanAndCreditSummary;
+  team: PlanAndCreditSummary | null;
+}
+
+/**
+ * Resolves BOTH the user's Personal workspace summary (always their own plan
+ * and own remaining credits) and their Team workspace summary (the team
+ * owner's plan and shared pool, or null if the user is not in a team).
+ */
+export async function getUserWorkspaceSummaries(
+  userId: string,
+): Promise<UserWorkspaceSummaries> {
+  const [personal, maybeTeam] = await Promise.all([
+    getUserPlanAndCreditSummary(userId, null),
+    getUserPlanAndCreditSummary(userId),
+  ]);
+  return {
+    personal,
+    team: maybeTeam.team ? maybeTeam : null,
   };
 }
 

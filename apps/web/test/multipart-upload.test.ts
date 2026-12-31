@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  chooseUploadPartSizeBytes,
   makeUploadFileKey,
   PartUploadError,
   type ResumableUploadSession,
@@ -489,5 +490,175 @@ describe("Resumable Multipart Upload", () => {
       seenStatusTexts.some((t) => /Retrying part 5\/12 \(attempt 4\/4\)/i.test(t)),
       `Expected attempt 4/4 status text, saw: ${seenStatusTexts.join(" | ")}`,
     );
+  });
+
+  it("uploads a full 10 GiB (10,737,418,240-byte) file in 160x64MiB parts with bounded concurrency, per-part URL refresh past 6h expiry, and mid-upload recovery", async () => {
+    const TEN_GIB = 10 * 1024 * 1024 * 1024;
+    const partSize = chooseUploadPartSizeBytes(TEN_GIB);
+    assert.equal(partSize, 64 * 1024 * 1024);
+    const totalParts = Math.ceil(TEN_GIB / partSize);
+    assert.equal(totalParts, 160);
+
+    let activeSlices = 0;
+    let maxConcurrentSlices = 0;
+    const virtual10GbFile = {
+      size: TEN_GIB,
+      slice(start = 0, end = TEN_GIB): Blob {
+        const len = Math.max(0, Math.min(TEN_GIB, end) - Math.max(0, start));
+        activeSlices += 1;
+        if (activeSlices > maxConcurrentSlices) maxConcurrentSlices = activeSlices;
+        return { size: len, type: "video/mp4" } as unknown as Blob;
+      },
+    };
+
+    let fakeNowMs = Date.parse("2026-12-30T10:00:00.000Z");
+    const initialExpiresAtMs = fakeNowMs + 6 * 3600 * 1000;
+
+    const session: ResumableUploadSession = {
+      fileKey: `4k-master.mp4:${TEN_GIB}:1700000000`,
+      projectId: "11111111-1111-4111-8111-111111111111",
+      uploadId: "r2-upload-10gb",
+      partSize,
+      parts: Array.from({ length: totalParts }, (_, i) => ({
+        partNumber: i + 1,
+        url: `https://r2.example/part/${i + 1}?exp=${initialExpiresAtMs}`,
+      })),
+      urlExpiresAtMs: initialExpiresAtMs,
+      completedParts: {},
+      failedPartNumbers: [],
+      highestPercent: 0,
+    };
+
+    const refreshedParts = new Set<number>();
+    let inFlightUploads = 0;
+    let maxInFlightUploads = 0;
+    let totalBytesUploaded = 0;
+    let droppedPart80Once = false;
+
+    const res = await runMultipartUpload({
+      file: virtual10GbFile,
+      session,
+      maxConcurrency: 2,
+      baseRetryDelayMs: 1,
+      sleep: async () => {},
+      now: () => fakeNowMs,
+      isOnline: () => true,
+      refreshPartUrl: async (partNumber) => {
+        refreshedParts.add(partNumber);
+        const nextExp = fakeNowMs + 6 * 3600 * 1000;
+        return {
+          url: `https://r2.example/part/${partNumber}?exp=${nextExp}`,
+          expiresAt: new Date(nextExp).toISOString(),
+        };
+      },
+      uploadPart: async (url, blob, onProgress) => {
+        inFlightUploads += 1;
+        if (inFlightUploads > maxInFlightUploads) maxInFlightUploads = inFlightUploads;
+        try {
+          const match = url.match(/\/part\/(\d+)\?exp=(\d+)/);
+          assert.ok(match, `Unexpected URL: ${url}`);
+          const partNum = Number(match[1]);
+          const expMs = Number(match[2]);
+
+          // Simulate a slow multi-hour upload crossing the 6-hour initial URL expiry at part 100
+          if (partNum === 100) {
+            fakeNowMs = initialExpiresAtMs + 60_000;
+          }
+          if (fakeNowMs >= expMs) {
+            throw new PartUploadError("expired", "Upload link expired (HTTP 403)", {
+              status: 403,
+              retryable: true,
+            });
+          }
+          if (partNum === 80 && !droppedPart80Once) {
+            droppedPart80Once = true;
+            throw new PartUploadError("network", "Simulated drop on part 80", {
+              retryable: true,
+            });
+          }
+          onProgress(blob.size);
+          totalBytesUploaded += blob.size;
+          return `"etag-part-${partNum}"`;
+        } finally {
+          inFlightUploads -= 1;
+          activeSlices = Math.max(0, activeSlices - 1);
+        }
+      },
+    });
+
+    assert.equal(res.completedAll, true);
+    assert.equal(res.uploadedParts, 160);
+    assert.equal(res.failedPartNumbers.length, 0);
+    assert.equal(totalBytesUploaded, TEN_GIB);
+    assert.ok(maxInFlightUploads <= 2, `maxInFlightUploads=${maxInFlightUploads}`);
+    assert.ok(maxConcurrentSlices <= 2, `maxConcurrentSlices=${maxConcurrentSlices}`);
+    for (let p = 102; p <= 160; p++) {
+      assert.ok(refreshedParts.has(p), `Part ${p} should refresh after 6h expiry`);
+    }
+  });
+
+  it("pauses cleanly via AbortSignal, preserves completed parts, and resumes only remaining parts", async () => {
+    const { file, session } = make93MbSession();
+    const controller = new AbortController();
+    const run1Parts: number[] = [];
+
+    const run1 = await runMultipartUpload({
+      file,
+      session,
+      maxConcurrency: 2,
+      baseRetryDelayMs: 1,
+      sleep: async () => undefined,
+      signal: controller.signal,
+      refreshPartUrl: async (pn) => ({
+        url: `https://r2.example.com/bucket/key?partNumber=${pn}&v=2`,
+      }),
+      uploadPart: async (url, _blob, _onProgress, options) => {
+        const pn = Number(url.match(/partNumber=(\d+)/)![1]);
+        run1Parts.push(pn);
+        if (pn <= 3) {
+          return `"etag-${pn}"`;
+        }
+        // Pause as soon as part 4 begins
+        controller.abort();
+        if (options?.signal?.aborted) {
+          throw new PartUploadError("aborted", "Upload paused", { retryable: false });
+        }
+        return `"etag-${pn}"`;
+      },
+    });
+
+    assert.equal(run1.aborted, true);
+    assert.equal(run1.completedAll, false);
+    assert.ok(run1.uploadedParts >= 3 && run1.uploadedParts < 12);
+    assert.equal(run1.session.completedParts[1], '"etag-1"');
+    assert.equal(run1.session.completedParts[2], '"etag-2"');
+    assert.equal(run1.session.completedParts[3], '"etag-3"');
+
+    // Resume without AbortSignal: must NOT re-upload parts already in completedParts
+    const alreadyDone = new Set(Object.keys(run1.session.completedParts).map(Number));
+    const run2Parts: number[] = [];
+    const run2 = await runMultipartUpload({
+      file,
+      session: run1.session,
+      maxConcurrency: 2,
+      baseRetryDelayMs: 1,
+      sleep: async () => undefined,
+      refreshPartUrl: async (pn) => ({
+        url: `https://r2.example.com/bucket/key?partNumber=${pn}&v=3`,
+      }),
+      uploadPart: async (url) => {
+        const pn = Number(url.match(/partNumber=(\d+)/)![1]);
+        run2Parts.push(pn);
+        return `"etag-${pn}"`;
+      },
+    });
+
+    assert.equal(run2.aborted, false);
+    assert.equal(run2.completedAll, true);
+    assert.equal(run2.uploadedParts, 12);
+    for (const pn of run2Parts) {
+      assert.equal(alreadyDone.has(pn), false, `Part ${pn} should not be re-uploaded on resume`);
+    }
+    assert.equal(run2Parts.length + alreadyDone.size, 12);
   });
 });

@@ -2,14 +2,21 @@ import { NextResponse } from "next/server";
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { COLLECTIONS, db } from "@/lib/db";
 import { resolveR2MultipartUploadState } from "@/lib/upload-server";
-import { getUserPlanAndCreditSummary } from "@/lib/workspace";
+import {
+  getUserRemovedTeamNotice,
+  getUserWorkspaceSummaries,
+} from "@/lib/workspace";
 
 export async function GET(request: Request) {
   try {
     const auth = await requireAuthenticatedUser(request);
     if (auth.response) return auth.response;
 
-    const summary = await getUserPlanAndCreditSummary(auth.user.id);
+    const [workspaces, removedTeamNotice] = await Promise.all([
+      getUserWorkspaceSummaries(auth.user.id),
+      getUserRemovedTeamNotice(auth.user.id).catch(() => null),
+    ]);
+    const summary = workspaces.personal;
 
     const memberSnap = await db
       .collection(COLLECTIONS.teamMembers)
@@ -172,6 +179,9 @@ export async function GET(request: Request) {
     return NextResponse.json({
       projects,
       planSummary: summary,
+      personalPlanSummary: workspaces.personal,
+      teamPlanSummary: workspaces.team,
+      removedTeamNotice,
     });
   } catch (err) {
     console.error("[GET /api/projects]", err);

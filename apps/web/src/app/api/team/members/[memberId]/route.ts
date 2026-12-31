@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { teamMemberUpdateSchema } from "@clipstack/shared";
+import { nowIso } from "@clipstack/shared/firestore";
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { COLLECTIONS, db } from "@/lib/db";
 import { getUserPlanAndCreditSummary } from "@/lib/workspace";
@@ -97,19 +98,49 @@ export async function DELETE(
     }
 
     const { memberId } = await context.params;
-    const ref = db.collection(COLLECTIONS.teamMembers).doc(memberId);
-    const snap = await ref.get();
-    if (!snap.exists || snap.data()?.team_id !== summary.team.id) {
-      return NextResponse.json({ error: "Member not found" }, { status: 404 });
-    }
-    if (snap.data()?.user_id === summary.team.owner_user_id) {
+    const teamId = summary.team.id;
+    const teamName = summary.team.name;
+    const ownerUserId = summary.team.owner_user_id;
+
+    const removal = await db.runTransaction(async (tx) => {
+      const ref = db.collection(COLLECTIONS.teamMembers).doc(memberId);
+      const snap = await tx.get(ref);
+      if (!snap.exists || snap.data()?.team_id !== teamId) {
+        return { status: 404 as const, error: "Member not found" };
+      }
+      const targetUserId = String(snap.data()?.user_id ?? "");
+      if (targetUserId === ownerUserId) {
+        return {
+          status: 400 as const,
+          error: "The team owner cannot be removed.",
+        };
+      }
+
+      tx.delete(ref);
+      if (targetUserId) {
+        const userRef = db.collection(COLLECTIONS.users).doc(targetUserId);
+        const userSnap = await tx.get(userRef);
+        if (userSnap.exists) {
+          tx.update(userRef, {
+            removed_team_notice: {
+              team_id: teamId,
+              team_name: teamName,
+              removed_at: nowIso(),
+              dismissed_at: null,
+            },
+          });
+        }
+      }
+      return { status: 200 as const, removedUserId: targetUserId };
+    });
+
+    if (removal.status !== 200) {
       return NextResponse.json(
-        { error: "The team owner cannot be removed." },
-        { status: 400 },
+        { error: removal.error },
+        { status: removal.status },
       );
     }
 
-    await ref.delete();
     return NextResponse.json({ removedId: memberId });
   } catch (err) {
     console.error("[DELETE /api/team/members/[memberId]]", err);

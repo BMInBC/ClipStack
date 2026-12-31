@@ -5,11 +5,12 @@ import { useRouter } from "next/navigation";
 import { Icon } from "@iconify/react";
 import {
   EXTRA_SEAT_CONFIG,
+  formatMemberCapSummary,
   PLAN_CONFIG,
   type PlanTier,
 } from "@clipstack/shared";
 import { StudioNav } from "@/components/StudioNav";
-import { useAuth } from "@/components/AuthProvider";
+import { useAuth, type RemovedTeamNoticeClient } from "@/components/AuthProvider";
 import { formatTeamInviteMessage } from "@/lib/team-invites";
 
 interface TeamMemberRow {
@@ -19,6 +20,9 @@ interface TeamMemberRow {
   role: "owner" | "editor" | "viewer";
   monthly_credit_cap: number | null;
   used_credits_this_month: number;
+  remaining_cap?: number | null;
+  available_credits?: number;
+  limited_by_pool?: boolean;
 }
 
 interface TeamInviteRow {
@@ -47,6 +51,10 @@ interface TeamApiResponse {
     usedCreditsThisMonth: number;
     remainingCredits: number;
     periodKey: string;
+    memberMonthlyCap?: number | null;
+    memberUsedThisMonth?: number;
+    memberAvailableCredits?: number;
+    memberLimitedByPool?: boolean;
     team: {
       id: string;
       name: string;
@@ -58,11 +66,20 @@ interface TeamApiResponse {
   members: TeamMemberRow[];
   invites: TeamInviteRow[];
   incomingInvites: IncomingInviteRow[];
+  usageBreakdown?: {
+    periodKey: string;
+    ownerPersonalUsedThisMonth: number;
+    teamUsedThisMonth: number;
+    poolUsedThisMonth: number;
+    poolTotal: number;
+    poolRemaining: number;
+  } | null;
+  removedTeamNotice?: RemovedTeamNoticeClient | null;
 }
 
 export default function TeamPage() {
   const router = useRouter();
-  const { refreshSession } = useAuth();
+  const { refreshSession, profile, reportRemovedTeamNotice } = useAuth();
   const [data, setData] = useState<TeamApiResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -96,12 +113,15 @@ export default function TeamPage() {
       }
       const payload = (await res.json()) as TeamApiResponse;
       setData(payload);
+      if (payload.removedTeamNotice) {
+        reportRemovedTeamNotice(payload.removedTeamNotice);
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to load team");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [reportRemovedTeamNotice]);
 
   useEffect(() => {
     void loadTeam();
@@ -493,8 +513,53 @@ export default function TeamPage() {
                       </div>
                     </div>
 
+                    {data?.usageBreakdown && (
+                      <div className="mt-4 grid gap-2.5 rounded-2xl border border-black/10 bg-[#ececea]/60 p-3.5 sm:grid-cols-3">
+                        <div>
+                          <p className="font-mono-tech text-[10px] uppercase tracking-wider text-[#6f6f6d]">
+                            Owner personal
+                          </p>
+                          <p className="mt-0.5 text-sm font-semibold text-[#111111]">
+                            {data.usageBreakdown.ownerPersonalUsedThisMonth} credits
+                          </p>
+                        </div>
+                        <div>
+                          <p className="font-mono-tech text-[10px] uppercase tracking-wider text-[#6f6f6d]">
+                            Team projects
+                          </p>
+                          <p className="mt-0.5 text-sm font-semibold text-[#111111]">
+                            {data.usageBreakdown.teamUsedThisMonth} credits
+                          </p>
+                        </div>
+                        <div>
+                          <p className="font-mono-tech text-[10px] uppercase tracking-wider text-[#6f6f6d]">
+                            Shared pool total
+                          </p>
+                          <p className="mt-0.5 text-sm font-semibold text-[#111111]">
+                            {data.usageBreakdown.poolUsedThisMonth} /{" "}
+                            {data.usageBreakdown.poolTotal} credits
+                          </p>
+                        </div>
+                      </div>
+                    )}
+
                     <div className="mt-4 space-y-3">
-                      {data?.members.map((m) => (
+                      {data?.members.map((m) => {
+                        const isSelf = Boolean(profile?.id && m.user_id === profile.id);
+                        const hasCap = m.monthly_credit_cap !== null;
+                        const capAvailable =
+                          typeof m.available_credits === "number"
+                            ? m.available_credits
+                            : Math.max(
+                                0,
+                                Math.min(
+                                  hasCap
+                                    ? Math.max(0, m.monthly_credit_cap! - m.used_credits_this_month)
+                                    : summary?.remainingCredits ?? 0,
+                                  summary?.remainingCredits ?? 0,
+                                ),
+                              );
+                        return (
                         <div
                           key={m.id}
                           className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-black/10 bg-[#ececea]/45 p-3.5"
@@ -504,10 +569,37 @@ export default function TeamPage() {
                               {m.email}
                             </p>
                             <p className="text-xs text-[#6f6f6d]">
-                              Used this month: {m.used_credits_this_month} credits
-                              {m.monthly_credit_cap !== null
-                                ? ` / cap ${m.monthly_credit_cap}`
-                                : " (no per-member cap)"}
+                              {m.role === "owner" ? (
+                                <>
+                                  Team usage: {m.used_credits_this_month} credits
+                                  {data.usageBreakdown
+                                    ? ` · Personal usage: ${data.usageBreakdown.ownerPersonalUsedThisMonth} credits`
+                                    : ""}
+                                </>
+                              ) : hasCap ? (
+                                isSelf ? (
+                                  <>
+                                    {formatMemberCapSummary({
+                                      limit: m.monthly_credit_cap!,
+                                      used: m.used_credits_this_month,
+                                      available: capAvailable,
+                                    })}
+                                    {m.limited_by_pool ? " (limited by shared pool)" : ""}
+                                  </>
+                                ) : (
+                                  <>
+                                    Limit: {m.monthly_credit_cap} · Used:{" "}
+                                    {m.used_credits_this_month} · Can use: {capAvailable}
+                                    {m.used_credits_this_month > m.monthly_credit_cap!
+                                      ? " (over cap — new analysis blocked)"
+                                      : ""}
+                                  </>
+                                )
+                              ) : (
+                                <>
+                                  Used this month: {m.used_credits_this_month} credits (no per-member cap)
+                                </>
+                              )}
                             </p>
                           </div>
 
@@ -527,17 +619,23 @@ export default function TeamPage() {
                                   <option value="viewer">Viewer</option>
                                 </select>
                                 <input
+                                  key={`${m.id}:${m.monthly_credit_cap ?? "none"}`}
                                   type="number"
                                   min={0}
                                   placeholder="Cap"
                                   defaultValue={m.monthly_credit_cap ?? ""}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") {
+                                      (e.target as HTMLInputElement).blur();
+                                    }
+                                  }}
                                   onBlur={(e) => {
                                     const val = e.target.value.trim();
                                     const nextCap =
                                       val === "" ? null : Number.parseInt(val, 10);
                                     if (
                                       nextCap !== m.monthly_credit_cap &&
-                                      (nextCap === null || Number.isFinite(nextCap))
+                                      (nextCap === null || (Number.isFinite(nextCap) && nextCap >= 0))
                                     ) {
                                       void handleUpdateMember(m.id, {
                                         monthly_credit_cap: nextCap,
@@ -562,7 +660,8 @@ export default function TeamPage() {
                             )}
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
 

@@ -137,6 +137,7 @@ export const uploadInitSchema = z.object({
   mimeType: z.enum(ALLOWED_VIDEO_MIME_TYPES),
   sizeBytes: z.number().int().positive().max(10 * 1024 * 1024 * 1024), // 10 GiB max
   lastModified: z.number().int().nonnegative().optional(),
+  durationSec: z.number().positive().max(24 * 3600).optional(),
   title: z.string().trim().min(1).max(160).optional(),
   lens: projectLensSchema.default("auto"),
   customPrompt: z.string().trim().max(1000).optional().nullable(),

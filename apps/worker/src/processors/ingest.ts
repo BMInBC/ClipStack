@@ -40,7 +40,7 @@ const AUDIO_EXTRACT_TIMEOUT_MS = Number.parseInt(
   10,
 );
 const PROBE_TIMEOUT_MS = Number.parseInt(
-  process.env.FFPROBE_TIMEOUT_MS || "30000",
+  process.env.FFPROBE_TIMEOUT_MS || "60000",
   10,
 );
 

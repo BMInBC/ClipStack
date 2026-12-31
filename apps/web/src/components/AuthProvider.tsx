@@ -41,6 +41,12 @@ export interface ClipStackUserProfile {
   suspension_reason?: string | null;
 }
 
+export interface RemovedTeamNoticeClient {
+  teamId: string;
+  teamName: string;
+  removedAt: string;
+}
+
 export interface ClientPlanSummary {
   planTier: PlanTier;
   monthlyCreditsTotal: number;
@@ -48,12 +54,31 @@ export interface ClientPlanSummary {
   remainingCredits: number;
   seatCap: number;
   team: { id: string; name: string; role: string } | null;
+  memberMonthlyCap?: number | null;
+  memberUsedThisMonth?: number;
+  memberRemainingCap?: number | null;
+  memberAvailableCredits?: number;
+  memberLimitedByPool?: boolean;
+  planConfig?: {
+    maxImportFileSizeBytes?: number;
+    maxExportResolution?: string;
+    label?: string;
+  };
 }
 
 interface AuthContextValue {
   firebaseUser: User | null;
   profile: ClipStackUserProfile | null;
+  /** Active workspace's plan & credits summary (follows activeWorkspaceId). */
   planSummary: ClientPlanSummary | null;
+  personalPlanSummary: ClientPlanSummary | null;
+  teamPlanSummary: ClientPlanSummary | null;
+  removedTeamNotice: RemovedTeamNoticeClient | null;
+  reportRemovedTeamNotice: (notice: RemovedTeamNoticeClient) => void;
+  dismissRemovedTeamNotice: () => Promise<void>;
+  /** "" = Personal Workspace, or team.id = Team Workspace */
+  activeWorkspaceId: string;
+  setActiveWorkspaceId: (workspaceId: string) => void;
   refreshSession: () => Promise<boolean>;
   loading: boolean;
   authError: string | null;
@@ -68,7 +93,30 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 const GOOGLE_REDIRECT_FLAG = "clipstack_google_redirect_pending";
+const ACTIVE_WORKSPACE_STORAGE_KEY = "clipstack.activeWorkspaceId.v1";
 const PROTECTED_PREFIXES = ["/dashboard", "/settings", "/projects", "/team", "/billing", "/admin"];
+
+function readStoredWorkspaceId(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    return window.localStorage.getItem(ACTIVE_WORKSPACE_STORAGE_KEY)?.trim() ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function writeStoredWorkspaceId(id: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (id) {
+      window.localStorage.setItem(ACTIVE_WORKSPACE_STORAGE_KEY, id);
+    } else {
+      window.localStorage.removeItem(ACTIVE_WORKSPACE_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function extractAuthErrorCode(err: unknown): string | undefined {
   const direct = (err as { code?: unknown })?.code;
@@ -137,13 +185,18 @@ function getCurrentReturnPath(fallbackPathname: string): string {
   return fallbackPathname;
 }
 
+interface SyncedSessionPayload {
+  user: ClipStackUserProfile | null;
+  planSummary: ClientPlanSummary | null;
+  personalPlanSummary: ClientPlanSummary | null;
+  teamPlanSummary: ClientPlanSummary | null;
+  removedTeamNotice: RemovedTeamNoticeClient | null;
+}
+
 async function syncServerSession(
   user: User,
   forceRefresh = false,
-): Promise<{
-  user: ClipStackUserProfile | null;
-  planSummary: ClientPlanSummary | null;
-}> {
+): Promise<SyncedSessionPayload> {
   const idToken = await user.getIdToken(forceRefresh);
   const res = await fetch("/api/auth/session", {
     method: "POST",
@@ -160,10 +213,18 @@ async function syncServerSession(
   const data = (await res.json()) as {
     user: ClipStackUserProfile | null;
     planSummary?: ClientPlanSummary | null;
+    personalPlanSummary?: ClientPlanSummary | null;
+    teamPlanSummary?: ClientPlanSummary | null;
+    removedTeamNotice?: RemovedTeamNoticeClient | null;
   };
+  const personal = data.personalPlanSummary ?? data.planSummary ?? null;
+  const team = data.teamPlanSummary ?? null;
   return {
     user: data.user ?? null,
-    planSummary: data.planSummary ?? null,
+    planSummary: personal,
+    personalPlanSummary: personal,
+    teamPlanSummary: team,
+    removedTeamNotice: data.removedTeamNotice ?? null,
   };
 }
 
@@ -175,16 +236,110 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<ClipStackUserProfile | null>(null);
-  const [planSummary, setPlanSummary] = useState<ClientPlanSummary | null>(null);
+  const [personalPlanSummary, setPersonalPlanSummary] =
+    useState<ClientPlanSummary | null>(null);
+  const [teamPlanSummary, setTeamPlanSummary] =
+    useState<ClientPlanSummary | null>(null);
+  const [removedTeamNotice, setRemovedTeamNotice] =
+    useState<RemovedTeamNoticeClient | null>(null);
+  const [dismissingRemovedNotice, setDismissingRemovedNotice] = useState(false);
+  const dismissedNoticeKeysRef = useRef<Set<string>>(new Set());
+  const [activeWorkspaceIdState, setActiveWorkspaceIdState] = useState<string>(
+    () => readStoredWorkspaceId(),
+  );
   const [loading, setLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
-  const inFlightSyncRef = useRef<
-    Promise<{
-      user: ClipStackUserProfile | null;
-      planSummary: ClientPlanSummary | null;
-    }> | null
-  >(null);
+  const inFlightSyncRef = useRef<Promise<SyncedSessionPayload> | null>(null);
   const lastSyncSuccessAtRef = useRef<number>(0);
+
+  const reportRemovedTeamNotice = useCallback(
+    (notice: RemovedTeamNoticeClient) => {
+      const key = `${notice.teamId}:${notice.removedAt}`;
+      if (dismissedNoticeKeysRef.current.has(key)) return;
+      setRemovedTeamNotice(notice);
+      setTeamPlanSummary(null);
+      setActiveWorkspaceIdState("");
+      writeStoredWorkspaceId("");
+    },
+    [],
+  );
+
+  const dismissRemovedTeamNotice = useCallback(async () => {
+    if (!removedTeamNotice || dismissingRemovedNotice) return;
+    setDismissingRemovedNotice(true);
+    const key = `${removedTeamNotice.teamId}:${removedTeamNotice.removedAt}`;
+    dismissedNoticeKeysRef.current.add(key);
+    try {
+      await fetch("/api/team/removed-notice/dismiss", {
+        method: "POST",
+      }).catch(() => {});
+    } finally {
+      setRemovedTeamNotice(null);
+      setActiveWorkspaceIdState("");
+      writeStoredWorkspaceId("");
+      setDismissingRemovedNotice(false);
+      if (pathnameRef.current.startsWith("/projects/")) {
+        router.replace("/dashboard");
+      }
+    }
+  }, [removedTeamNotice, dismissingRemovedNotice, router]);
+
+  const applySyncedSummaries = useCallback(
+    (payload: {
+      personalPlanSummary?: ClientPlanSummary | null;
+      teamPlanSummary?: ClientPlanSummary | null;
+      planSummary?: ClientPlanSummary | null;
+      removedTeamNotice?: RemovedTeamNoticeClient | null;
+    }) => {
+      const nextPersonal =
+        payload.personalPlanSummary ?? payload.planSummary ?? null;
+      const nextTeam = payload.teamPlanSummary ?? null;
+      setPersonalPlanSummary(nextPersonal);
+      setTeamPlanSummary(nextTeam);
+      if (payload.removedTeamNotice) {
+        const key = `${payload.removedTeamNotice.teamId}:${payload.removedTeamNotice.removedAt}`;
+        if (!dismissedNoticeKeysRef.current.has(key)) {
+          setRemovedTeamNotice(payload.removedTeamNotice);
+        }
+      }
+      // If stored workspace points to a team the user is no longer in, fall back to Personal
+      setActiveWorkspaceIdState((curr) => {
+        if (curr && (!nextTeam?.team || nextTeam.team.id !== curr)) {
+          writeStoredWorkspaceId("");
+          return "";
+        }
+        return curr;
+      });
+    },
+    [],
+  );
+
+  const setActiveWorkspaceId = useCallback(
+    (nextId: string) => {
+      const clean = nextId.trim();
+      const validId =
+        clean && teamPlanSummary?.team && teamPlanSummary.team.id === clean
+          ? clean
+          : "";
+      setActiveWorkspaceIdState(validId);
+      writeStoredWorkspaceId(validId);
+    },
+    [teamPlanSummary],
+  );
+
+  const activeWorkspaceId =
+    activeWorkspaceIdState &&
+    teamPlanSummary?.team &&
+    teamPlanSummary.team.id === activeWorkspaceIdState
+      ? activeWorkspaceIdState
+      : "";
+
+  const planSummary = useMemo<ClientPlanSummary | null>(() => {
+    if (activeWorkspaceId && teamPlanSummary) {
+      return teamPlanSummary;
+    }
+    return personalPlanSummary;
+  }, [activeWorkspaceId, personalPlanSummary, teamPlanSummary]);
 
   const performServerSync = useCallback(
     async (user: User, forceRefresh = false) => {
@@ -217,7 +372,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       lastSyncSuccessAtRef.current = 0;
       setFirebaseUser(null);
       setProfile(null);
-      setPlanSummary(null);
+      setPersonalPlanSummary(null);
+      setTeamPlanSummary(null);
       const currentPath = pathnameRef.current;
       if (redirectToLogin && !currentPath.startsWith("/login")) {
         const nextPath = explicitNext || getCurrentReturnPath(currentPath);
@@ -241,7 +397,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const synced = await performServerSync(current, true);
         if (synced.user) {
           setProfile(synced.user);
-          setPlanSummary(synced.planSummary);
+          applySyncedSummaries(synced);
           return true;
         }
         await clearInvalidSessionAndRedirect(isProtectedPath(pathnameRef.current));
@@ -263,10 +419,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const data = (await res.json()) as {
           user?: ClipStackUserProfile | null;
           planSummary?: ClientPlanSummary | null;
+          personalPlanSummary?: ClientPlanSummary | null;
+          teamPlanSummary?: ClientPlanSummary | null;
         };
         if (data.user) {
           setProfile(data.user);
-          if (data.planSummary) setPlanSummary(data.planSummary);
+          applySyncedSummaries(data);
           return true;
         }
       }
@@ -314,7 +472,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             if (!active) return;
             setFirebaseUser(result.user);
             setProfile(synced.user);
-            setPlanSummary(synced.planSummary);
+            applySyncedSummaries(synced);
           } catch (err) {
             console.error("[AuthProvider] redirect session sync failed:", err);
             if (active) setAuthError(formatRedirectAuthError(err));
@@ -353,10 +511,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (user) {
         setFirebaseUser(user);
         try {
-          let synced: {
-            user: ClipStackUserProfile | null;
-            planSummary: ClientPlanSummary | null;
-          };
+          let synced: SyncedSessionPayload;
           try {
             synced = await performServerSync(user, false);
           } catch (firstErr) {
@@ -369,7 +524,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           }
           if (active) {
             setProfile(synced.user);
-            setPlanSummary(synced.planSummary);
+            applySyncedSummaries(synced);
           }
         } catch (err) {
           console.warn(
@@ -386,7 +541,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         lastSyncSuccessAtRef.current = 0;
         setFirebaseUser(null);
         setProfile(null);
-        setPlanSummary(null);
+        setPersonalPlanSummary(null);
+        setTeamPlanSummary(null);
         await fetch("/api/auth/session", { method: "DELETE" }).catch(() => {});
         if (active) setLoading(false);
       }
@@ -404,7 +560,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         .then((synced) => {
           if (!active) return;
           if (synced.user) setProfile(synced.user);
-          if (synced.planSummary) setPlanSummary(synced.planSummary);
+          applySyncedSummaries(synced);
         })
         .catch((err) => {
           if (active && isInvalidSessionError(err)) {
@@ -430,6 +586,52 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [clearInvalidSessionAndRedirect, performServerSync]);
 
   const protectedRoute = isProtectedPath(pathname);
+
+  // Detect mid-session team removal on any same-origin /api/* 403 TEAM_ACCESS_REMOVED response
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const origFetch = window.fetch.bind(window);
+    const wrappedFetch: typeof window.fetch = async (input, init) => {
+      const res = await origFetch(input, init);
+      try {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.pathname
+              : input.url;
+        const isSameOriginApi =
+          url.startsWith("/api/") ||
+          url.startsWith(`${window.location.origin}/api/`);
+        if (
+          isSameOriginApi &&
+          res.status === 403 &&
+          !url.includes("/api/team/removed-notice/dismiss")
+        ) {
+          const cloned = res.clone();
+          const data = (await cloned.json().catch(() => null)) as {
+            code?: string;
+            teamId?: string;
+            teamName?: string;
+          } | null;
+          if (data?.code === "TEAM_ACCESS_REMOVED" && data.teamId) {
+            reportRemovedTeamNotice({
+              teamId: data.teamId,
+              teamName: data.teamName || "this team",
+              removedAt: "",
+            });
+          }
+        }
+      } catch {
+        // ignore clone/parse errors
+      }
+      return res;
+    };
+    window.fetch = wrappedFetch;
+    return () => {
+      window.fetch = origFetch;
+    };
+  }, [reportRemovedTeamNotice]);
 
   useEffect(() => {
     if (!loading && protectedRoute && !firebaseUser) {
@@ -482,7 +684,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const synced = await performServerSync(user);
     setFirebaseUser(user);
     setProfile(synced.user);
-    setPlanSummary(synced.planSummary);
+    applySyncedSummaries(synced);
     return true;
   }, [performServerSync, signInWithGoogleRedirect]);
 
@@ -492,7 +694,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const synced = await performServerSync(cred.user);
     setFirebaseUser(cred.user);
     setProfile(synced.user);
-    setPlanSummary(synced.planSummary);
+    applySyncedSummaries(synced);
   }, [performServerSync]);
 
   const signUpWithEmail = useCallback(async (email: string, password: string) => {
@@ -501,7 +703,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const synced = await performServerSync(cred.user);
     setFirebaseUser(cred.user);
     setProfile(synced.user);
-    setPlanSummary(synced.planSummary);
+    applySyncedSummaries(synced);
   }, [performServerSync]);
 
   const signOut = useCallback(
@@ -511,7 +713,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       await fetch("/api/auth/session", { method: "DELETE" }).catch(() => {});
       setFirebaseUser(null);
       setProfile(null);
-      setPlanSummary(null);
+      setPersonalPlanSummary(null);
+      setTeamPlanSummary(null);
       const next = opts?.redirectNext;
       if (next && next.startsWith("/") && !next.startsWith("//")) {
         router.replace(`/login?next=${encodeURIComponent(next)}`);
@@ -527,6 +730,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       firebaseUser,
       profile,
       planSummary,
+      personalPlanSummary,
+      teamPlanSummary,
+      removedTeamNotice,
+      reportRemovedTeamNotice,
+      dismissRemovedTeamNotice,
+      activeWorkspaceId,
+      setActiveWorkspaceId,
       refreshSession,
       loading,
       authError,
@@ -541,6 +751,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       firebaseUser,
       profile,
       planSummary,
+      personalPlanSummary,
+      teamPlanSummary,
+      removedTeamNotice,
+      reportRemovedTeamNotice,
+      dismissRemovedTeamNotice,
+      activeWorkspaceId,
+      setActiveWorkspaceId,
       refreshSession,
       loading,
       authError,
@@ -569,6 +786,40 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         </div>
       ) : (
         children
+      )}
+      {removedTeamNotice && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="removed-team-notice-title"
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-black/55 px-4 backdrop-blur-sm"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-black/10 bg-white p-6 text-[#111111] shadow-2xl dark:border-white/15 dark:bg-[#191918] dark:text-[#f5f5f3]">
+            <h2
+              id="removed-team-notice-title"
+              className="text-lg font-semibold tracking-[-0.02em]"
+            >
+              Workspace access updated
+            </h2>
+            <p className="mt-2.5 text-sm leading-relaxed text-[#555553] dark:text-white/75">
+              You no longer have access to{" "}
+              <span className="font-semibold text-[#111111] dark:text-white">
+                {removedTeamNotice.teamName}
+              </span>
+              . Your personal workspace and projects are unaffected.
+            </p>
+            <div className="mt-5 flex justify-end">
+              <button
+                type="button"
+                disabled={dismissingRemovedNotice}
+                onClick={() => void dismissRemovedTeamNotice()}
+                className="rounded-full bg-[#111111] px-5 py-2 text-xs font-semibold text-white transition hover:bg-[#2a2a28] disabled:opacity-50 dark:bg-white dark:text-[#111111] dark:hover:bg-white/90"
+              >
+                {dismissingRemovedNotice ? "Switching..." : "Switch to Personal"}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </AuthContext.Provider>
   );

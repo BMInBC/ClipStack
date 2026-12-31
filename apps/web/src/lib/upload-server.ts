@@ -3,6 +3,9 @@ import {
   listMultipartUploadParts,
   type UploadedMultipartPart,
 } from "@clipstack/shared/storage";
+import { chooseUploadPartSizeBytes } from "./multipart-upload";
+
+export { chooseUploadPartSizeBytes };
 
 export function inferUploadPartSizeBytes(params: {
   storedPartSize?: unknown;
@@ -31,8 +34,7 @@ export function inferUploadPartSizeBytes(params: {
     (p) => p.size >= 5 * 1024 * 1024 && p.size % (1024 * 1024) === 0,
   );
   if (fullPart) return fullPart.size;
-  if (params.totalSizeBytes <= 500 * 1024 * 1024) return 8 * 1024 * 1024;
-  return 16 * 1024 * 1024;
+  return chooseUploadPartSizeBytes(params.totalSizeBytes);
 }
 
 export interface R2MultipartUploadState {

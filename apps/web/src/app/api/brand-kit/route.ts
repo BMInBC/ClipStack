@@ -19,9 +19,13 @@ export async function GET(request: Request) {
     const url = new URL(request.url);
     const scopeParam = url.searchParams.get("scope");
     const teamIdParam = url.searchParams.get("teamId");
+    const requestedTeam =
+      scopeParam === "team" || Boolean(teamIdParam)
+        ? teamIdParam || undefined
+        : null;
     const summary = await getUserPlanAndCreditSummary(
       auth.user.id,
-      scopeParam === "personal" ? null : teamIdParam || undefined,
+      requestedTeam,
     );
 
     const isTeamScope = Boolean(summary.team) && scopeParam !== "personal";
@@ -78,9 +82,13 @@ export async function PATCH(request: Request) {
     const url = new URL(request.url);
     const scopeParam = url.searchParams.get("scope");
     const teamIdParam = url.searchParams.get("teamId");
+    const requestedTeam =
+      scopeParam === "team" || Boolean(teamIdParam)
+        ? teamIdParam || undefined
+        : null;
     const summary = await getUserPlanAndCreditSummary(
       auth.user.id,
-      scopeParam === "personal" ? null : teamIdParam || undefined,
+      requestedTeam,
     );
 
     if (!hasPlanFeature(summary.planTier, "brand_kits")) {
