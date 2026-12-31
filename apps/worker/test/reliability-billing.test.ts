@@ -600,7 +600,7 @@ describe("Clipping Reliability & Billing Fixes", () => {
   it("keeps far-apart single-mode selections as separate clips (never joins first start to last end)", async () => {
     const sentences = Array.from(
       { length: 40 },
-      (_, i) => `Idea ${i + 1} delivers a distinct self-contained lesson for short-form video audiences.`,
+      (_, i) => `Section ${i + 1} explores topic ${i * 7 + 3} using a unique framework and case study ${i + 100}.`,
     );
     const words = makeWords(sentences, 0, 0.4, 0.4);
     const dur = words[words.length - 1]!.e;

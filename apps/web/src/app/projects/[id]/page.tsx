@@ -18,6 +18,7 @@ import {
   type ClipStatus,
   type ClipTitleStyle,
   computeClipExportSignature,
+  computeFittedCaptionFontSize,
   computeRestorePauseBounds,
   computeSentenceExpansionBounds,
   type CropKeyframe,
@@ -31,6 +32,7 @@ import {
   findShotAtClipTime,
   cleanClipSilencesAndFillers,
   findTranscriptMatches,
+  formatCaptionWordText,
   formatUploadMb,
   formatUserFriendlyError,
   getCreditsConfig,
@@ -78,6 +80,12 @@ import {
   type ClipsViewMode,
 } from "@/components/ClipShowcaseViews";
 import { StudioNav } from "@/components/StudioNav";
+import {
+  CaptionStylePicker,
+  type CaptionStyleUsageStat,
+} from "@/components/CaptionStylePicker";
+import { ClipDownloadFeedbackCard } from "@/components/ClipDownloadFeedbackCard";
+import { FeedbackModal } from "@/components/FeedbackModal";
 import { SplitScreenPreviewCanvas } from "@/components/SplitScreenPreviewCanvas";
 import {
   beginActiveUpload,
@@ -574,6 +582,20 @@ export default function ProjectStudioPage() {
     null,
   );
   const [deletingClipId, setDeletingClipId] = useState<string | null>(null);
+  const [confirmCancelExportClipId, setConfirmCancelExportClipId] = useState<
+    string | null
+  >(null);
+  const [cancellingExportClipId, setCancellingExportClipId] = useState<
+    string | null
+  >(null);
+  const [cancelledExportNotice, setCancelledExportNotice] = useState<
+    Record<string, string>
+  >({});
+  const [downloadFeedbackClip, setDownloadFeedbackClip] = useState<{
+    id: string;
+    title: string;
+  } | null>(null);
+  const [milestoneReviewOpen, setMilestoneReviewOpen] = useState(false);
   const [renderProgress, setRenderProgress] = useState<Record<string, number>>(
     {},
   );
@@ -583,6 +605,41 @@ export default function ProjectStudioPage() {
   const [renderStuckClock, setRenderStuckClock] = useState(() => Date.now());
   const [savingClipId, setSavingClipId] = useState<string | null>(null);
   const [openClipMenuId, setOpenClipMenuId] = useState<string | null>(null);
+  const [openStylePickerClipId, setOpenStylePickerClipId] = useState<string | null>(
+    null,
+  );
+  const [captionStyleStats, setCaptionStyleStats] = useState<{
+    mostUsedByUser: CaptionStyleUsageStat[];
+    popularOnClipStack: CaptionStyleUsageStat[];
+  }>({ mostUsedByUser: [], popularOnClipStack: [] });
+
+  useEffect(() => {
+    let active = true;
+    fetch("/api/caption-styles/stats", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then(
+        (
+          data: {
+            mostUsedByUser?: CaptionStyleUsageStat[];
+            popularOnClipStack?: CaptionStyleUsageStat[];
+          } | null,
+        ) => {
+          if (!active || !data) return;
+          setCaptionStyleStats({
+            mostUsedByUser: Array.isArray(data.mostUsedByUser)
+              ? data.mostUsedByUser
+              : [],
+            popularOnClipStack: Array.isArray(data.popularOnClipStack)
+              ? data.popularOnClipStack
+              : [],
+          });
+        },
+      )
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
   const [splitScreenPlanStatus, setSplitScreenPlanStatus] = useState<
     Record<string, "computing" | "ready" | "failed">
   >({});
@@ -607,7 +664,43 @@ export default function ProjectStudioPage() {
   } | null>(null);
   const lastSyncedClipIdRef = useRef<string | null>(null);
 
-  const { refreshSession, signOut } = useAuth();
+  const { profile, refreshSession, signOut } = useAuth();
+
+  const handleClipDownloaded = useCallback(
+    (clip: { id: string; title: string }) => {
+      // Never block the download: record download count and show non-blocking feedback prompt.
+      const userKey = profile?.id || "anon";
+      const countKey = `clipstack.downloadCount.v1:${userKey}`;
+      const askedKey = `clipstack.milestoneReviewAsked.v1:${userKey}`;
+      let nextCount = 1;
+      let alreadyAsked = false;
+      try {
+        const prev = Number.parseInt(
+          window.localStorage.getItem(countKey) || "0",
+          10,
+        );
+        nextCount = Number.isFinite(prev) && prev >= 0 ? prev + 1 : 1;
+        window.localStorage.setItem(countKey, String(nextCount));
+        alreadyAsked = window.localStorage.getItem(askedKey) === "1";
+      } catch {
+        // ignore storage errors
+      }
+
+      if (nextCount >= 3 && !alreadyAsked) {
+        try {
+          window.localStorage.setItem(askedKey, "1");
+        } catch {
+          // ignore storage errors
+        }
+        setDownloadFeedbackClip(null);
+        setMilestoneReviewOpen(true);
+        return;
+      }
+
+      setDownloadFeedbackClip({ id: clip.id, title: clip.title });
+    },
+    [profile?.id],
+  );
 
   const applyProjectStatusSnapshot = useCallback(
     (incoming: {
@@ -2985,6 +3078,81 @@ export default function ProjectStudioPage() {
     seekProxyToSegment(newSegIdx, startSec, false);
   };
 
+  const handleCancelExport = async (clipId: string) => {
+    if (cancellingExportClipId === clipId) return;
+    setCancellingExportClipId(clipId);
+    setClipActionError((prev) => {
+      const next = { ...prev };
+      delete next[clipId];
+      return next;
+    });
+    try {
+      const res = await fetch(`/api/clips/${clipId}/render/cancel`, {
+        method: "POST",
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        status?: "cancelled" | "already_completed" | "not_running";
+        clipStatus?: ClipStatus;
+        message?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || "Could not cancel export");
+      }
+      setConfirmCancelExportClipId(null);
+      setRenderProgress((prev) => {
+        const next = { ...prev };
+        delete next[clipId];
+        return next;
+      });
+      setRenderQueuedSince((prev) => {
+        const next = { ...prev };
+        delete next[clipId];
+        return next;
+      });
+
+      if (data.status === "already_completed") {
+        setCancelledExportNotice((prev) => ({
+          ...prev,
+          [clipId]: "Export finished just before cancellation.",
+        }));
+        await loadProject();
+        return;
+      }
+
+      if (data.clipStatus) {
+        setClips((prev) =>
+          prev.map((c) =>
+            c.id === clipId
+              ? { ...c, status: data.clipStatus!, error_message: null }
+              : c,
+          ),
+        );
+      }
+      setCancelledExportNotice((prev) => ({
+        ...prev,
+        [clipId]: "Export cancelled",
+      }));
+      setTimeout(() => {
+        setCancelledExportNotice((prev) => {
+          if (prev[clipId] !== "Export cancelled") return prev;
+          const next = { ...prev };
+          delete next[clipId];
+          return next;
+        });
+      }, 5000);
+      await loadProject();
+    } catch (err) {
+      setClipActionError((prev) => ({
+        ...prev,
+        [clipId]:
+          err instanceof Error ? err.message : "Could not cancel export",
+      }));
+    } finally {
+      setCancellingExportClipId(null);
+    }
+  };
+
   const handleDeleteClip = async (clipId: string) => {
     setDeletingClipId(clipId);
     try {
@@ -3995,16 +4163,39 @@ export default function ProjectStudioPage() {
     });
     if (segWords.length === 0) return [];
 
+    const activeStyleIdForLines =
+      activeClip?.edit_data?.captions?.style_id ??
+      activeClip?.caption_preset ??
+      "karaoke_lime";
+    const matchedCustomForLines = brandKit.customStyles?.find(
+      (s) => s.id === activeStyleIdForLines,
+    );
+    const matchedPresetForLines =
+      !matchedCustomForLines && activeStyleIdForLines in CAPTION_PRESETS
+        ? CAPTION_PRESETS[activeStyleIdForLines as CaptionPresetId]
+        : null;
     const wordsPerLine = Math.max(
       1,
-      Math.min(10, brandKit.wordsPerLine || 4),
+      Math.min(
+        10,
+        matchedPresetForLines?.wordsPerLineOverride ||
+          brandKit.wordsPerLine ||
+          4,
+      ),
     );
     const lines: WordToken[][] = [];
     for (let i = 0; i < segWords.length; i += wordsPerLine) {
       lines.push(segWords.slice(i, i + wordsPerLine));
     }
     return lines;
-  }, [activeClip, activeSegments, activeCutIndex, words, brandKit.wordsPerLine]);
+  }, [
+    activeClip,
+    activeSegments,
+    activeCutIndex,
+    words,
+    brandKit.wordsPerLine,
+    brandKit.customStyles,
+  ]);
 
   const activeCaptionLine = useMemo(() => {
     if (activeSegmentCaptionLines.length === 0) return [];
@@ -4052,16 +4243,19 @@ export default function ProjectStudioPage() {
       return {
         id: custom.id,
         label: custom.label,
+        fontName: custom.fontName,
+        fontSizeScale: 1,
         primaryHex: custom.primaryHex,
         secondaryHex: custom.secondaryHex,
         outlineHex: custom.outlineHex,
         borderStyle: custom.borderStyle,
+        isCustom: true,
       };
     }
     const key = (
       activeStyleId in CAPTION_PRESETS ? activeStyleId : "karaoke_lime"
     ) as CaptionPresetId;
-    return CAPTION_PRESETS[key];
+    return { ...CAPTION_PRESETS[key], isCustom: false };
   }, [activeStyleId, brandKit.customStyles]);
 
   const previewSpanSec = useMemo(() => {
@@ -4186,16 +4380,60 @@ export default function ProjectStudioPage() {
   const renderCaptionPreview = (placement?: SplitScreenCaptionPlacement) => {
     if (activeCaptionLine.length === 0) return null;
     const captionTime = currentTime + CAPTION_PREVIEW_LEAD_SEC;
+    const isCustomStyle = Boolean("isCustom" in activePreset && activePreset.isCustom);
     const isUppercase =
       "uppercase" in activePreset && Boolean(activePreset.uppercase);
+    const isLowercase =
+      "lowercase" in activePreset && Boolean(activePreset.lowercase);
     const hasPop =
       "popAnimation" in activePreset && Boolean(activePreset.popAnimation);
+    const activeWordBoxHex =
+      "activeWordBoxHex" in activePreset ? activePreset.activeWordBoxHex : undefined;
+    const resolvedFontName =
+      ("fontName" in activePreset && activePreset.fontName) ||
+      brandKit.fontName ||
+      "Inter";
+    const fontSizeScale =
+      "fontSizeScale" in activePreset && typeof activePreset.fontSizeScale === "number"
+        ? activePreset.fontSizeScale
+        : 1;
+    const effectiveBrandKit: BrandKit = {
+      ...brandKit,
+      fontName: resolvedFontName,
+      fontSize: Math.round((brandKit.fontSize || 64) * fontSizeScale),
+    };
     const visual = computePreviewCaptionStyle({
-      borderStyle: activePreset.borderStyle,
+      borderStyle: activeWordBoxHex ? 1 : activePreset.borderStyle,
       outlineHex: activePreset.outlineHex,
-      brandKit,
+      brandKit: effectiveBrandKit,
       aspect: activeAspect,
     });
+
+    // Apply the exact same horizontal fit ratio as the ASS exporter so long
+    // words never overflow in 9:16, 1:1, or 16:9.
+    const refPlayResX = activeAspect === "16:9" ? 1920 : 1080;
+    const refPlayResY = activeAspect === "9:16" ? 1920 : 1080;
+    const refScale =
+      refPlayResY >= refPlayResX
+        ? refPlayResY / 1920
+        : Math.max(0.56, refPlayResY / 1920);
+    const refScaledFont = Math.max(24, Math.round(effectiveBrandKit.fontSize * refScale));
+    const formattedTexts = activeCaptionLine.map((w) =>
+      formatCaptionWordText(
+        w.w,
+        { uppercase: isUppercase, lowercase: isLowercase },
+        isCustomStyle,
+      ),
+    );
+    const fittedRefFont = computeFittedCaptionFontSize({
+      text: formattedTexts.join(" "),
+      baseFontSize: refScaledFont,
+      fontName: resolvedFontName,
+      playResX: refPlayResX,
+    });
+    const fitRatio = refScaledFont > 0 ? fittedRefFont / refScaledFont : 1;
+    const fittedPreviewFontPx = Math.max(10, Math.round(visual.fontSizePx * fitRatio));
+
     const positionStyle =
       placement === "seam"
         ? { top: "50%", transform: "translateY(-50%)" }
@@ -4204,23 +4442,43 @@ export default function ProjectStudioPage() {
           : { bottom: `${visual.bottomPct}%` };
     return (
       <div
-        className="pointer-events-none absolute inset-x-2 z-[6] text-center font-bold leading-snug"
+        className="pointer-events-none absolute inset-x-2 z-[6] text-center leading-snug"
         style={positionStyle}
       >
         <span
-          className={`inline-block rounded-lg px-2.5 py-1 ${
-            isUppercase ? "uppercase tracking-wide font-extrabold" : ""
-          }`}
+          className="inline-block max-w-full rounded-lg px-2 py-0.5"
           style={{
-            fontFamily: visual.fontFamily,
-            fontSize: `${visual.fontSizePx}px`,
-            backgroundColor: visual.backgroundColor,
+            fontFamily: `"${resolvedFontName}", sans-serif`,
+            fontWeight:
+              "bold" in activePreset && activePreset.bold === false ? 400 : 800,
+            fontSize: `${fittedPreviewFontPx}px`,
+            backgroundColor: activeWordBoxHex ? "transparent" : visual.backgroundColor,
             textShadow: visual.textShadow,
           }}
         >
           {activeCaptionLine.map((word, wIdx) => {
             const isActiveWord =
               captionTime >= word.s && captionTime <= word.e + 0.08;
+            const displayWord = formattedTexts[wIdx] ?? word.w;
+            if (activeWordBoxHex) {
+              return (
+                <span
+                  key={`${wIdx}-${word.s}`}
+                  className="mx-0.5 inline-block rounded px-1.5 py-0.5 transition-colors duration-75"
+                  style={{
+                    backgroundColor: isActiveWord
+                      ? activeWordBoxHex
+                      : "transparent",
+                    color: isActiveWord
+                      ? activePreset.primaryHex
+                      : activePreset.secondaryHex,
+                    textShadow: isActiveWord ? "none" : visual.textShadow,
+                  }}
+                >
+                  {displayWord}
+                </span>
+              );
+            }
             return (
               <span
                 key={`${wIdx}-${word.s}`}
@@ -4236,7 +4494,7 @@ export default function ProjectStudioPage() {
                       : activePreset.secondaryHex,
                 }}
               >
-                {word.w}&nbsp;
+                {displayWord}&nbsp;
               </span>
             );
           })}
@@ -5383,7 +5641,7 @@ export default function ProjectStudioPage() {
                     ) : (
                       <div className="flex aspect-video items-center justify-center px-6 text-center text-sm text-[#e8e3df]">
                         {project?.media_purged_at
-                          ? "Original and proxy videos were automatically deleted after 30 days on the Free plan. Transcripts and already-rendered clips remain available."
+                          ? `Original and proxy videos were automatically deleted after ${getPlanConfig("free").mediaRetentionDays ?? 30} days on the Free plan. Transcripts and already-rendered clips remain available.`
                           : "480p proxy will appear here once ingest completes..."}
                       </div>
                     )}
@@ -8231,39 +8489,60 @@ export default function ProjectStudioPage() {
                                   </div>
                                 )}
 
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="text-xs font-medium text-[#6f6f6d]">
-                                    Caption Style
-                                  </span>
-                                  <select
-                                    value={clipStyleId}
-                                    onChange={(e) =>
-                                      void patchClip(clip.id, {
-                                        style_id: e.target.value,
-                                        caption_preset: e.target.value,
-                                      })
-                                    }
-                                    className="rounded-lg border border-[#deded9] bg-white px-2.5 py-1 text-xs text-[#111111] focus:border-[#f2503f] focus:outline-none"
-                                  >
-                                    <optgroup label="Built-in Presets">
-                                      {Object.values(CAPTION_PRESETS).map((p) => (
-                                        <option key={p.id} value={p.id}>
-                                          {p.label}
-                                        </option>
-                                      ))}
-                                    </optgroup>
-                                    {(brandKit.customStyles ?? []).length > 0 && (
-                                      <optgroup label="Brand Kit Presets">
-                                        {(brandKit.customStyles ?? []).map(
-                                          (st) => (
-                                            <option key={st.id} value={st.id}>
-                                              {st.label}
-                                            </option>
-                                          ),
-                                        )}
-                                      </optgroup>
-                                    )}
-                                  </select>
+                                <div className="space-y-2">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-xs font-medium text-[#6f6f6d]">
+                                      Caption Style
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setOpenStylePickerClipId((curr) =>
+                                          curr === clip.id ? null : clip.id,
+                                        )
+                                      }
+                                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#deded9] bg-white px-2.5 py-1 text-xs font-medium text-[#111111] transition hover:border-[#f2503f]"
+                                    >
+                                      <span>
+                                        {brandKit.customStyles?.find(
+                                          (s) => s.id === clipStyleId,
+                                        )?.label ||
+                                          (clipStyleId in CAPTION_PRESETS
+                                            ? CAPTION_PRESETS[
+                                                clipStyleId as CaptionPresetId
+                                              ].label
+                                            : "Karaoke Lime")}
+                                      </span>
+                                      <Icon
+                                        icon={
+                                          openStylePickerClipId === clip.id
+                                            ? "solar:alt-arrow-up-linear"
+                                            : "solar:alt-arrow-down-linear"
+                                        }
+                                        className="h-3.5 w-3.5 text-[#6f6f6d]"
+                                      />
+                                    </button>
+                                  </div>
+                                  {openStylePickerClipId === clip.id && (
+                                    <div className="rounded-xl border border-[#deded9] bg-[#f8f8f6] p-2.5">
+                                      <CaptionStylePicker
+                                        value={clipStyleId}
+                                        brandKit={brandKit}
+                                        mostUsedByUser={
+                                          captionStyleStats.mostUsedByUser
+                                        }
+                                        popularOnClipStack={
+                                          captionStyleStats.popularOnClipStack
+                                        }
+                                        onChange={(nextStyleId) => {
+                                          void patchClip(clip.id, {
+                                            style_id: nextStyleId,
+                                            caption_preset: nextStyleId,
+                                          });
+                                        }}
+                                      />
+                                    </div>
+                                  )}
                                 </div>
 
                                 {/* Section F: Packaging Tool (Starter & Pro) */}
@@ -8574,16 +8853,62 @@ export default function ProjectStudioPage() {
                                   </div>
                                 )}
 
+                                {cancelledExportNotice[clip.id] &&
+                                  clip.status !== "queued" &&
+                                  clip.status !== "rendering" && (
+                                    <div className="rounded-xl border border-[#deded9] bg-white px-3 py-2 text-[11px] font-medium text-[#555553]">
+                                      {cancelledExportNotice[clip.id]}
+                                    </div>
+                                  )}
+
                                 {(clip.status === "queued" ||
                                   clip.status === "rendering") && (
-                                  <div className="rounded-xl border border-[#e3d5d2] bg-[#ececea] p-2.5">
-                                    <div className="flex justify-between text-[11px] font-medium text-[#111111]">
-                                      <span>
-                                        {clip.status === "queued"
-                                          ? "Queued for render..."
-                                          : "Burning .ass captions..."}
+                                  <div className="relative rounded-xl border border-[#e3d5d2] bg-[#ececea] p-2.5">
+                                    <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[#111111]">
+                                      <div className="flex min-w-0 items-center gap-1">
+                                        <button
+                                          type="button"
+                                          aria-label="Cancel export"
+                                          title="Cancel export"
+                                          disabled={
+                                            cancellingExportClipId === clip.id
+                                          }
+                                          onClick={() =>
+                                            setConfirmCancelExportClipId(
+                                              (curr) =>
+                                                curr === clip.id
+                                                  ? null
+                                                  : clip.id,
+                                            )
+                                          }
+                                          className="group -my-3 -ml-2.5 flex h-11 w-11 shrink-0 items-center justify-center rounded-lg focus:outline-none disabled:opacity-40"
+                                        >
+                                          <span className="flex h-6 w-6 items-center justify-center rounded-md text-[#6f6f6d] transition-colors group-hover:bg-black/10 group-hover:text-[#111111] group-focus-visible:bg-black/10 group-focus-visible:ring-2 group-focus-visible:ring-[#f2503f]/40 group-active:bg-black/15 dark:group-hover:bg-white/10 dark:group-focus-visible:bg-white/10 dark:group-active:bg-white/15">
+                                            <svg
+                                              width="14"
+                                              height="14"
+                                              viewBox="0 0 14 14"
+                                              fill="none"
+                                              aria-hidden="true"
+                                            >
+                                              <path
+                                                d="M3.5 3.5L10.5 10.5M10.5 3.5L3.5 10.5"
+                                                stroke="currentColor"
+                                                strokeWidth="1.35"
+                                                strokeLinecap="round"
+                                              />
+                                            </svg>
+                                          </span>
+                                        </button>
+                                        <span className="truncate">
+                                          {clip.status === "queued"
+                                            ? "Queued for render..."
+                                            : "Burning .ass captions..."}
+                                        </span>
+                                      </div>
+                                      <span className="shrink-0">
+                                        {progress}%
                                       </span>
-                                      <span>{progress}%</span>
                                     </div>
                                     <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-white">
                                       <div
@@ -8591,6 +8916,41 @@ export default function ProjectStudioPage() {
                                         style={{ width: `${Math.max(4, progress)}%` }}
                                       />
                                     </div>
+                                    {confirmCancelExportClipId === clip.id && (
+                                      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#deded9] bg-white px-2.5 py-2 text-[11px] text-[#111111]">
+                                        <span className="font-semibold">
+                                          Cancel this export?
+                                        </span>
+                                        <div className="flex items-center gap-1.5">
+                                          <button
+                                            type="button"
+                                            disabled={
+                                              cancellingExportClipId === clip.id
+                                            }
+                                            onClick={() =>
+                                              setConfirmCancelExportClipId(null)
+                                            }
+                                            className="rounded-lg border border-[#deded9] bg-white px-2.5 py-1 text-[11px] font-medium text-[#555553] transition hover:border-[#111111] hover:text-[#111111] disabled:opacity-50"
+                                          >
+                                            Keep exporting
+                                          </button>
+                                          <button
+                                            type="button"
+                                            disabled={
+                                              cancellingExportClipId === clip.id
+                                            }
+                                            onClick={() =>
+                                              void handleCancelExport(clip.id)
+                                            }
+                                            className="rounded-lg bg-[#f2503f] px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-[#d93a2a] disabled:opacity-50"
+                                          >
+                                            {cancellingExportClipId === clip.id
+                                              ? "Cancelling..."
+                                              : "Cancel export"}
+                                          </button>
+                                        </div>
+                                      </div>
+                                    )}
                                     {clip.status === "queued" &&
                                       renderQueuedSince[clip.id] &&
                                       renderStuckClock -
@@ -8665,6 +9025,9 @@ export default function ProjectStudioPage() {
                                           <a
                                             href={clip.output_url}
                                             download
+                                            onClick={() =>
+                                              handleClipDownloaded(clip)
+                                            }
                                             className="font-geist btn-sea inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold"
                                           >
                                             <Icon
@@ -8730,7 +9093,10 @@ export default function ProjectStudioPage() {
                                                     <a
                                                       href={clip.output_url}
                                                       download
-                                                      onClick={() => setOpenClipMenuId(null)}
+                                                      onClick={() => {
+                                                        setOpenClipMenuId(null);
+                                                        handleClipDownloaded(clip);
+                                                      }}
                                                       className="flex items-center gap-2 px-3 py-2 text-xs font-medium text-[#111111] hover:bg-[#f5f5f3]"
                                                     >
                                                       <Icon
@@ -8792,6 +9158,20 @@ export default function ProjectStudioPage() {
           )}
         </main>
       </div>
+      {downloadFeedbackClip && (
+        <ClipDownloadFeedbackCard
+          clipId={downloadFeedbackClip.id}
+          projectId={projectId}
+          clipTitle={downloadFeedbackClip.title}
+          onDismiss={() => setDownloadFeedbackClip(null)}
+        />
+      )}
+      <FeedbackModal
+        open={milestoneReviewOpen}
+        mode="milestone_review"
+        sourcePage={`/projects/${projectId}`}
+        onClose={() => setMilestoneReviewOpen(false)}
+      />
     </div>
   );
 }

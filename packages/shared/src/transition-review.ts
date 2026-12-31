@@ -73,6 +73,17 @@ export const DEFAULT_AUDIO_CROSSFADE_MS = 80;
 export const MIN_AUDIO_CROSSFADE_MS = 30;
 export const MAX_AUDIO_CROSSFADE_MS = 200;
 
+export interface SafeSegmentFadeIn {
+  /** Duration in seconds of the fade-in starting at t=0 (strictly before speech onset) */
+  fadeInDurSec: number;
+  /** Offset in seconds from segment start where the first detected spoken word starts */
+  speechStartOffsetSec: number;
+  /** Available pre-speech lead-in room in seconds before speech onset */
+  preSpeechRoomSec: number;
+  /** Whether a fade-in should be applied at all */
+  applyFade: boolean;
+}
+
 export interface SafeSegmentFadeOut {
   /** Offset in seconds from segment start where the fade-out begins (>= last spoken word end) */
   fadeOutStartSec: number;
@@ -103,6 +114,10 @@ export function resolveAudibleSegmentEndSec(
   },
 ): number {
   if (!Number.isFinite(seg.end_sec) || !Number.isFinite(seg.start_sec)) {
+    return seg.end_sec;
+  }
+  // Never override an end timestamp that the user set manually
+  if (seg.manual_end === true) {
     return seg.end_sec;
   }
   const inspection = inspectTranscriptTiming(words, options?.granularityHint);
@@ -144,11 +159,113 @@ export function resolveAudibleSegmentEndSec(
 }
 
 /**
+ * Computes a pre-speech fade-in envelope for a segment so that NO automatic fade-in
+ * ever attenuates the opening consonant or syllable of the first spoken word.
+ * Keeps fades very short (<= 12ms default, <= 20ms for explicit crossfades) and
+ * places them strictly inside the pre-speech lead-in before `actualSpeechStartSec`
+ * (or `firstWord.s`). If there is < 6ms of pre-speech silence, disables fade-in
+ * completely to preserve the opening consonant at 100% volume.
+ */
+export function computeSafeSegmentFadeIn(
+  words: WordToken[],
+  seg: ClipSegment,
+  options?: {
+    desiredFadeInSec?: number;
+    preSpeechBufferSec?: number;
+    actualSpeechStartSec?: number | null;
+    granularityHint?: TranscriptTimingGranularity | null;
+  },
+): SafeSegmentFadeIn {
+  const segDur = Math.max(0, seg.end_sec - seg.start_sec);
+  const desired = Math.min(0.025, Math.max(0, options?.desiredFadeInSec ?? 0.01));
+  const hasAcousticStart =
+    typeof options?.actualSpeechStartSec === "number" &&
+    Number.isFinite(options.actualSpeechStartSec);
+  const preSpeechBufferSec = Math.max(
+    0,
+    options?.preSpeechBufferSec ?? (hasAcousticStart ? 0.01 : 0.015),
+  );
+
+  if (segDur <= 0.15 || desired <= 0) {
+    return {
+      fadeInDurSec: 0,
+      speechStartOffsetSec: 0,
+      preSpeechRoomSec: 0,
+      applyFade: false,
+    };
+  }
+
+  let effectiveWordStartSec: number | null = hasAcousticStart
+    ? options!.actualSpeechStartSec!
+    : null;
+
+  if (effectiveWordStartSec === null) {
+    const inspection = inspectTranscriptTiming(words, options?.granularityHint);
+    if (inspection.isValid && words.length > 0) {
+      const startIdx =
+        typeof seg.start_word_idx === "number" &&
+        seg.start_word_idx >= 0 &&
+        seg.start_word_idx < words.length
+          ? seg.start_word_idx
+          : findWordSpanForRange(words, seg.start_sec, seg.end_sec).startIdx;
+      if (startIdx >= 0) {
+        effectiveWordStartSec = words[startIdx]!.s;
+      }
+    }
+  } else if (words.length > 0) {
+    const startIdx =
+      typeof seg.start_word_idx === "number" &&
+      seg.start_word_idx >= 0 &&
+      seg.start_word_idx < words.length
+        ? seg.start_word_idx
+        : findWordSpanForRange(words, seg.start_sec, seg.end_sec).startIdx;
+    if (startIdx >= 0) {
+      // Never assume speech starts later than the acoustic onset or the word start
+      effectiveWordStartSec = Math.min(effectiveWordStartSec, words[startIdx]!.s);
+    }
+  }
+
+  if (effectiveWordStartSec === null) {
+    // Without known speech onset, only apply an inaudible 6ms anti-click ramp
+    const safeDur = Math.min(0.006, desired, segDur * 0.1);
+    return {
+      fadeInDurSec: Number(safeDur.toFixed(3)),
+      speechStartOffsetSec: 0,
+      preSpeechRoomSec: 0,
+      applyFade: safeDur >= 0.004,
+    };
+  }
+
+  const speechStartOffsetSec = Math.min(
+    segDur,
+    Math.max(0, effectiveWordStartSec - seg.start_sec),
+  );
+  const preSpeechRoomSec = Math.max(0, speechStartOffsetSec - preSpeechBufferSec);
+
+  if (preSpeechRoomSec < 0.006) {
+    return {
+      fadeInDurSec: 0,
+      speechStartOffsetSec: Number(speechStartOffsetSec.toFixed(3)),
+      preSpeechRoomSec: Number(preSpeechRoomSec.toFixed(3)),
+      applyFade: false,
+    };
+  }
+
+  const fadeInDurSec = Math.min(desired, preSpeechRoomSec);
+  return {
+    fadeInDurSec: Number(fadeInDurSec.toFixed(3)),
+    speechStartOffsetSec: Number(speechStartOffsetSec.toFixed(3)),
+    preSpeechRoomSec: Number(preSpeechRoomSec.toFixed(3)),
+    applyFade: fadeInDurSec >= 0.006,
+  };
+}
+
+/**
  * Computes a post-speech fade-out envelope for a segment so that NO automatic fade
  * ever becomes audible before the final detected spoken word finishes (including a
- * 120ms vocal-tail buffer to account for ASR end-timestamp lag and natural decay).
- * If pure post-speech silence after that buffer is < 15ms, disables the fade-out
- * completely to preserve the speaker's natural ending at 100% volume.
+ * vocal-tail buffer to account for ASR end-timestamp lag and natural decay).
+ * Keeps fades very short and strictly outside the final word. If pure post-speech
+ * silence after that buffer is < 10ms, disables the fade-out completely.
  */
 export function computeSafeSegmentFadeOut(
   words: WordToken[],
@@ -161,13 +278,13 @@ export function computeSafeSegmentFadeOut(
   },
 ): SafeSegmentFadeOut {
   const segDur = Math.max(0, seg.end_sec - seg.start_sec);
-  const desired = Math.max(0, options?.desiredFadeOutSec ?? 0.06);
+  const desired = Math.min(0.035, Math.max(0, options?.desiredFadeOutSec ?? 0.02));
   const hasAcousticEnd =
     typeof options?.actualSpeechEndSec === "number" &&
     Number.isFinite(options.actualSpeechEndSec);
   const vocalTailBufferSec = Math.max(
     0,
-    options?.postSpeechBufferSec ?? (hasAcousticEnd ? 0.04 : 0.12),
+    options?.postSpeechBufferSec ?? (hasAcousticEnd ? 0.025 : 0.10),
   );
 
   if (segDur <= 0.15 || desired <= 0) {
@@ -227,7 +344,7 @@ export function computeSafeSegmentFadeOut(
   );
   const postSpeechRoomSec = Math.max(0, segDur - safeFadeFloorSec);
 
-  if (postSpeechRoomSec < 0.015) {
+  if (postSpeechRoomSec < 0.01) {
     return {
       fadeOutStartSec: Number(segDur.toFixed(3)),
       fadeOutDurSec: 0,
@@ -245,7 +362,7 @@ export function computeSafeSegmentFadeOut(
     fadeOutDurSec: Number(fadeOutDurSec.toFixed(3)),
     speechEndOffsetSec: Number(speechEndOffsetSec.toFixed(3)),
     postSpeechRoomSec: Number(postSpeechRoomSec.toFixed(3)),
-    applyFade: fadeOutDurSec >= 0.015,
+    applyFade: fadeOutDurSec >= 0.01,
   };
 }
 

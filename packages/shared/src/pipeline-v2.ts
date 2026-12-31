@@ -5,6 +5,7 @@ import {
   evaluateClipContextReview,
 } from "./context-review.js";
 import { type TargetPlatform, UNIFIED_MAX_CLIP_SEC } from "./platforms.js";
+import type { ClipReviewFlag } from "./timeline.js";
 import type { ClipCategory, ClipSegment, WordToken } from "./types.js";
 
 export interface SentenceUnit {
@@ -58,11 +59,15 @@ export interface VideoProfile {
 
 export type RejectedCandidateStage =
   | "extract_validation"
+  | "teaser_cold_open"
+  | "sponsor_read"
   | "dedupe"
   | "judge"
+  | "unrelated_ideas"
   | "rejudge"
   | "payoff_extension"
   | "overlap_with_kept"
+  | "same_point_duplicate"
   | "remix_validation"
   | "remix_review"
   | "remix_judge"
@@ -119,6 +124,10 @@ export interface JudgedCandidate extends ExtractedCandidate {
   judgeSource?: JudgeRatingSource;
   scoreIsDefault?: boolean;
   defaultedFields?: string[];
+  singleIdea?: boolean;
+  selfContained?: boolean;
+  thesis?: string;
+  reviewFlags?: ClipReviewFlag[];
   rawRatings?: {
     hook: unknown;
     standalone: unknown;
@@ -128,7 +137,7 @@ export interface JudgedCandidate extends ExtractedCandidate {
 }
 
 const MIN_TAIL_PAD_SEC = 0.22;
-const HEAD_PAD_SEC = 0.08;
+const HEAD_PAD_SEC = 0.10;
 const MIN_CLEAN_END_GAP_SEC = 0.06;
 const PREFERRED_CLEAN_END_GAP_SEC = 0.15;
 
@@ -680,6 +689,8 @@ export interface ClipRepairResult {
   endSec: number;
   text: string;
   droppedLeadingConnector: boolean;
+  droppedLeadingMetaSentence: boolean;
+  trimmedTrailingPrompt: boolean;
   extendedBackSentences: number;
   extendedEnd: boolean;
   flaggedForJudge: boolean;
@@ -687,15 +698,65 @@ export interface ClipRepairResult {
   remainingWarnings: ContextReviewWarning[];
 }
 
+const LEADING_FILLER_PHRASES = [
+  ["yeah", "i", "mean"],
+  ["yes", "i", "mean"],
+  ["well", "i", "mean"],
+  ["and", "so", "yeah"],
+  ["yeah", "so"],
+  ["and", "so"],
+  ["but", "yeah"],
+  ["so", "yeah"],
+  ["i", "mean"],
+  ["you", "know"],
+  ["okay", "so"],
+  ["alright", "so"],
+  ["well", "so"],
+  ["all", "right"],
+  ["so", "look"],
+  ["yeah", "look"],
+];
+
+const STANDALONE_LEADING_FILLERS = new Set([
+  "um",
+  "uh",
+  "uhh",
+  "umm",
+  "erm",
+  "er",
+  "ah",
+  "yeah",
+  "yep",
+  "yes",
+  "okay",
+  "alright",
+  "well",
+  "and",
+  "but",
+  "so",
+  "right",
+]);
+
+const META_OPENING_SENTENCE_RE =
+  /^(?:hey\s+(?:guys|everyone|folks|fam|all)\b|welcome\s+(?:back\s+)?to\b|thanks?\s+(?:so\s+much\s+)?for\s+(?:having|joining|being)\b|great\s+question\b|that'?s\s+a\s+great\s+question\b|for\s+(?:people|anyone|everyone|those)\s+(?:listening|watching)\s+(?:at\s+home|right\s+now)\b|before\s+we\s+(?:dive|jump|get)\s+(?:in|into)\b)/i;
+
+const TRAILING_INTERVIEWER_PROMPT_RE =
+  /^(?:can\s+you\s+(?:give\s+(?:me|us)\s+an?\s+example|share|explain|talk\s+(?:me|us)\s+through|tell\s+(?:me|us)|walk\s+(?:me|us)\s+through|elaborate|unpack)|tell\s+(?:me|us)\s+(?:more|about)|talk\s+(?:me|us)\s+through|how\s+did\s+that\s+(?:go|happen|work)|what\s+happened\s+next|what\s+do\s+you\s+mean(?:\s+by\s+that)?|why\s+is\s+that|really|right|yeah|true|for\s+sure|totally|interesting|wow|amazing|love\s+that|that'?s\s+(?:so\s+)?(?:true|crazy|wild|amazing|awesome|cool|great|interesting))[.!?\s]*$/i;
+
+const TRAILING_AGREEMENT_TAG_RE =
+  /^(?:yeah|yep|yes|right|true|totally|for\s+sure|absolutely|exactly|100%|that'?s\s+crazy|that'?s\s+true|so\s+true|love\s+it|i\s+love\s+that|fair\s+enough|makes\s+sense|you\s+know)[.!?\s]*$/i;
+
 /**
  * Deterministic opening & ending repair pass:
- * 1) Drops a leading filler connector (`and`, `but`, `so`) when the remaining
- *    sentence still stands cleanly.
+ * 1) Drops leading spoken filler phrases ("yeah, I mean", "and so", "you know", etc.)
+ *    and pure host/audience meta opening remarks when the remaining clip stays valid.
  * 2) Extends backward up to `maxBackSentences` (default 3) sentences when the
  *    opening relies on a genuinely unexplained pronoun/demonstrative, respecting
  *    `maxDurationSec`. If still unclear, sets `flaggedForJudge: true`.
- * 3) Ensures endings never stop mid-sentence (respecting `maxDurationSec`).
- * 4) Re-checks `evaluateClipContextReview` after repair so warnings only reflect
+ * 3) Trims trailing short interviewer follow-up prompts ("Can you give me an example?")
+ *    and tiny trailing agreement tags when remaining duration stays >= `minDurationSec`.
+ * 4) Ensures endings never stop mid-sentence (respecting `maxDurationSec`).
+ * 5) Re-checks `evaluateClipContextReview` after repair so warnings only reflect
  *    issues that could not be repaired.
  */
 export function repairClipOpeningAndEnding(
@@ -708,8 +769,11 @@ export function repairClipOpeningAndEnding(
     maxDurationSec?: number;
     minDurationSec?: number;
     sourceDurationSec?: number | null;
+    /** When false, skips multi-word lead-in phrases, meta openings, and trailing prompt trimming. */
+    enhanced?: boolean;
   },
 ): ClipRepairResult {
+  const enhanced = opts?.enhanced !== false;
   const maxBackSentences = Math.max(0, opts?.maxBackSentences ?? 3);
   const maxDurationSec = opts?.maxDurationSec ?? UNIFIED_MAX_CLIP_SEC;
   const minDurationSec = opts?.minDurationSec ?? 10;
@@ -725,6 +789,8 @@ export function repairClipOpeningAndEnding(
   let sIdx = Math.max(0, Math.min(words.length - 1, startWordIdx));
   let eIdx = Math.max(sIdx, Math.min(words.length - 1, endWordIdx));
   let droppedLeadingConnector = false;
+  let droppedLeadingMetaSentence = false;
+  let trimmedTrailingPrompt = false;
   let extendedBackSentences = 0;
   let extendedEnd = false;
 
@@ -736,23 +802,76 @@ export function repairClipOpeningAndEnding(
     return -1;
   };
 
-  // 1) Drop leading spoken filler + leading filler connector ("and", "but", "so")
-  let probe = sIdx;
-  while (probe < eIdx && SPOKEN_FILLER_TOKENS.has(normSimple(words[probe]!.w))) {
-    probe += 1;
+  // 1a) Drop leading pure meta/audience/host remark sentence(s) (up to 2)
+  for (let pass = 0; enhanced && pass < 2; pass += 1) {
+    const sentIdx = findSentenceIndex(sIdx);
+    const sent = sentIdx >= 0 ? sentences[sentIdx] : undefined;
+    if (!sent || sent.endWordIdx >= eIdx) break;
+    const sentText = sent.text.trim();
+    if (!META_OPENING_SENTENCE_RE.test(sentText)) break;
+    const nextSent = sentences[sentIdx + 1];
+    if (!nextSent || nextSent.startWordIdx > eIdx) break;
+    const remainingDur = words[eIdx]!.e - words[nextSent.startWordIdx]!.s;
+    if (remainingDur < minDurationSec) break;
+    sIdx = nextSent.startWordIdx;
+    droppedLeadingMetaSentence = true;
   }
-  if (probe < eIdx && LEADING_FILLER_CONNECTORS.has(normSimple(words[probe]!.w))) {
-    const afterConnector = probe + 1;
-    const afterNorm = afterConnector <= eIdx ? normSimple(words[afterConnector]!.w) : "";
-    const remainingDur =
-      afterConnector <= eIdx ? words[eIdx]!.e - words[afterConnector]!.s : 0;
-    const looksValidStart =
-      afterNorm.length > 0 &&
-      !SPOKEN_FILLER_TOKENS.has(afterNorm) &&
-      !["to", "of", "for", "with", "from", "by", "at", "in", "on", "or"].includes(afterNorm);
-    if (looksValidStart && remainingDur >= minDurationSec) {
-      sIdx = afterConnector;
-      droppedLeadingConnector = true;
+
+  // 1b) Drop leading spoken filler phrases & connectors repeatedly until first real claim/subject
+  let advancedLead = true;
+  let leadGuard = 0;
+  while (advancedLead && leadGuard < (enhanced ? 6 : 1) && sIdx < eIdx) {
+    advancedLead = false;
+    leadGuard += 1;
+    // Try multi-word filler phrases first
+    for (const phrase of enhanced ? LEADING_FILLER_PHRASES : []) {
+      if (sIdx + phrase.length >= eIdx) continue;
+      const matches = phrase.every(
+        (tok, idx) => normSimple(words[sIdx + idx]!.w) === tok,
+      );
+      if (!matches) continue;
+      const after = sIdx + phrase.length;
+      const afterNorm = normSimple(words[after]!.w);
+      const remainingDur = words[eIdx]!.e - words[after]!.s;
+      if (
+        remainingDur >= minDurationSec &&
+        afterNorm.length > 0 &&
+        !["to", "of", "for", "with", "from", "by", "at", "in", "on", "or"].includes(afterNorm)
+      ) {
+        sIdx = after;
+        droppedLeadingConnector = true;
+        advancedLead = true;
+        break;
+      }
+    }
+    if (advancedLead) continue;
+
+    // Single leading filler or connector ("um", "uh", "yeah", "well", "and", "but", "so")
+    const firstTok = normSimple(words[sIdx]!.w);
+    if (
+      SPOKEN_FILLER_TOKENS.has(firstTok) ||
+      LEADING_FILLER_CONNECTORS.has(firstTok) ||
+      (enhanced && STANDALONE_LEADING_FILLERS.has(firstTok))
+    ) {
+      // Only strip "right" / "yeah" / "well" when punctuated or followed by another word (never break "Right now...")
+      if (
+        (firstTok === "right" || firstTok === "yes") &&
+        !/[,.;!?]$/.test(words[sIdx]!.w.trim())
+      ) {
+        break;
+      }
+      const after = sIdx + 1;
+      const afterNorm = after <= eIdx ? normSimple(words[after]!.w) : "";
+      const remainingDur = after <= eIdx ? words[eIdx]!.e - words[after]!.s : 0;
+      if (
+        remainingDur >= minDurationSec &&
+        afterNorm.length > 0 &&
+        !["to", "of", "for", "with", "from", "by", "at", "in", "on", "or", "is", "are", "was", "were"].includes(afterNorm)
+      ) {
+        sIdx = after;
+        droppedLeadingConnector = true;
+        advancedLead = true;
+      }
     }
   }
 
@@ -787,6 +906,28 @@ export function repairClipOpeningAndEnding(
       eIdx = expanded.endIdx;
       extendedEnd = true;
     }
+  }
+
+  // 3b) Trim trailing short interviewer follow-up prompts / agreement tags (up to 2 sentences)
+  for (let pass = 0; enhanced && pass < 2; pass += 1) {
+    const endSentIdx = findSentenceIndex(eIdx);
+    const endSent = endSentIdx >= 0 ? sentences[endSentIdx] : undefined;
+    if (!endSent || endSent.startWordIdx <= sIdx) break;
+    const endText = endSent.text.trim();
+    const wordCount = endText.split(/\s+/).filter(Boolean).length;
+    const isShortQuestionPrompt =
+      wordCount <= 14 &&
+      /\?["')\]]*$/.test(endText) &&
+      TRAILING_INTERVIEWER_PROMPT_RE.test(endText);
+    const isShortAgreement =
+      wordCount <= 5 && TRAILING_AGREEMENT_TAG_RE.test(endText);
+    if (!isShortQuestionPrompt && !isShortAgreement) break;
+    const prevEndWordIdx = endSent.startWordIdx - 1;
+    if (prevEndWordIdx <= sIdx) break;
+    const remainingDur = words[prevEndWordIdx]!.e - words[sIdx]!.s;
+    if (remainingDur < minDurationSec) break;
+    eIdx = prevEndWordIdx;
+    trimmedTrailingPrompt = true;
   }
 
   const firstWord = words[sIdx]!;
@@ -828,6 +969,8 @@ export function repairClipOpeningAndEnding(
     endSec,
     text,
     droppedLeadingConnector,
+    droppedLeadingMetaSentence,
+    trimmedTrailingPrompt,
     extendedBackSentences,
     extendedEnd,
     flaggedForJudge: Boolean(openingFlag),
@@ -1755,4 +1898,441 @@ export function normalizeTargetPlatform(raw: string | undefined): TargetPlatform
     return "instagram_reels";
   }
   return "youtube_shorts";
+}
+
+function tokenizeAlphaNum(raw: string): string[] {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]+/g, " ")
+    .split(/\s+/)
+    .map((w) => w.trim())
+    .filter((w) => w.length >= 2);
+}
+
+const CONCEPT_STOP_WORDS = new Set([
+  "the", "and", "for", "that", "this", "with", "from", "your", "about", "into",
+  "have", "has", "had", "was", "were", "are", "is", "be", "been", "being",
+  "not", "but", "what", "when", "where", "why", "how", "who", "you", "they",
+  "them", "their", "our", "out", "can", "will", "would", "could", "should",
+  "just", "more", "most", "very", "really", "also", "then", "than", "some",
+  "any", "all", "one", "two", "its", "it's", "don't", "didn't", "won't",
+  "make", "makes", "made", "need", "needs", "get", "gets", "got", "going",
+  "thing", "things", "people", "way", "like", "think", "know", "mean",
+  "actually", "first", "only", "much", "good", "bad", "great", "best",
+]);
+
+function contentTokens(raw: string): Set<string> {
+  return new Set(
+    tokenizeAlphaNum(raw).filter((w) => w.length >= 3 && !CONCEPT_STOP_WORDS.has(w)),
+  );
+}
+
+function simpleStem(w: string): string {
+  return w
+    .replace(/(?:ing|tion|sion|ment|ness|ities|ity|ies|es|ed|s)$/i, "")
+    .slice(0, 8);
+}
+
+function stemmedTokens(raw: string): Set<string> {
+  const out = new Set<string>();
+  for (const t of contentTokens(raw)) {
+    const s = simpleStem(t);
+    if (s.length >= 3) out.add(s);
+  }
+  return out;
+}
+
+export interface TeaserColdOpenDetection {
+  teaserSentenceIds: Set<string>;
+  teaserEndSec: number;
+  matches: Array<{
+    earlyId: string;
+    earlySec: number;
+    lateId: string;
+    lateSec: number;
+    overlap: number;
+  }>;
+}
+
+/**
+ * General cold-open / teaser detector (0 hard-coded phrases or timestamps).
+ * Finds sentences near the start of the video whose phrasing reappears verbatim
+ * or near-verbatim later in the body transcript, and marks that intro teaser
+ * span so the pipeline clips from the full context later in the video instead.
+ */
+export function detectTeaserColdOpenSentenceIndices(
+  sentences: SentenceUnit[],
+  opts?: {
+    openingWindowSec?: number;
+    minLaterGapSec?: number;
+    minLaterAbsSec?: number;
+    ngramSize?: number;
+  },
+): TeaserColdOpenDetection {
+  const teaserSentenceIds = new Set<string>();
+  const matches: TeaserColdOpenDetection["matches"] = [];
+  if (sentences.length < 4) {
+    return { teaserSentenceIds, teaserEndSec: 0, matches };
+  }
+
+  const totalDur = sentences[sentences.length - 1]!.endSec;
+  const openingWindowSec =
+    opts?.openingWindowSec ?? Math.min(180, Math.max(75, totalDur * 0.12));
+  const minLaterGapSec = opts?.minLaterGapSec ?? 45;
+  const minLaterAbsSec = opts?.minLaterAbsSec ?? 90;
+  const ngramSize = Math.max(6, opts?.ngramSize ?? 7);
+
+  const earlyUnits = sentences.filter((s) => s.startSec <= openingWindowSec);
+  const bodyUnits = sentences.filter((s) => s.startSec >= minLaterAbsSec);
+  if (earlyUnits.length === 0 || bodyUnits.length === 0) {
+    return { teaserSentenceIds, teaserEndSec: 0, matches };
+  }
+
+  // Build inverted index of n-grams across the body transcript
+  const bodyNgramMap = new Map<string, SentenceUnit[]>();
+  const bodyTokenSets = new Map<string, Set<string>>();
+  for (const b of bodyUnits) {
+    const toks = tokenizeAlphaNum(b.text);
+    bodyTokenSets.set(b.id, contentTokens(b.text));
+    for (let i = 0; i <= toks.length - ngramSize; i += 1) {
+      const gram = toks.slice(i, i + ngramSize).join(" ");
+      let arr = bodyNgramMap.get(gram);
+      if (!arr) {
+        arr = [];
+        bodyNgramMap.set(gram, arr);
+      }
+      arr.push(b);
+    }
+  }
+
+  let lastMatchedIdx = -1;
+  const matchedIndices: number[] = [];
+
+  for (const e of earlyUnits) {
+    const toks = tokenizeAlphaNum(e.text);
+    if (toks.length < ngramSize) continue;
+
+    let bestMatch: { sent: SentenceUnit; overlap: number } | null = null;
+    const hitCountById = new Map<string, { sent: SentenceUnit; hits: number }>();
+
+    for (let i = 0; i <= toks.length - ngramSize; i += 1) {
+      const gram = toks.slice(i, i + ngramSize).join(" ");
+      const hits = bodyNgramMap.get(gram);
+      if (!hits) continue;
+      for (const h of hits) {
+        if (h.startSec < Math.max(e.endSec + minLaterGapSec, minLaterAbsSec)) {
+          continue;
+        }
+        const prev = hitCountById.get(h.id);
+        if (prev) prev.hits += 1;
+        else hitCountById.set(h.id, { sent: h, hits: 1 });
+      }
+    }
+
+    for (const { sent, hits } of hitCountById.values()) {
+      const eSet = contentTokens(e.text);
+      const bSet = bodyTokenSets.get(sent.id) ?? new Set<string>();
+      let shared = 0;
+      for (const t of eSet) {
+        if (bSet.has(t)) shared += 1;
+      }
+      const denom = Math.max(1, Math.min(eSet.size, bSet.size));
+      const containment = shared / denom;
+      if (hits >= 1 && ((hits >= 2 && shared >= 6) || (containment >= 0.72 && shared >= 6))) {
+        if (!bestMatch || containment > bestMatch.overlap) {
+          bestMatch = { sent, overlap: Number(containment.toFixed(2)) };
+        }
+      }
+    }
+
+    if (bestMatch) {
+      matchedIndices.push(e.index);
+      lastMatchedIdx = Math.max(lastMatchedIdx, e.index);
+      matches.push({
+        earlyId: e.id,
+        earlySec: Number(e.startSec.toFixed(1)),
+        lateId: bestMatch.sent.id,
+        lateSec: Number(bestMatch.sent.startSec.toFixed(1)),
+        overlap: bestMatch.overlap,
+      });
+    }
+  }
+
+  if (matchedIndices.length === 0) {
+    return { teaserSentenceIds, teaserEndSec: 0, matches };
+  }
+
+  // Mark matched sentences and bridge short intro gaps inside the cold open
+  // (e.g. a 10–20s host title card between two repeated teaser excerpts).
+  for (const idx of matchedIndices) {
+    teaserSentenceIds.add(sentences[idx]!.id);
+  }
+  const firstIdx = matchedIndices[0]!;
+  if (lastMatchedIdx - firstIdx >= 1 && sentences[lastMatchedIdx]!.endSec <= openingWindowSec + 15) {
+    for (let i = 0; i <= lastMatchedIdx; i += 1) {
+      const s = sentences[i]!;
+      // Only bridge the leading intro block when repeated teaser lines span across it
+      if (i >= firstIdx && i <= lastMatchedIdx) {
+        teaserSentenceIds.add(s.id);
+      } else if (i < firstIdx && sentences[firstIdx]!.startSec <= 25) {
+        teaserSentenceIds.add(s.id);
+      }
+    }
+  }
+
+  const teaserEndSec =
+    lastMatchedIdx >= 0 ? sentences[lastMatchedIdx]!.endSec : 0;
+  return { teaserSentenceIds, teaserEndSec, matches };
+}
+
+const AD_DISCLOSURE_RE =
+  /\b(officially\s+partnered\s+with|proud\s+sponsor\s+of|sponsored\s+by|today'?s\s+sponsor|this\s+episode\s+is\s+brought\s+to\s+you\s+by|brought\s+to\s+you\s+by|quick\s+break\s+from\s+the\s+(?:conversation|show|episode)|take\s+a\s+quick\s+break|excited\s+to\s+share\s+with\s+you)\b/i;
+const AD_PROMO_CODE_RE =
+  /\b(promo\s+code|discount\s+code|coupon\s+code|use\s+(?:the\s+)?code|with\s+the\s+code|\d+%\s*off\b|percent\s+off|free\s+trial|try\s+\S+(?:\s+\S+)?\s+today\s+for\s+(?:just\s+)?\$\d+|for\s+your\s+first\s+(?:three|3|two|2|six|6)\s+months)\b/i;
+const AD_CTA_URL_RE =
+  /\b(dot\s*com\b|forward\s+slash\b|click\s+the\s+link\s+in\s+the\s+description|link\s+in\s+the\s+(?:description|show\s+notes)|head\s+to\s+\S+|visit\s+\S+\s*(?:dot\s*com|\.com)|claim\s+your\s+(?:trial|offer|discount))\b/i;
+const AD_RETURN_TO_SHOW_RE =
+  /\b(jump\s+back\s+(?:in|into|to)\s+the\s+(?:show|episode|conversation)|now\s+back\s+to\s+the\s+(?:show|episode|conversation)|back\s+to\s+our\s+conversation)\b/i;
+
+/**
+ * General sponsor-read / embedded ad-break detector (0 hard-coded brand names).
+ * Flags a sentence window as an ad read ONLY when at least 2 distinct ad-cue
+ * categories co-occur inside ~95 seconds, avoiding false positives on casual
+ * mentions of websites or trials inside normal conversation.
+ */
+export function detectSponsorReadSentenceIds(
+  sentences: SentenceUnit[],
+): Set<string> {
+  const flagged = new Set<string>();
+  if (sentences.length === 0) return flagged;
+
+  const hits = sentences.map((s) => ({
+    disc: AD_DISCLOSURE_RE.test(s.text),
+    promo: AD_PROMO_CODE_RE.test(s.text),
+    cta: AD_CTA_URL_RE.test(s.text),
+    ret: AD_RETURN_TO_SHOW_RE.test(s.text),
+  }));
+
+  const isCue = (i: number) =>
+    hits[i]!.disc || hits[i]!.promo || hits[i]!.cta || hits[i]!.ret;
+
+  for (let i = 0; i < sentences.length; i += 1) {
+    if (!isCue(i)) continue;
+    // Scan forward up to ~95s for companion ad cues
+    let endIdx = i;
+    let sawDisc = hits[i]!.disc;
+    let sawPromo = hits[i]!.promo;
+    let sawCta = hits[i]!.cta;
+    let sawRet = hits[i]!.ret;
+
+    for (let j = i + 1; j < sentences.length; j += 1) {
+      if (sentences[j]!.startSec - sentences[i]!.startSec > 95) break;
+      if (isCue(j)) {
+        endIdx = j;
+        sawDisc = sawDisc || hits[j]!.disc;
+        sawPromo = sawPromo || hits[j]!.promo;
+        sawCta = sawCta || hits[j]!.cta;
+        sawRet = sawRet || hits[j]!.ret;
+        if (hits[j]!.ret) break;
+      }
+    }
+
+    const categories =
+      (sawDisc ? 1 : 0) + (sawPromo ? 1 : 0) + (sawCta ? 1 : 0) + (sawRet ? 1 : 0);
+    if (categories >= 2 && endIdx > i) {
+      for (let k = i; k <= endIdx; k += 1) {
+        flagged.add(sentences[k]!.id);
+      }
+      i = endIdx;
+    }
+  }
+
+  return flagged;
+}
+
+const SELF_CORRECTION_RE =
+  /\b(wait,?\s*no\b|sorry,?\s*(?:i\s+mean|not)\b|let\s+me\s+rephrase\b|what\s+i\s+meant\s+(?:to\s+say\s+)?(?:is|was)\b|actually,?\s+the\s+opposite\b|i\s+misspoke\b)/i;
+
+const POSITIVE_CLAIM_WITH_NEGATIVE_REASON_RE =
+  /\b((?:\w+\s+){0,2}is\s+(?:definitely\s+|really\s+|always\s+)?your\s+(?:best\s+)?friend\b[^.!?]{0,80}\b(?:eats?\s+cash|loses?\s+money|burns?\s+(?:cash|money)|hurts?|kills?|ruins?|destroys?)\b)/i;
+
+/**
+ * Deterministic detector for likely internal contradictions or speaker misspeaks.
+ * NEVER edits or removes words automatically — returns advisory flags with a
+ * suggested cut for editor review.
+ */
+export function detectInternalContradictionOrMisspeak(
+  text: string,
+): ClipReviewFlag[] {
+  const flags: ClipReviewFlag[] = [];
+  const clean = text.trim();
+  if (!clean) return flags;
+
+  const polarityMatch = POSITIVE_CLAIM_WITH_NEGATIVE_REASON_RE.exec(clean);
+  if (polarityMatch?.[1]) {
+    flags.push({
+      kind: "possible_misspeak",
+      excerpt: polarityMatch[1].trim().slice(0, 180),
+      reason:
+        "Positive phrase appears right before a negative reason — the speaker may have misspoken or dropped a negation.",
+      suggested_cut:
+        "Review and consider cutting the clause or clarifying with a caption note (do not remove automatically).",
+    });
+  }
+
+  const selfCorrMatch = SELF_CORRECTION_RE.exec(clean);
+  if (selfCorrMatch) {
+    const start = Math.max(0, selfCorrMatch.index - 45);
+    const end = Math.min(clean.length, selfCorrMatch.index + 95);
+    flags.push({
+      kind: "self_correction",
+      excerpt: clean.slice(start, end).trim(),
+      reason: "Speaker pauses to rephrase or correct an earlier statement.",
+      suggested_cut:
+        "Consider trimming the mistaken lead-up clause so viewers hear only the corrected statement.",
+    });
+  }
+
+  return flags;
+}
+
+/**
+ * Guard against harmful repairs: returns true only when the repaired candidate
+ * keeps or improves quality relative to the original candidate.
+ */
+export function didRepairImproveOrHoldClip(
+  original: Pick<
+    JudgedCandidate,
+    "verdict" | "editorialScore" | "standalone" | "payoff" | "singleIdea"
+  >,
+  repaired: Pick<
+    JudgedCandidate,
+    "verdict" | "editorialScore" | "standalone" | "payoff" | "singleIdea"
+  >,
+): boolean {
+  if (repaired.singleIdea === false) return false;
+  if (original.verdict === "keep" && repaired.verdict !== "keep") return false;
+  if (original.verdict === "fix" && repaired.verdict === "reject") return false;
+
+  const origScore = original.editorialScore;
+  const repScore = repaired.editorialScore;
+  if (origScore !== null && repScore !== null && repScore < origScore) {
+    return false;
+  }
+  if (
+    origScore !== null &&
+    repScore !== null &&
+    repScore === origScore &&
+    original.standalone !== null &&
+    repaired.standalone !== null &&
+    repaired.standalone < original.standalone
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Eliminates clips that make the SAME core point (conceptual duplicates even
+ * when timestamps do not overlap — e.g. two separate takes on the same claim).
+ * Prefers higher editorialScore, then clean single over remix, then higher payoff.
+ */
+export function suppressSamePointDuplicates<
+  T extends {
+    id: string;
+    title: string;
+    thesis?: string;
+    text: string;
+    startSec: number;
+    endSec: number;
+    editorialScore: number | null;
+    payoff?: number | null;
+    standalone?: number | null;
+  },
+>(
+  candidates: T[],
+  opts?: {
+    thesisJaccardThreshold?: number;
+    titleConceptJaccardThreshold?: number;
+  },
+): {
+  kept: T[];
+  rejected: RejectedCandidateRecord[];
+} {
+  const thesisThreshold = opts?.thesisJaccardThreshold ?? 0.45;
+  const titleThreshold = opts?.titleConceptJaccardThreshold ?? 0.55;
+
+  const ranked = [...candidates].sort((a, b) => {
+    const scoreDiff = (b.editorialScore ?? -1) - (a.editorialScore ?? -1);
+    if (scoreDiff !== 0) return scoreDiff;
+    const payDiff = (b.payoff ?? -1) - (a.payoff ?? -1);
+    if (payDiff !== 0) return payDiff;
+    return (b.standalone ?? -1) - (a.standalone ?? -1);
+  });
+
+  const kept: T[] = [];
+  const keptMeta: Array<{
+    item: T;
+    thesisStems: Set<string>;
+    titleStems: Set<string>;
+  }> = [];
+  const rejected: RejectedCandidateRecord[] = [];
+
+  const jaccard = (a: Set<string>, b: Set<string>): { score: number; shared: number } => {
+    if (a.size === 0 || b.size === 0) return { score: 0, shared: 0 };
+    let shared = 0;
+    for (const x of a) {
+      if (b.has(x)) shared += 1;
+    }
+    const union = a.size + b.size - shared;
+    return { score: union > 0 ? shared / union : 0, shared };
+  };
+
+  for (const cand of ranked) {
+    const candThesis = stemmedTokens(cand.thesis || "");
+    const candTitle = stemmedTokens(cand.title || "");
+
+    let dupOf: T | null = null;
+    for (const k of keptMeta) {
+      if (candThesis.size >= 3 && k.thesisStems.size >= 3) {
+        const j = jaccard(candThesis, k.thesisStems);
+        if (j.score >= thesisThreshold || (j.shared >= 3 && j.shared / Math.min(candThesis.size, k.thesisStems.size) >= 0.65)) {
+          dupOf = k.item;
+          break;
+        }
+      }
+      if (candTitle.size >= 2 && k.titleStems.size >= 2) {
+        const jt = jaccard(candTitle, k.titleStems);
+        if (jt.score >= titleThreshold && jt.shared >= 2) {
+          dupOf = k.item;
+          break;
+        }
+      }
+    }
+
+    if (dupOf) {
+      rejected.push({
+        stage: "same_point_duplicate",
+        kind: "single",
+        id: cand.id,
+        title: cand.title,
+        startSec: cand.startSec,
+        endSec: cand.endSec,
+        durationSec: Number(Math.max(0, cand.endSec - cand.startSec).toFixed(1)),
+        reason: `Makes the same core point as higher-scoring clip "${dupOf.title}" (${fmtSecSimple(dupOf.startSec)}-${fmtSecSimple(dupOf.endSec)}).`,
+      });
+      continue;
+    }
+
+    kept.push(cand);
+    keptMeta.push({ item: cand, thesisStems: candThesis, titleStems: candTitle });
+  }
+
+  return { kept, rejected };
+}
+
+function fmtSecSimple(sec: number): string {
+  const s = Math.max(0, Math.round(sec));
+  const m = Math.floor(s / 60);
+  return `${m}:${String(s % 60).padStart(2, "0")}`;
 }

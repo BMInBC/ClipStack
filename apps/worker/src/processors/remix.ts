@@ -21,6 +21,7 @@ import {
   type ClipInsertRow,
   createGroqCompletionWithRetry,
   extractJsonObject,
+  refineClipsWithProjectAudio,
   replaceDraftClipsTransactionally,
   syncProjectEditTimeline,
 } from "./analyze.js";
@@ -312,11 +313,19 @@ export async function processRemixJob(
       });
     }
 
+    // Snap newly created remix cuts against project audio so preview and export match
+    const audioSnappedClips = await refineClipsWithProjectAudio(
+      projectId,
+      clipsToInsert,
+      words,
+      durationSec,
+    );
+
     // Delete old draft clips only when we have at least one valid replacement,
     // inside a single transaction. Never delete written_assets.
     const addedCount = await replaceDraftClipsTransactionally(
       projectId,
-      clipsToInsert,
+      audioSnappedClips,
       { deleteExistingDrafts: replaceExisting },
     );
 

@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import {
   getCurrentPeriodKey,
   getEffectiveMonthlyCredits,
+  getEffectiveSeatCap,
   getImportConfig,
   isAdminEmail,
   isProjectProtectedFromFreeCleanup,
@@ -300,6 +301,10 @@ export async function GET(request: Request) {
           owner_email: String(owner?.email ?? "unknown"),
           effective_plan_tier: ownerEnt.effectivePlanTier,
           member_count: teamMemberCount.get(tid) ?? 0,
+          seat_cap: getEffectiveSeatCap(
+            ownerEnt.effectivePlanTier,
+            extraSeats,
+          ),
           credits_used_this_month: resolveOwnerUsedForAdmin(ownerId, owner),
           credit_pool_total: getEffectiveMonthlyCredits(
             ownerEnt.effectivePlanTier,
@@ -451,6 +456,14 @@ export async function GET(request: Request) {
           subject: m.subject ?? null,
           message: String(m.message ?? ""),
           source_page: m.source_page ?? null,
+          feedback_kind: m.feedback_kind ?? "contact",
+          clip_id: m.clip_id ?? null,
+          project_id: m.project_id ?? null,
+          thumb: m.thumb ?? null,
+          star_rating:
+            typeof m.star_rating === "number" ? m.star_rating : null,
+          public_consent: Boolean(m.public_consent),
+          public_approved: Boolean(m.public_approved),
           status: String(m.status ?? "unread"),
           admin_notes: m.admin_notes ?? null,
           created_at: String(m.created_at ?? ""),

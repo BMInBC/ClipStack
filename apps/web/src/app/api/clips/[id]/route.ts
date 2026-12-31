@@ -204,11 +204,25 @@ export async function PATCH(
         segments: origSegs.map((s) => ({ ...s })),
       };
     } else if (updates.segments !== undefined) {
-      nextSegments = updates.segments;
+      nextSegments = updates.segments.map((s, idx) => {
+        const prev = currentSegments[idx];
+        const startChanged =
+          !prev || Math.abs(s.start_sec - prev.start_sec) > 0.002;
+        const endChanged = !prev || Math.abs(s.end_sec - prev.end_sec) > 0.002;
+        const manualStart =
+          s.manual_start === true || prev?.manual_start === true || startChanged;
+        const manualEnd =
+          s.manual_end === true || prev?.manual_end === true || endChanged;
+        return {
+          ...s,
+          ...(manualStart ? { manual_start: true } : {}),
+          ...(manualEnd ? { manual_end: true } : {}),
+        };
+      });
       nextStartSec =
-        updates.start_sec ?? Math.min(...updates.segments.map((s) => s.start_sec));
+        updates.start_sec ?? Math.min(...nextSegments.map((s) => s.start_sec));
       nextEndSec =
-        updates.end_sec ?? Math.max(...updates.segments.map((s) => s.end_sec));
+        updates.end_sec ?? Math.max(...nextSegments.map((s) => s.end_sec));
       nextEditData = {
         ...nextEditData,
         source_range: {
@@ -225,6 +239,7 @@ export async function PATCH(
             ? { end_word_idx: s.end_word_idx }
             : {}),
           ...(s.manual_start === true ? { manual_start: true } : {}),
+          ...(s.manual_end === true ? { manual_end: true } : {}),
         })),
       };
     } else if (
@@ -247,10 +262,17 @@ export async function PATCH(
           { status: 400 },
         );
       }
-      nextEditData = updateClipRangeMs(nextEditData, startMs, endMs, targetIdx);
+      nextEditData = updateClipRangeMs(nextEditData, startMs, endMs, targetIdx, {
+        manual_start:
+          targetSegMs.manual_start === true || updates.start_ms !== undefined,
+        manual_end:
+          targetSegMs.manual_end === true || updates.end_ms !== undefined,
+      });
       nextSegments = nextEditData.segments.map((s) => ({
         start_sec: Number((s.start_ms / 1000).toFixed(3)),
         end_sec: Number((s.end_ms / 1000).toFixed(3)),
+        ...(s.manual_start === true ? { manual_start: true } : {}),
+        ...(s.manual_end === true ? { manual_end: true } : {}),
       }));
       nextStartSec = Number((nextEditData.source_range.start_ms / 1000).toFixed(3));
       nextEndSec = Number((nextEditData.source_range.end_ms / 1000).toFixed(3));
@@ -266,14 +288,27 @@ export async function PATCH(
           { status: 400 },
         );
       }
+      const prevSeg0 = currentSegments[0];
+      const manualStart =
+        prevSeg0?.manual_start === true || updates.start_sec !== undefined;
+      const manualEnd =
+        prevSeg0?.manual_end === true || updates.end_sec !== undefined;
       nextStartSec = s;
       nextEndSec = e;
-      nextSegments = [{ start_sec: s, end_sec: e }];
+      nextSegments = [
+        {
+          start_sec: s,
+          end_sec: e,
+          ...(manualStart ? { manual_start: true } : {}),
+          ...(manualEnd ? { manual_end: true } : {}),
+        },
+      ];
       nextEditData = updateClipRangeMs(
         nextEditData,
         Math.round(s * 1000),
         Math.round(e * 1000),
         0,
+        { manual_start: manualStart, manual_end: manualEnd },
       );
     }
 

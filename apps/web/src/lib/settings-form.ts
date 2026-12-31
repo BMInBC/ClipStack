@@ -3,6 +3,12 @@ import type { BrandKit, BrandKitPatch } from "@clipstack/shared";
 export const CAPTION_FONT_OPTIONS = [
   "Inter",
   "Geist",
+  "Montserrat ExtraBold",
+  "Poppins",
+  "Anton",
+  "Bebas Neue",
+  "Bangers",
+  "Luckiest Guy",
   "DejaVu Sans",
   "Liberation Sans",
 ] as const;

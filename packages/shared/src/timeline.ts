@@ -90,12 +90,20 @@ export interface TimelineSourceRangeMs {
   start_word_idx?: number;
   end_word_idx?: number;
   manual_start?: boolean;
+  manual_end?: boolean;
 }
 
 export interface TimelineWordToken {
   w: string;
   start_ms: number;
   end_ms: number;
+}
+
+export interface ClipReviewFlag {
+  kind: "possible_misspeak" | "self_correction" | "internal_contradiction";
+  excerpt: string;
+  reason: string;
+  suggested_cut: string;
 }
 
 export interface ClipEditData {
@@ -129,6 +137,7 @@ export interface ClipEditData {
   score: ClipViralityScore | null;
   platform_fit?: ClipPlatformFit | null;
   packaging: ClipPackagingData | null;
+  review_flags?: ClipReviewFlag[];
 }
 
 export interface TimelineClip {
@@ -163,6 +172,7 @@ export interface TimelineClip {
   score: ClipViralityScore | null;
   platform_fit?: ClipPlatformFit | null;
   packaging: ClipPackagingData | null;
+  review_flags?: ClipReviewFlag[];
 }
 
 export interface EditTimeline {
@@ -227,6 +237,7 @@ export function normalizeClipEditData(input: {
             ? { end_word_idx: s.end_word_idx }
             : {}),
           ...(s.manual_start === true ? { manual_start: true } : {}),
+          ...(s.manual_end === true ? { manual_end: true } : {}),
         }))
       : Array.isArray(raw.segments) && raw.segments.length > 0
         ? raw.segments.map((s) => ({
@@ -239,6 +250,7 @@ export function normalizeClipEditData(input: {
               ? { end_word_idx: s.end_word_idx }
               : {}),
             ...(s.manual_start === true ? { manual_start: true } : {}),
+            ...(s.manual_end === true ? { manual_end: true } : {}),
           }))
         : [
             {
@@ -370,6 +382,9 @@ export function normalizeClipEditData(input: {
     score: raw.score ?? null,
     platform_fit: raw.platform_fit ?? null,
     packaging: raw.packaging ?? null,
+    ...(Array.isArray(raw.review_flags) && raw.review_flags.length > 0
+      ? { review_flags: raw.review_flags }
+      : {}),
   };
 }
 
@@ -378,15 +393,35 @@ export function updateClipRangeMs(
   startMs: number,
   endMs: number,
   segmentIndex = 0,
+  manualFlags?: { manual_start?: boolean; manual_end?: boolean },
 ): ClipEditData {
   const safeStart = Math.max(0, Math.round(startMs));
   const safeEnd = Math.max(safeStart + 200, Math.round(endMs));
   const segments =
     editData.segments.length > 0
-      ? editData.segments.map((s, idx) =>
-          idx === segmentIndex ? { start_ms: safeStart, end_ms: safeEnd } : { ...s },
-        )
-      : [{ start_ms: safeStart, end_ms: safeEnd }];
+      ? editData.segments.map((s, idx) => {
+          if (idx !== segmentIndex) return { ...s };
+          const manualStart =
+            manualFlags?.manual_start ??
+            (s.manual_start === true || safeStart !== s.start_ms);
+          const manualEnd =
+            manualFlags?.manual_end ??
+            (s.manual_end === true || safeEnd !== s.end_ms);
+          return {
+            start_ms: safeStart,
+            end_ms: safeEnd,
+            ...(manualStart ? { manual_start: true } : {}),
+            ...(manualEnd ? { manual_end: true } : {}),
+          };
+        })
+      : [
+          {
+            start_ms: safeStart,
+            end_ms: safeEnd,
+            ...(manualFlags?.manual_start ? { manual_start: true } : {}),
+            ...(manualFlags?.manual_end ? { manual_end: true } : {}),
+          },
+        ];
 
   return {
     ...editData,

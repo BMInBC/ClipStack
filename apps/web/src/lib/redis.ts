@@ -1,6 +1,10 @@
 import { Queue } from "bullmq";
 import { Redis } from "ioredis";
-import { QUEUE_MEDIA_FAST, QUEUE_MEDIA_RENDER } from "@clipstack/shared";
+import {
+  QUEUE_MEDIA_FAST,
+  QUEUE_MEDIA_RENDER,
+  renderCancelRedisKey,
+} from "@clipstack/shared";
 
 function getRedisUrl(): string {
   return process.env.REDIS_URL || "redis://localhost:6379";
@@ -183,6 +187,95 @@ export async function getClipRenderQueueState(
   const delayed = delayedJobs.find(matchClip);
   if (delayed) return { state: "delayed", jobId: delayed.id };
   return { state: "none" };
+}
+
+export async function clearClipRenderCancellation(clipId: string): Promise<void> {
+  try {
+    const conn = getSharedQueueRedisConnection();
+    await withQueueTimeout(
+      conn.del(renderCancelRedisKey(clipId)),
+      "Clearing render cancel flag",
+      3000,
+    );
+  } catch {
+    // Best effort — individual exportEventId keys are unique per render
+  }
+}
+
+/**
+ * Signals cancellation for a clip render in Redis (for active workers) and
+ * removes any waiting/delayed BullMQ jobs for this clip from the render queue.
+ */
+export async function cancelClipRenderInQueue(
+  clipId: string,
+  exportEventId?: string | null,
+): Promise<{ removedQueuedJobs: number; hadActiveJob: boolean }> {
+  const conn = getSharedQueueRedisConnection();
+  const ttlSec = 900; // 15 minutes
+  try {
+    const ops: Array<Promise<unknown>> = [
+      conn.set(renderCancelRedisKey(clipId), "1", "EX", ttlSec),
+    ];
+    if (exportEventId) {
+      ops.push(
+        conn.set(
+          renderCancelRedisKey(clipId, exportEventId),
+          "1",
+          "EX",
+          ttlSec,
+        ),
+      );
+    }
+    await withQueueTimeout(Promise.all(ops), "Setting render cancel flag", 5000);
+  } catch (err) {
+    console.warn(
+      `[redis] Could not set render cancel flag for clip ${clipId}:`,
+      err instanceof Error ? err.message : String(err),
+    );
+  }
+
+  let removedQueuedJobs = 0;
+  let hadActiveJob = false;
+  try {
+    const queue = getMediaRenderQueue();
+    const [activeJobs, waitingJobs, delayedJobs] = await withQueueTimeout(
+      Promise.all([
+        queue.getJobs(["active"], 0, 100),
+        queue.getJobs(["waiting", "prioritized"], 0, 200),
+        queue.getJobs(["delayed"], 0, 200),
+      ]),
+      "Inspecting render queue for cancellation",
+      5000,
+    );
+
+    const matchClip = (job: { name?: string; data?: unknown }) => {
+      if (job.name !== "render") return false;
+      const data = job.data as { clipId?: unknown } | undefined;
+      return data?.clipId === clipId;
+    };
+
+    if (activeJobs.some(matchClip)) {
+      hadActiveJob = true;
+    }
+
+    const queuedMatches = [...waitingJobs, ...delayedJobs].filter(matchClip);
+    for (const job of queuedMatches) {
+      try {
+        await job.remove();
+        removedQueuedJobs += 1;
+      } catch {
+        // Job may have transitioned to active right as we removed it; cancel flag handles it
+        hadActiveJob = true;
+      }
+    }
+  } catch (err) {
+    console.warn(
+      `[redis] Could not remove queued render jobs for clip ${clipId}:`,
+      err instanceof Error ? err.message : String(err),
+    );
+  }
+
+  return { removedQueuedJobs, hadActiveJob };
 }
 
 export const PIPELINE_JOB_NAMES = ["ingest", "transcribe", "analyze"] as const;

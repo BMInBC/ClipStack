@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -5,11 +6,15 @@ import { UnrecoverableError } from "bullmq";
 import {
   type AspectRatio,
   type BrandKit,
+  BUNDLED_CAPTION_FONTS,
   canUseAspectRatio,
   canUseExportResolution,
+  CAPTION_PRESETS,
+  type CaptionPresetId,
   type ClipEditData,
   type ClipSegment,
   computeClipExportSignature,
+  computeSafeSegmentFadeIn,
   computeSafeSegmentFadeOut,
   type CropConfig,
   type CropKeyframe,
@@ -32,6 +37,7 @@ import {
   normalizeClipSegments,
   rectNormToPixelCrop,
   type ReframeKeyframe,
+  renderCancelRedisKey,
   type RenderJobPayload,
   resolveUserSubscriptionEntitlement,
   type SplitScreenPlan,
@@ -44,6 +50,7 @@ import {
   withFirestoreRetry,
 } from "@clipstack/shared/firestore";
 import {
+  deleteObjectsFromS3,
   downloadObjectToFile,
   getJsonFromS3,
   uploadFileToS3,
@@ -61,8 +68,46 @@ import {
   trackMovingSubjectInVideo,
   trackSpeakerInVideo,
 } from "../face-tracker.js";
-import { escapeFilterPath, runFfmpeg, runFfprobe } from "../ffmpeg.js";
-import { publishProjectEventBestEffort } from "../redis.js";
+import {
+  escapeFilterPath,
+  FfmpegCancelledError,
+  runFfmpeg,
+  runFfprobe,
+} from "../ffmpeg.js";
+import { publishProjectEventBestEffort, pubRedis } from "../redis.js";
+
+export async function isClipRenderCancelled(
+  clipId: string,
+  exportEventId?: string | null,
+): Promise<boolean> {
+  try {
+    const keys = [renderCancelRedisKey(clipId)];
+    if (exportEventId) {
+      keys.push(renderCancelRedisKey(clipId, exportEventId));
+    }
+    const vals = await pubRedis.mget(...keys);
+    if (vals.some((v) => v === "1")) return true;
+  } catch {
+    // Fall back to Firestore check on transient Redis issue
+  }
+  try {
+    const snap = await db.collection(COLLECTIONS.clips).doc(clipId).get();
+    if (!snap.exists) return true;
+    const d = snap.data() as Record<string, unknown>;
+    const st = String(d.status ?? "");
+    if (st !== "queued" && st !== "rendering") return true;
+    if (
+      exportEventId &&
+      typeof d.active_render_id === "string" &&
+      d.active_render_id !== exportEventId
+    ) {
+      return true;
+    }
+  } catch {
+    // Do not falsely cancel on transient Firestore read error
+  }
+  return false;
+}
 
 function computeLogoOverlayCoords(
   position: LogoOverlayPosition,
@@ -104,6 +149,7 @@ export interface BuildRenderFfmpegArgsOptions {
   cropYExpr: string;
   fadeOutMs?: number | null;
   transitions?: ClipEditData["transitions"];
+  segmentSpeechStartSecs?: Array<number | null>;
   segmentSpeechEndSecs?: Array<number | null>;
   splitScreenPlan?: SplitScreenPlan | null;
   sourceWidth?: number;
@@ -249,6 +295,7 @@ export function buildRenderFfmpegArgs(
     cropYExpr,
     fadeOutMs,
     transitions,
+    segmentSpeechStartSecs,
     segmentSpeechEndSecs,
     splitScreenPlan,
     sourceWidth,
@@ -321,20 +368,27 @@ export function buildRenderFfmpegArgs(
     }
 
     if (hasAudio && segDur > 0.15) {
-      // Post-speech fade-out only: never fade while the final spoken word (or its 120ms vocal tail) is active
+      // Very short fades placed strictly outside the first and last spoken words
+      const safeFadeIn = computeSafeSegmentFadeIn(words, seg, {
+        desiredFadeInSec: 0.01,
+        actualSpeechStartSec: segmentSpeechStartSecs?.[0] ?? null,
+      });
       const configuredFadeOutSec =
-        fadeOutMs && fadeOutMs > 20
-          ? Math.min(0.12, fadeOutMs / 1000)
-          : 0.06;
+        fadeOutMs && fadeOutMs > 10
+          ? Math.min(0.035, fadeOutMs / 1000)
+          : 0.02;
       const safeFadeOut = computeSafeSegmentFadeOut(words, seg, {
         desiredFadeOutSec: configuredFadeOutSec,
         actualSpeechEndSec: segmentSpeechEndSecs?.[0] ?? null,
       });
+      const fadeInFilter = safeFadeIn.applyFade
+        ? `,afade=t=in:st=0:d=${safeFadeIn.fadeInDurSec.toFixed(3)}:curve=hsin`
+        : "";
       const fadeOutFilter = safeFadeOut.applyFade
         ? `,afade=t=out:st=${safeFadeOut.fadeOutStartSec.toFixed(3)}:d=${safeFadeOut.fadeOutDurSec.toFixed(3)}:curve=qsin`
         : "";
       filterParts.push(
-        `[0:a]asetpts=PTS-STARTPTS,loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000,afade=t=in:st=0:d=0.025:curve=hsin${fadeOutFilter}[aout]`,
+        `[0:a]asetpts=PTS-STARTPTS,loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000${fadeInFilter}${fadeOutFilter}[aout]`,
       );
       args.push(
         "-filter_complex",
@@ -403,21 +457,25 @@ export function buildRenderFfmpegArgs(
               : null;
 
           const maxHalfDur = Math.max(0.01, segDur / 3);
-          const fadeInDur = isFirst
-            ? 0.025
+          const desiredFadeInSec = isFirst
+            ? 0.01
             : prevTransition?.mode === "audio_crossfade"
-              ? Math.min(maxHalfDur, ((prevTransition.crossfade_ms ?? 80) / 1000) / 2)
-              : 0.015;
+              ? Math.min(0.02, maxHalfDur, ((prevTransition.crossfade_ms ?? 40) / 1000) / 2)
+              : 0.01;
 
           const desiredFadeOutSec = isLast
-            ? fadeOutMs && fadeOutMs > 20
-              ? Math.min(0.12, fadeOutMs / 1000)
-              : 0.06
+            ? fadeOutMs && fadeOutMs > 10
+              ? Math.min(0.035, fadeOutMs / 1000)
+              : 0.02
             : nextTransition?.mode === "audio_crossfade"
-              ? Math.min(maxHalfDur, ((nextTransition.crossfade_ms ?? 80) / 1000) / 2)
+              ? Math.min(0.025, maxHalfDur, ((nextTransition.crossfade_ms ?? 40) / 1000) / 2)
               : 0.0;
 
-          // Guarantee no automatic fade-out starts before the detected final spoken word (or measured acoustic speech stop)
+          // Guarantee fades are very short and strictly outside the first and last spoken words
+          const safeFadeIn = computeSafeSegmentFadeIn(words, seg, {
+            desiredFadeInSec,
+            actualSpeechStartSec: segmentSpeechStartSecs?.[idx] ?? null,
+          });
           const safeFadeOut = computeSafeSegmentFadeOut(words, seg, {
             desiredFadeOutSec,
             actualSpeechEndSec: segmentSpeechEndSecs?.[idx] ?? null,
@@ -427,11 +485,14 @@ export function buildRenderFfmpegArgs(
             prevTransition?.mode === "audio_crossfade" ? "qsin" : "hsin";
           const fadeOutCurve =
             isLast || nextTransition?.mode === "audio_crossfade" ? "qsin" : "hsin";
+          const fadeInFilter = safeFadeIn.applyFade
+            ? `,afade=t=in:st=0:d=${safeFadeIn.fadeInDurSec.toFixed(3)}:curve=${fadeInCurve}`
+            : "";
           const fadeOutFilter = safeFadeOut.applyFade
-            ? `,afade=t=out:st=${Math.max(fadeInDur, safeFadeOut.fadeOutStartSec).toFixed(3)}:d=${safeFadeOut.fadeOutDurSec.toFixed(3)}:curve=${fadeOutCurve}`
+            ? `,afade=t=out:st=${Math.max(safeFadeIn.fadeInDurSec, safeFadeOut.fadeOutStartSec).toFixed(3)}:d=${safeFadeOut.fadeOutDurSec.toFixed(3)}:curve=${fadeOutCurve}`
             : "";
           filterParts.push(
-            `[${idx}:a]asetpts=PTS-STARTPTS,afade=t=in:st=0:d=${fadeInDur.toFixed(3)}:curve=${fadeInCurve}${fadeOutFilter}[a${idx}]`,
+            `[${idx}:a]asetpts=PTS-STARTPTS${fadeInFilter}${fadeOutFilter}[a${idx}]`,
           );
         } else {
           filterParts.push(`[${idx}:a]asetpts=PTS-STARTPTS[a${idx}]`);
@@ -775,6 +836,7 @@ export async function processRenderJob(
               ? { end_word_idx: s.end_word_idx }
               : {}),
             ...(s.manual_start === true ? { manual_start: true } : {}),
+            ...(s.manual_end === true ? { manual_end: true } : {}),
           }))
         : normalizeClipSegments(
             Number.parseFloat(row.start_sec),
@@ -829,6 +891,16 @@ export async function processRenderJob(
         percent: 100,
         timestamp: new Date().toISOString(),
       });
+      return;
+    }
+
+    const exportEventId = payload.exportEventId ?? null;
+    const uploadedStagedKeys: string[] = [];
+
+    if (await isClipRenderCancelled(clipId, exportEventId)) {
+      console.log(
+        `[worker:render] clip=${clipId} was cancelled before rendering started — skipping`,
+      );
       return;
     }
 
@@ -890,6 +962,7 @@ export async function processRenderJob(
     // so video, audio, captions, and crop tracking share the exact same finalized timings.
     const {
       segments,
+      speechStartSecs,
       speechEndSecs,
       diagnostics,
     } = await resolveAudioAwareSegments({
@@ -1062,7 +1135,39 @@ export async function processRenderJob(
       writeFile(srtPath, finalSrt, "utf8"),
     ]);
 
-    const fontsDir = process.env.FONTS_DIR || "/app/fonts";
+    const resolvedFontsDir = [
+      process.env.FONTS_DIR?.trim(),
+      path.resolve(process.cwd(), "fonts"),
+      path.resolve(process.cwd(), "apps/worker/fonts"),
+      "/app/fonts",
+    ].find((dir): dir is string => Boolean(dir && existsSync(dir)));
+    if (!resolvedFontsDir) {
+      throw new Error(
+        "Bundled caption fonts directory not found. Set FONTS_DIR or bundle apps/worker/fonts before rendering.",
+      );
+    }
+    const activeStyleId = editData.captions.style_id || row.caption_preset;
+    const matchedCustom = brandKit.customStyles?.find(
+      (s) => s.id === activeStyleId,
+    );
+    const matchedPreset =
+      activeStyleId in CAPTION_PRESETS
+        ? CAPTION_PRESETS[activeStyleId as CaptionPresetId]
+        : CAPTION_PRESETS.karaoke_lime;
+    const requiredFontFamily =
+      matchedCustom?.fontName || matchedPreset.fontName || brandKit.fontName;
+    const bundledSpec = BUNDLED_CAPTION_FONTS.find(
+      (f) => f.family.toLowerCase() === requiredFontFamily.trim().toLowerCase(),
+    );
+    if (bundledSpec) {
+      const expectedFontFile = path.join(resolvedFontsDir, bundledSpec.fileName);
+      if (!existsSync(expectedFontFile)) {
+        throw new Error(
+          `Required caption font "${bundledSpec.family}" (${bundledSpec.fileName}) is missing from ${resolvedFontsDir}. Refusing to render with a fallback font.`,
+        );
+      }
+    }
+    const fontsDir = resolvedFontsDir;
 
     const targetAspectNumeric =
       aspectRatio === "1:1" ? 1 : aspectRatio === "16:9" ? 16 / 9 : 9 / 16;
@@ -1167,6 +1272,7 @@ export async function processRenderJob(
       cropYExpr,
       fadeOutMs: editData.audio?.fade_out_ms ?? null,
       transitions: editData.transitions,
+      segmentSpeechStartSecs: speechStartSecs,
       segmentSpeechEndSecs: speechEndSecs,
       splitScreenPlan: activeSplitScreenPlan,
       sourceWidth,
@@ -1176,50 +1282,97 @@ export async function processRenderJob(
     const totalUs = totalDurationSec * 1_000_000;
     let lastEmitAt = 0;
 
-    await runFfmpeg({
-      args,
-      timeoutMs: resolution === "4k" ? 12 * 60 * 1000 : 6 * 60 * 1000,
-      onProgressUs: (outTimeUs) => {
-        const now = Date.now();
-        if (now - lastEmitAt < 500) return;
-        lastEmitAt = now;
-        const percent = Math.min(
-          98,
-          Math.max(1, Math.round((outTimeUs / totalUs) * 100)),
-        );
-        void publishProjectEventBestEffort({
-          type: "clip.progress",
-          projectId,
-          clipId,
-          status: "rendering",
-          percent,
-          timestamp: new Date().toISOString(),
-        });
-      },
-    });
+    if (await isClipRenderCancelled(clipId, exportEventId)) {
+      throw new FfmpegCancelledError("Export cancelled before FFmpeg started");
+    }
 
-    const outputKey = `outputs/${projectId}/${clipId}.mp4`;
-    const srtKey = `outputs/${projectId}/${clipId}.srt`;
+    const ffmpegAbort = new AbortController();
+    const cancelPoll = setInterval(() => {
+      void isClipRenderCancelled(clipId, exportEventId).then((cancelled) => {
+        if (cancelled && !ffmpegAbort.signal.aborted) {
+          ffmpegAbort.abort();
+        }
+      });
+    }, 750);
+
+    try {
+      await runFfmpeg({
+        args,
+        timeoutMs: resolution === "4k" ? 12 * 60 * 1000 : 6 * 60 * 1000,
+        signal: ffmpegAbort.signal,
+        onProgressUs: (outTimeUs) => {
+          const now = Date.now();
+          if (now - lastEmitAt < 500) return;
+          lastEmitAt = now;
+          const percent = Math.min(
+            98,
+            Math.max(1, Math.round((outTimeUs / totalUs) * 100)),
+          );
+          void publishProjectEventBestEffort({
+            type: "clip.progress",
+            projectId,
+            clipId,
+            status: "rendering",
+            percent,
+            timestamp: new Date().toISOString(),
+          });
+        },
+      });
+    } finally {
+      clearInterval(cancelPoll);
+    }
+
+    if (await isClipRenderCancelled(clipId, exportEventId)) {
+      throw new FfmpegCancelledError("Export cancelled before upload");
+    }
+
+    // Stage uploads under a unique suffix so cancelling during/after upload
+    // never overwrites an existing completed export file in R2.
+    const renderSuffix = exportEventId
+      ? exportEventId.slice(0, 12)
+      : String(Date.now());
+    const outputKey = `outputs/${projectId}/${clipId}-${renderSuffix}.mp4`;
+    const srtKey = `outputs/${projectId}/${clipId}-${renderSuffix}.srt`;
+    uploadedStagedKeys.push(outputKey, srtKey);
 
     await Promise.all([
       uploadFileToS3(outputKey, outputPath, "video/mp4"),
       uploadFileToS3(srtKey, srtPath, "application/x-subrip"),
     ]);
 
+    if (await isClipRenderCancelled(clipId, exportEventId)) {
+      await deleteObjectsFromS3([outputKey, srtKey]).catch(() => {});
+      console.log(
+        `[worker:render] clip=${clipId} cancelled during upload — deleted staged R2 files`,
+      );
+      return;
+    }
+
     const clipRef = db.collection(COLLECTIONS.clips).doc(clipId);
-    await withFirestoreRetry(
+    const committed = await withFirestoreRetry(
       () =>
         db.runTransaction(async (tx) => {
           const latest = await tx.get(clipRef);
-          const latestData = (latest.exists ? latest.data() : {}) as Record<
-            string,
-            unknown
-          >;
+          if (!latest.exists) return false;
+          const latestData = latest.data() as Record<string, unknown>;
+          const latestStatus = String(latestData.status ?? "");
+          const latestActiveId =
+            typeof latestData.active_render_id === "string"
+              ? latestData.active_render_id
+              : null;
+          if (
+            (latestStatus !== "rendering" && latestStatus !== "queued") ||
+            (exportEventId && latestActiveId && latestActiveId !== exportEventId)
+          ) {
+            return false;
+          }
           const latestEdit =
             (latestData.edit_data as Partial<ClipEditData> | null) ?? {};
           const latestReframe = latestEdit.reframe ?? editData.reframe;
           tx.update(clipRef, {
             status: "completed",
+            active_render_id: null,
+            render_cancelled_at: null,
             error_message: null,
             output_r2_key: outputKey,
             srt_r2_key: srtKey,
@@ -1233,9 +1386,18 @@ export async function processRenderJob(
               },
             },
           });
+          return true;
         }),
       { label: `render:complete:${clipId}` },
     );
+
+    if (!committed) {
+      await deleteObjectsFromS3([outputKey, srtKey]).catch(() => {});
+      console.log(
+        `[worker:render] clip=${clipId} cancelled right before commit — deleted staged R2 files and preserved prior export`,
+      );
+      return;
+    }
 
     await publishProjectEventBestEffort({
       type: "clip.progress",
@@ -1246,6 +1408,12 @@ export async function processRenderJob(
       timestamp: new Date().toISOString(),
     });
   } catch (err) {
+    if (err instanceof FfmpegCancelledError) {
+      console.log(
+        `[worker:render] clip=${clipId} cancelled cleanly — freeing worker`,
+      );
+      return;
+    }
     const rawMessage = err instanceof Error ? err.message : String(err);
     const retryable = isRetryableRenderError(err);
     const willRetry = retryable && !isFinalAttempt;

@@ -283,6 +283,7 @@ export const clipSegmentSchema = z
     start_word_idx: z.number().int().nonnegative().optional(),
     end_word_idx: z.number().int().nonnegative().optional(),
     manual_start: z.boolean().optional(),
+    manual_end: z.boolean().optional(),
     start_phrase: z.string().trim().max(200).optional(),
     end_phrase: z.string().trim().max(200).optional(),
   })
@@ -494,7 +495,48 @@ export const founderMessageCreateSchema = z.object({
   website: z.string().max(200).optional(),
 });
 
+export const inAppFeedbackCreateSchema = z
+  .object({
+    feedbackKind: z.enum([
+      "clip_download",
+      "milestone_review",
+      "general_feedback",
+    ]),
+    clipId: z.string().trim().max(120).optional().nullable(),
+    projectId: z.string().trim().max(120).optional().nullable(),
+    thumb: z.enum(["up", "down"]).optional().nullable(),
+    starRating: z.number().int().min(1).max(5).optional().nullable(),
+    comment: z.string().trim().max(4000).optional().default(""),
+    publicConsent: z.boolean().optional().default(false),
+    sourcePage: z.string().trim().max(120).optional(),
+    website: z.string().max(200).optional(),
+  })
+  .superRefine((data, ctx) => {
+    const hasRating =
+      data.thumb === "up" ||
+      data.thumb === "down" ||
+      (typeof data.starRating === "number" &&
+        data.starRating >= 1 &&
+        data.starRating <= 5);
+    const hasComment = data.comment.trim().length > 0;
+    if (!hasRating && !hasComment) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["comment"],
+        message: "Please select a rating or write a short comment.",
+      });
+    }
+    if (data.feedbackKind === "milestone_review" && !data.starRating) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["starRating"],
+        message: "Please choose a 1 to 5 star rating.",
+      });
+    }
+  });
+
 export const adminFounderMessageUpdateSchema = z.object({
-  status: z.enum(["unread", "read", "replied", "archived"]),
+  status: z.enum(["unread", "read", "replied", "archived"]).optional(),
   adminNotes: z.string().trim().max(1000).optional(),
+  publicApproved: z.boolean().optional(),
 });

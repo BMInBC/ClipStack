@@ -6,7 +6,7 @@ import {
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { isBachsConfigured } from "@/lib/bachs";
 import { COLLECTIONS, db } from "@/lib/db";
-import { getUserPlanAndCreditSummary } from "@/lib/workspace";
+import { getUserWorkspaceSummaries } from "@/lib/workspace";
 
 export async function GET(request: Request) {
   try {
@@ -14,9 +14,10 @@ export async function GET(request: Request) {
     if (auth.response) return auth.response;
     const user = auth.user;
 
-    // Resolve summary first so expired subscriptions are downgraded transactionally
-    // before reading the refreshed user record.
-    const summary = await getUserPlanAndCreditSummary(user.id);
+    // Resolve personal + team summaries (personal is always the user's own
+    // subscription, credits, and seat cap — never masked by a team they joined).
+    const workspaces = await getUserWorkspaceSummaries(user.id);
+    const summary = workspaces.personal;
 
     const [userSnap, eventsSnap] = await Promise.all([
       db.collection(COLLECTIONS.users).doc(user.id).get(),
@@ -93,6 +94,7 @@ export async function GET(request: Request) {
         canCancel,
       },
       planSummary: summary,
+      teamPlanSummary: workspaces.team,
       history,
     });
   } catch (err) {

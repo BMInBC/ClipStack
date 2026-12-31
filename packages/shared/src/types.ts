@@ -73,7 +73,118 @@ export type CaptionPresetId =
   | "bold_amber"
   | "emerald_box"
   | "viral_pop"
-  | "punch_pill";
+  | "punch_pill"
+  | "spotlight_box"
+  | "slam_single"
+  | "tall_cinema"
+  | "whisper_lower"
+  | "comic_burst"
+  | "arcade_pop";
+
+export interface BundledCaptionFont {
+  /** Exact TrueType family name matched by both CSS @font-face and libass */
+  family: string;
+  label: string;
+  fileName: string;
+  weight: number;
+  license: "OFL-1.1" | "Apache-2.0" | "DejaVu" | "Liberation";
+  commercialUseAllowed: true;
+  /** Approximate character width / fontSize ratio for overflow fit math */
+  widthRatio: number;
+}
+
+export const BUNDLED_CAPTION_FONTS: readonly BundledCaptionFont[] = [
+  {
+    family: "Inter",
+    label: "Inter",
+    fileName: "Inter-Bold.ttf",
+    weight: 700,
+    license: "OFL-1.1",
+    commercialUseAllowed: true,
+    widthRatio: 0.56,
+  },
+  {
+    family: "Geist",
+    label: "Geist",
+    fileName: "Geist-Bold.ttf",
+    weight: 700,
+    license: "OFL-1.1",
+    commercialUseAllowed: true,
+    widthRatio: 0.56,
+  },
+  {
+    family: "Montserrat ExtraBold",
+    label: "Montserrat ExtraBold",
+    fileName: "Montserrat-ExtraBold.ttf",
+    weight: 800,
+    license: "OFL-1.1",
+    commercialUseAllowed: true,
+    widthRatio: 0.62,
+  },
+  {
+    family: "Poppins",
+    label: "Poppins Bold",
+    fileName: "Poppins-Bold.ttf",
+    weight: 700,
+    license: "OFL-1.1",
+    commercialUseAllowed: true,
+    widthRatio: 0.58,
+  },
+  {
+    family: "Anton",
+    label: "Anton",
+    fileName: "Anton-Regular.ttf",
+    weight: 400,
+    license: "OFL-1.1",
+    commercialUseAllowed: true,
+    widthRatio: 0.48,
+  },
+  {
+    family: "Bebas Neue",
+    label: "Bebas Neue",
+    fileName: "BebasNeue-Regular.ttf",
+    weight: 400,
+    license: "OFL-1.1",
+    commercialUseAllowed: true,
+    widthRatio: 0.45,
+  },
+  {
+    family: "Bangers",
+    label: "Bangers",
+    fileName: "Bangers-Regular.ttf",
+    weight: 400,
+    license: "OFL-1.1",
+    commercialUseAllowed: true,
+    widthRatio: 0.48,
+  },
+  {
+    family: "Luckiest Guy",
+    label: "Luckiest Guy",
+    fileName: "LuckiestGuy-Regular.ttf",
+    weight: 400,
+    license: "Apache-2.0",
+    commercialUseAllowed: true,
+    widthRatio: 0.6,
+  },
+  {
+    family: "DejaVu Sans",
+    label: "DejaVu Sans",
+    fileName: "DejaVuSans-Bold.ttf",
+    weight: 700,
+    license: "DejaVu",
+    commercialUseAllowed: true,
+    widthRatio: 0.58,
+  },
+  {
+    family: "Liberation Sans",
+    label: "Liberation Sans",
+    fileName: "LiberationSans-Bold.ttf",
+    weight: 700,
+    license: "Liberation",
+    commercialUseAllowed: true,
+    widthRatio: 0.56,
+  },
+] as const;
 
 export type TranscriptTimingGranularity = "word" | "segment" | "none";
 
@@ -149,7 +260,18 @@ export interface CaptionPresetConfig {
   bold: boolean;
   borderStyle: 1 | 3;
   uppercase?: boolean;
+  lowercase?: boolean;
   popAnimation?: boolean;
+  /** Optional bundled font family override for signature presets (existing 6 omit this to preserve Brand Kit inheritance). */
+  fontName?: string;
+  /** Relative font size multiplier vs base Brand Kit fontSize (default 1.0). */
+  fontSizeScale?: number;
+  /** Override words per line (e.g. 1 for one-big-word-at-a-time). */
+  wordsPerLineOverride?: number;
+  /** Optional boxed highlight background color behind the currently spoken word. */
+  activeWordBoxHex?: string;
+  /** Marks curated styles surfaced in the picker's "Recommended" section. */
+  recommended?: boolean;
 }
 
 export const CAPTION_PRESETS: Record<CaptionPresetId, CaptionPresetConfig> = {
@@ -164,6 +286,77 @@ export const CAPTION_PRESETS: Record<CaptionPresetId, CaptionPresetConfig> = {
     shadowDepth: 2,
     bold: true,
     borderStyle: 1,
+    recommended: true,
+  },
+  spotlight_box: {
+    id: "spotlight_box",
+    label: "Spotlight Box",
+    description: "Boxed coral highlight on the spoken word in Montserrat ExtraBold",
+    primaryHex: "#FFFFFF",
+    secondaryHex: "#FFFFFF",
+    outlineHex: "#000000",
+    outlineWidth: 4,
+    shadowDepth: 2,
+    bold: false,
+    borderStyle: 1,
+    uppercase: true,
+    fontName: "Montserrat ExtraBold",
+    fontSizeScale: 0.96,
+    wordsPerLineOverride: 3,
+    activeWordBoxHex: "#F2503F",
+    recommended: true,
+  },
+  slam_single: {
+    id: "slam_single",
+    label: "Single Slam",
+    description: "One giant Anton word at a time with bold outline and pop",
+    primaryHex: "#FFD400",
+    secondaryHex: "#FFFFFF",
+    outlineHex: "#000000",
+    outlineWidth: 7,
+    shadowDepth: 3,
+    bold: false,
+    borderStyle: 1,
+    uppercase: true,
+    popAnimation: true,
+    fontName: "Anton",
+    fontSizeScale: 1.32,
+    wordsPerLineOverride: 1,
+    recommended: true,
+  },
+  tall_cinema: {
+    id: "tall_cinema",
+    label: "Tall Cinema",
+    description: "Condensed Bebas Neue headlines with soft shadow and coral highlight",
+    primaryHex: "#FF6B4A",
+    secondaryHex: "#FFF8E7",
+    outlineHex: "#000000",
+    outlineWidth: 3,
+    shadowDepth: 4,
+    bold: false,
+    borderStyle: 1,
+    uppercase: true,
+    fontName: "Bebas Neue",
+    fontSizeScale: 1.22,
+    wordsPerLineOverride: 4,
+    recommended: true,
+  },
+  whisper_lower: {
+    id: "whisper_lower",
+    label: "Soft Lowercase",
+    description: "Minimal lowercase Poppins with soft shadow and clean editorial contrast",
+    primaryHex: "#FFFFFF",
+    secondaryHex: "#CBD5E1",
+    outlineHex: "#0F0F11",
+    outlineWidth: 1,
+    shadowDepth: 4,
+    bold: true,
+    borderStyle: 1,
+    lowercase: true,
+    fontName: "Poppins",
+    fontSizeScale: 0.88,
+    wordsPerLineOverride: 4,
+    recommended: true,
   },
   clean_white: {
     id: "clean_white",
@@ -229,6 +422,40 @@ export const CAPTION_PRESETS: Record<CaptionPresetId, CaptionPresetConfig> = {
     uppercase: true,
     popAnimation: true,
   },
+  comic_burst: {
+    id: "comic_burst",
+    label: "Comic Burst",
+    description: "Punchy Bangers lettering with heavy black outline and bright yellow pop",
+    primaryHex: "#FFE600",
+    secondaryHex: "#FFFFFF",
+    outlineHex: "#000000",
+    outlineWidth: 7,
+    shadowDepth: 4,
+    bold: false,
+    borderStyle: 1,
+    uppercase: true,
+    popAnimation: true,
+    fontName: "Bangers",
+    fontSizeScale: 1.2,
+    wordsPerLineOverride: 3,
+  },
+  arcade_pop: {
+    id: "arcade_pop",
+    label: "Arcade Pop",
+    description: "Playful Luckiest Guy display type with bold outline and lime pop",
+    primaryHex: "#A3FF12",
+    secondaryHex: "#FFFFFF",
+    outlineHex: "#111111",
+    outlineWidth: 7,
+    shadowDepth: 4,
+    bold: false,
+    borderStyle: 1,
+    uppercase: true,
+    popAnimation: true,
+    fontName: "Luckiest Guy",
+    fontSizeScale: 1.04,
+    wordsPerLineOverride: 2,
+  },
 };
 
 export interface CropKeyframe {
@@ -279,6 +506,8 @@ export interface ClipSegment {
   end_word_idx?: number;
   /** True when the user explicitly set this segment's start (blocks auto snapping/repair). */
   manual_start?: boolean;
+  /** True when the user explicitly set this segment's end (blocks auto snapping/repair). */
+  manual_end?: boolean;
 }
 
 export type RemixMode = "mix" | "single" | "both";
@@ -304,6 +533,7 @@ export function normalizeClipSegments(
           ? { end_word_idx: s.end_word_idx }
           : {}),
         ...(s.manual_start === true ? { manual_start: true } : {}),
+        ...(s.manual_end === true ? { manual_end: true } : {}),
       }))
       .filter(
         (s) =>
@@ -477,10 +707,17 @@ export interface RemixJobPayload {
 export interface RenderJobPayload {
   projectId: string;
   clipId: string;
+  exportEventId?: string;
   assContent?: string;
   resolution?: ExportResolution;
   aspectRatio?: AspectRatio;
   timelineClip?: TimelineClip;
+}
+
+export function renderCancelRedisKey(clipId: string, exportEventId?: string | null): string {
+  return exportEventId
+    ? `clipstack:render:cancel:${clipId}:${exportEventId}`
+    : `clipstack:render:cancel:${clipId}`;
 }
 
 export const DEFAULT_FREE_MEDIA_RETENTION_DAYS = 30;

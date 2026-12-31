@@ -1,6 +1,7 @@
 import type { SplitScreenShotPlan } from "./split-screen.js";
 import {
   type BrandKit,
+  BUNDLED_CAPTION_FONTS,
   CAPTION_PRESETS,
   type CaptionPresetId,
   type ClipSegment,
@@ -8,6 +9,55 @@ import {
   normalizeClipSegments,
   type WordToken,
 } from "./types.js";
+
+/**
+ * Returns the approximate average glyph width ratio for a bundled font family,
+ * shared between the ASS exporter and the web studio preview for long-word fit.
+ */
+export function getCaptionFontWidthRatio(fontName: string): number {
+  const lower = fontName.trim().toLowerCase();
+  const hit = BUNDLED_CAPTION_FONTS.find(
+    (f) => f.family.toLowerCase() === lower || f.label.toLowerCase() === lower,
+  );
+  return hit?.widthRatio ?? 0.56;
+}
+
+/**
+ * Computes a fitted font size so a caption line (including a single very long word)
+ * never overflows the horizontal safe area in 9:16, 1:1, or 16:9.
+ */
+export function computeFittedCaptionFontSize(params: {
+  text: string;
+  baseFontSize: number;
+  fontName: string;
+  playResX: number;
+  marginLR?: number;
+  minFontSize?: number;
+}): number {
+  const clean = params.text.trim();
+  if (!clean) return params.baseFontSize;
+  const marginLR = params.marginLR ?? Math.round(params.playResX * 0.065);
+  const maxWidth = Math.max(200, params.playResX - marginLR * 2);
+  const ratio = getCaptionFontWidthRatio(params.fontName);
+  const estimated = clean.length * params.baseFontSize * ratio;
+  if (estimated <= maxWidth) return params.baseFontSize;
+  const minSize = params.minFontSize ?? Math.max(20, Math.round(params.baseFontSize * 0.45));
+  return Math.max(minSize, Math.floor((maxWidth / (clean.length * ratio))));
+}
+
+/**
+ * Applies a caption preset's casing transform (uppercase / lowercase / natural).
+ */
+export function formatCaptionWordText(
+  word: string,
+  preset: { uppercase?: boolean; lowercase?: boolean },
+  isCustomStyle: boolean,
+): string {
+  if (isCustomStyle) return word;
+  if (preset.uppercase) return word.toUpperCase();
+  if (preset.lowercase) return word.toLowerCase();
+  return word;
+}
 
 /**
  * Converts a standard RGB hex color (#RRGGBB) and optional alpha (00 opaque -> FF transparent)
@@ -172,17 +222,39 @@ export function generateAssCaptions(options: GenerateAssOptions): string {
 
   // Resolve colors & typography:
   // 1) Matched Brand Kit custom style (via style_id),
-  // 2) Default karaoke_lime inherits Brand Kit palette,
-  // 3) Otherwise built-in preset palette.
-  const fontName = customStyle?.fontName || mergedKit.fontName;
-  const baseFontSize = customStyle?.fontSize || mergedKit.fontSize;
-  const scaleFactor = playResY / 1920;
+  // 2) Built-in preset with its own signature font (new styles),
+  // 3) Existing presets inherit Brand Kit font (and karaoke_lime inherits Brand Kit palette).
+  const isCustomStyle = Boolean(customStyle);
+  const fontName =
+    customStyle?.fontName || preset.fontName || mergedKit.fontName;
+  const fontSizeScale = isCustomStyle ? 1 : (preset.fontSizeScale ?? 1);
+  const baseFontSize = Math.round(
+    (customStyle?.fontSize || mergedKit.fontSize) * fontSizeScale,
+  );
+  // Use min(playResY/1920, playResX/1080) blended so 16:9 (1920x1080) and 1:1 (1080x1080)
+  // keep comfortable proportions without giant or tiny captions.
+  const scaleFactor =
+    playResY >= playResX
+      ? playResY / 1920
+      : Math.max(0.56, playResY / 1920);
   const scaledFontSize = Math.max(24, Math.round(baseFontSize * scaleFactor));
+  const marginLR = Math.max(36, Math.round(playResX * 0.065));
   const scaledMarginV = Math.max(
     40,
     Math.round(mergedKit.marginV * Math.min(1.5, scaleFactor)),
   );
-  const borderStyle = customStyle?.borderStyle ?? preset.borderStyle;
+  const useActiveWordBox = Boolean(!isCustomStyle && preset.activeWordBoxHex);
+  const borderStyle = useActiveWordBox
+    ? 3
+    : (customStyle?.borderStyle ?? preset.borderStyle);
+  const scaledOutline = Math.max(
+    0,
+    Math.round(preset.outlineWidth * Math.max(0.65, scaleFactor)),
+  );
+  const scaledShadow = Math.max(
+    0,
+    Math.round(preset.shadowDepth * Math.max(0.65, scaleFactor)),
+  );
 
   const primaryHex =
     customStyle?.primaryHex ??
@@ -192,14 +264,21 @@ export function generateAssCaptions(options: GenerateAssOptions): string {
     (presetKey === "karaoke_lime" ? mergedKit.secondaryHex : preset.secondaryHex);
   const outlineHex =
     customStyle?.outlineHex ??
-    (presetKey === "karaoke_lime" ? mergedKit.outlineHex : preset.outlineHex);
+    (useActiveWordBox
+      ? preset.activeWordBoxHex!
+      : presetKey === "karaoke_lime"
+        ? mergedKit.outlineHex
+        : preset.outlineHex);
 
   // In ASS karaoke (\k), SecondaryColour is the color BEFORE the syllable is sung,
   // and PrimaryColour is the color AFTER/AS the syllable is highlighted.
   const primaryColor = hexToAssColor(primaryHex, "00");
   const secondaryColor = hexToAssColor(secondaryHex, "00");
-  const outlineColor = hexToAssColor(outlineHex, borderStyle === 3 ? "28" : "00");
-  const backColor = hexToAssColor("#000000", "80");
+  const outlineColor = hexToAssColor(
+    outlineHex,
+    useActiveWordBox ? "00" : borderStyle === 3 ? "28" : "00",
+  );
+  const backColor = hexToAssColor("#000000", useActiveWordBox ? "FF" : "80");
 
   const normalizedSegments = normalizeClipSegments(
     clipStartSec,
@@ -222,7 +301,15 @@ export function generateAssCaptions(options: GenerateAssOptions): string {
           return { ...token, s, e };
         })
       : rebased;
-  const wordsPerLine = Math.max(1, Math.min(10, mergedKit.wordsPerLine || 4));
+  const wordsPerLine = Math.max(
+    1,
+    Math.min(
+      10,
+      (!isCustomStyle && preset.wordsPerLineOverride) ||
+        mergedKit.wordsPerLine ||
+        4,
+    ),
+  );
 
   const lines: WordToken[][] = [];
   for (let i = 0; i < shiftedRebased.length; i += wordsPerLine) {
@@ -235,8 +322,8 @@ export function generateAssCaptions(options: GenerateAssOptions): string {
 
   const extraStyles = useShotPlacements
     ? [
-        `Style: CenterSeam,${fontName},${scaledFontSize},${primaryColor},${secondaryColor},${outlineColor},${backColor},${preset.bold ? -1 : 0},0,0,0,100,100,0,0,${borderStyle},${preset.outlineWidth},${preset.shadowDepth},5,72,72,0,1`,
-        `Style: TopSafe,${fontName},${scaledFontSize},${primaryColor},${secondaryColor},${outlineColor},${backColor},${preset.bold ? -1 : 0},0,0,0,100,100,0,0,${borderStyle},${preset.outlineWidth},${preset.shadowDepth},8,72,72,${topMarginV},1`,
+        `Style: CenterSeam,${fontName},${scaledFontSize},${primaryColor},${secondaryColor},${outlineColor},${backColor},${preset.bold ? -1 : 0},0,0,0,100,100,0,0,${borderStyle},${scaledOutline},${scaledShadow},5,${marginLR},${marginLR},0,1`,
+        `Style: TopSafe,${fontName},${scaledFontSize},${primaryColor},${secondaryColor},${outlineColor},${backColor},${preset.bold ? -1 : 0},0,0,0,100,100,0,0,${borderStyle},${scaledOutline},${scaledShadow},8,${marginLR},${marginLR},${topMarginV},1`,
       ]
     : [];
 
@@ -251,7 +338,7 @@ export function generateAssCaptions(options: GenerateAssOptions): string {
     "",
     "[V4+ Styles]",
     "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-    `Style: Default,${fontName},${scaledFontSize},${primaryColor},${secondaryColor},${outlineColor},${backColor},${preset.bold ? -1 : 0},0,0,0,100,100,0,0,${borderStyle},${preset.outlineWidth},${preset.shadowDepth},2,72,72,${scaledMarginV},1`,
+    `Style: Default,${fontName},${scaledFontSize},${primaryColor},${secondaryColor},${outlineColor},${backColor},${preset.bold ? -1 : 0},0,0,0,100,100,0,0,${borderStyle},${scaledOutline},${scaledShadow},2,${marginLR},${marginLR},${scaledMarginV},1`,
     ...extraStyles,
     "",
     "[Events]",
@@ -274,9 +361,70 @@ export function generateAssCaptions(options: GenerateAssOptions): string {
         ? Math.min(rawLineEnd, nextFirstWord.s)
         : rawLineEnd;
 
+    let lineStyle = "Default";
+    if (useShotPlacements && splitScreenShots) {
+      const midSec = (lineStart + lineEnd) / 2;
+      const matchShot =
+        splitScreenShots.find(
+          (s) => midSec >= s.start_sec - 1e-4 && midSec <= s.end_sec + 1e-4,
+        ) ??
+        (midSec < splitScreenShots[0]!.start_sec
+          ? splitScreenShots[0]!
+          : splitScreenShots[splitScreenShots.length - 1]!);
+      if (matchShot.caption_placement === "seam") {
+        lineStyle = "CenterSeam";
+      } else if (matchShot.caption_placement === "top") {
+        lineStyle = "TopSafe";
+      }
+    }
+
+    const formattedWords = lineWords.map((w) =>
+      formatCaptionWordText(w.w, preset, isCustomStyle),
+    );
+    const fullLineText = formattedWords.join(" ");
+    const fittedFontSize = computeFittedCaptionFontSize({
+      text: fullLineText,
+      baseFontSize: scaledFontSize,
+      fontName,
+      playResX,
+      marginLR,
+    });
+    const fitPrefix =
+      fittedFontSize < scaledFontSize ? `{\\fs${fittedFontSize}}` : "";
+
+    if (useActiveWordBox) {
+      // Boxed active-word highlight (e.g. Spotlight Box):
+      // Emit one Dialogue slice per spoken word so ONLY the active word carries
+      // the solid coral box (\3a&H00&), while inactive words keep transparent boxes (\3a&HFF&).
+      const boxBord = Math.max(6, Math.round(10 * Math.max(0.65, scaleFactor)));
+      for (let activeIdx = 0; activeIdx < lineWords.length; activeIdx++) {
+        const activeWord = lineWords[activeIdx]!;
+        const sliceStart = activeIdx === 0 ? lineStart : activeWord.s;
+        const nextWordInLine = lineWords[activeIdx + 1];
+        const sliceEnd = nextWordInLine
+          ? Math.min(lineEnd, Math.max(sliceStart + 0.02, nextWordInLine.s))
+          : lineEnd;
+        if (sliceEnd <= sliceStart) continue;
+
+        const parts = formattedWords.map((txt, idx) => {
+          const escaped = escapeAssText(txt);
+          const sep = idx < formattedWords.length - 1 ? " " : "";
+          if (idx === activeIdx) {
+            return `{\\1c${primaryColor}\\3c${outlineColor}\\3a&H00&\\bord${boxBord}\\shad0}${escaped}{\\3a&HFF&\\bord0}${sep}`;
+          }
+          return `{\\1c${secondaryColor}\\3a&HFF&\\bord0\\shad${scaledShadow}}${escaped}${sep}`;
+        });
+        events.push(
+          `Dialogue: 0,${formatAssTimestamp(sliceStart)},${formatAssTimestamp(sliceEnd)},${lineStyle},,0,0,0,,${fitPrefix}${parts.join("")}`,
+        );
+      }
+      continue;
+    }
+
     let cursorCs = Math.round(lineStart * 100);
     const segments: string[] = [];
-    if (preset.popAnimation && !customStyle) {
+    if (fitPrefix) segments.push(fitPrefix);
+    if (preset.popAnimation && !isCustomStyle) {
       // Snappy scale bounce-in for viral short-form captions
       segments.push("{\\fscx86\\fscy86\\t(0,90,\\fscx108\\fscy108)\\t(90,175,\\fscx100\\fscy100)}");
     }
@@ -296,28 +444,10 @@ export function generateAssCaptions(options: GenerateAssOptions): string {
 
       const wordDurCs = Math.max(1, wordEndCs - cursorCs);
       const suffix = idx < lineWords.length - 1 ? " " : "";
-      const renderedWord =
-        preset.uppercase && !customStyle ? word.w.toUpperCase() : word.w;
+      const renderedWord = formattedWords[idx]!;
       segments.push(`{\\k${wordDurCs}}${escapeAssText(renderedWord)}${suffix}`);
 
       cursorCs += wordDurCs;
-    }
-
-    let lineStyle = "Default";
-    if (useShotPlacements && splitScreenShots) {
-      const midSec = (lineStart + lineEnd) / 2;
-      const matchShot =
-        splitScreenShots.find(
-          (s) => midSec >= s.start_sec - 1e-4 && midSec <= s.end_sec + 1e-4,
-        ) ??
-        (midSec < splitScreenShots[0]!.start_sec
-          ? splitScreenShots[0]!
-          : splitScreenShots[splitScreenShots.length - 1]!);
-      if (matchShot.caption_placement === "seam") {
-        lineStyle = "CenterSeam";
-      } else if (matchShot.caption_placement === "top") {
-        lineStyle = "TopSafe";
-      }
     }
 
     events.push(

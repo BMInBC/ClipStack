@@ -234,6 +234,7 @@ export default function DashboardPage() {
     reportRemovedTeamNotice,
     activeWorkspaceId,
     setActiveWorkspaceId,
+    refreshSession,
   } = useAuth();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const activeSseRef = useRef<Map<string, EventSource>>(new Map());
@@ -508,6 +509,7 @@ export default function DashboardPage() {
             }
             if (payload.status === "ready" || payload.status === "failed") {
               void fetchProjects();
+              void refreshSession();
             }
           }
         } catch {
@@ -516,7 +518,7 @@ export default function DashboardPage() {
       };
       activeSseRef.current.set(proj.id, es);
     }
-  }, [projects, fetchProjects]);
+  }, [projects, fetchProjects, refreshSession]);
 
   useEffect(() => {
     const map = activeSseRef.current;
@@ -1037,8 +1039,13 @@ export default function DashboardPage() {
                           </span>
                         </p>
                         <p className="mt-1.5 text-xs text-[#6f6f6d]">
-                          Supports MP4, MOV, MKV, and WebM • 10 MiB S3 parallel
-                          chunked upload
+                          Supports MP4, MOV, MKV, and WebM • Up to{" "}
+                          {Math.round(
+                            (planSummary?.planConfig?.maxImportFileSizeBytes ??
+                              1024 * 1024 * 1024) /
+                              (1024 * 1024 * 1024),
+                          )}{" "}
+                          GiB resumable upload
                         </p>
                       </div>
                     )}

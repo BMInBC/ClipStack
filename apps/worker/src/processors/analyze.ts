@@ -1,3 +1,6 @@
+import { rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import Groq from "groq-sdk";
 import { z } from "zod";
 import {
@@ -33,10 +36,12 @@ import {
 } from "../credits.js";
 import { COLLECTIONS, newId, nowIso } from "@clipstack/shared/firestore";
 import {
+  downloadObjectToFile,
   editTimelineBlobKey,
   getJsonFromS3,
   putJsonToS3,
 } from "@clipstack/shared/storage";
+import { resolveAudioAwareSegments } from "../audio-boundaries.js";
 import { db } from "../db.js";
 import { type GroqCallFn, runClippingPipelineV2 } from "./pipeline-v2.js";
 import {
@@ -1385,6 +1390,94 @@ export interface ClipInsertRow {
 }
 
 /**
+ * Best-effort audio-aware boundary snapping for newly generated clips using the
+ * project's proxy (or source) audio so Studio preview and exported MP4 share
+ * identical cut starts/ends (lead-in, quietest point, and tail). Never throws;
+ * falls back cleanly to transcript-snapped segments if media is unavailable.
+ */
+export async function refineClipsWithProjectAudio(
+  projectId: string,
+  clips: ClipInsertRow[],
+  words: WordToken[],
+  sourceDurationSec: number | null,
+): Promise<ClipInsertRow[]> {
+  if (clips.length === 0 || words.length === 0) return clips;
+  let tempPath: string | null = null;
+  try {
+    const projSnap = await db.collection(COLLECTIONS.projects).doc(projectId).get();
+    if (!projSnap.exists) return clips;
+    const proj = projSnap.data() as Record<string, unknown>;
+    const mediaKey =
+      (typeof proj.proxy_r2_key === "string" && proj.proxy_r2_key) ||
+      (typeof proj.source_r2_key === "string" && proj.source_r2_key) ||
+      null;
+    if (!mediaKey) return clips;
+
+    tempPath = path.join(os.tmpdir(), `clipstack-snap-${projectId}-${Date.now()}.mp4`);
+    await downloadObjectToFile(mediaKey, tempPath);
+
+    const refined: ClipInsertRow[] = [];
+    for (const clip of clips) {
+      if (!Array.isArray(clip.segments) || clip.segments.length === 0) {
+        refined.push(clip);
+        continue;
+      }
+      const { segments: snappedSegs } = await resolveAudioAwareSegments({
+        sourcePath: tempPath,
+        hasAudio: true,
+        words,
+        rawSegments: clip.segments,
+        sourceDurationSec,
+      });
+      if (snappedSegs.length === 0) {
+        refined.push(clip);
+        continue;
+      }
+      const nextStart = Math.min(...snappedSegs.map((s) => s.start_sec));
+      const nextEnd = Math.max(...snappedSegs.map((s) => s.end_sec));
+      const segsMs = snappedSegs.map((s) => ({
+        start_ms: Math.max(0, Math.round(s.start_sec * 1000)),
+        end_ms: Math.max(Math.round(s.start_sec * 1000) + 200, Math.round(s.end_sec * 1000)),
+        ...(typeof s.start_word_idx === "number" ? { start_word_idx: s.start_word_idx } : {}),
+        ...(typeof s.end_word_idx === "number" ? { end_word_idx: s.end_word_idx } : {}),
+        ...(s.manual_start === true ? { manual_start: true } : {}),
+        ...(s.manual_end === true ? { manual_end: true } : {}),
+      }));
+      refined.push({
+        ...clip,
+        start_sec: nextStart,
+        end_sec: nextEnd,
+        segments: snappedSegs,
+        edit_data: {
+          ...clip.edit_data,
+          source_range: {
+            start_ms: Math.min(...segsMs.map((s) => s.start_ms)),
+            end_ms: Math.max(...segsMs.map((s) => s.end_ms)),
+          },
+          segments: segsMs,
+          original_source_range: {
+            start_ms: Math.min(...segsMs.map((s) => s.start_ms)),
+            end_ms: Math.max(...segsMs.map((s) => s.end_ms)),
+          },
+          original_segments: segsMs.map((s) => ({ ...s })),
+        },
+      });
+    }
+    return refined;
+  } catch (err) {
+    console.warn(
+      `[worker:analyze] Best-effort audio boundary snapping skipped for project ${projectId}:`,
+      err instanceof Error ? err.message : err,
+    );
+    return clips;
+  } finally {
+    if (tempPath) {
+      await rm(tempPath, { force: true }).catch(() => {});
+    }
+  }
+}
+
+/**
  * Replaces draft clips with valid new clips inside a single DB transaction.
  * Never touches completed/rendering/queued clips, never deletes written_assets,
  * and never deletes existing drafts when `newClips` is empty.
@@ -1677,7 +1770,13 @@ export async function processAnalyzeJob(
         });
       }
 
-      await replaceDraftClipsTransactionally(projectId, clipsToInsert);
+      const audioSnappedClips = await refineClipsWithProjectAudio(
+        projectId,
+        clipsToInsert,
+        words,
+        durationSec,
+      );
+      await replaceDraftClipsTransactionally(projectId, audioSnappedClips);
     } else {
       const apiKey = process.env.GROQ_API_KEY?.trim();
       if (!apiKey && !options?.callGroq) {
@@ -1798,6 +1897,9 @@ export async function processAnalyzeJob(
             ...(clip.titleOptions
               ? { title_options: clip.titleOptions, title_edited: false }
               : {}),
+            ...(clip.reviewFlags && clip.reviewFlags.length > 0
+              ? { review_flags: clip.reviewFlags }
+              : {}),
           },
           startSec: clip.startSec,
           endSec: clip.endSec,
@@ -1908,7 +2010,13 @@ export async function processAnalyzeJob(
         );
         return;
       }
-      await replaceDraftClipsTransactionally(projectId, clipsToInsert);
+      const audioSnappedClips = await refineClipsWithProjectAudio(
+        projectId,
+        clipsToInsert,
+        words,
+        durationSec,
+      );
+      await replaceDraftClipsTransactionally(projectId, audioSnappedClips);
 
       if (v2.selectedClips.length === 0) {
         readyLabel = "no clips found";

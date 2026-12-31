@@ -36,6 +36,12 @@ RUN cp -f /app/apps/worker/fonts/*.ttf /app/fonts/ 2>/dev/null || true \
   && fc-list | grep -qi "Geist" \
   && fc-list | grep -qi "DejaVu Sans" \
   && fc-list | grep -qi "Liberation Sans" \
+  && fc-list | grep -qi "Montserrat ExtraBold" \
+  && fc-list | grep -qi "Poppins" \
+  && fc-list | grep -qi "Anton" \
+  && fc-list | grep -qi "Bebas Neue" \
+  && fc-list | grep -qi "Bangers" \
+  && fc-list | grep -qi "Luckiest Guy" \
   && pnpm --filter @clipstack/shared build \
   && pnpm --filter @clipstack/worker build
 

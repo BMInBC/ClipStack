@@ -977,7 +977,7 @@ export function LandingPageClient() {
                 key: "starter",
                 dark: false,
                 popular: true,
-                desc: "Everything to publish professionally. Paste links, 1080p, commercial use, Brand Kits, 2 seats.",
+                desc: `Everything to publish professionally. Paste links, ${PLAN_CONFIG.starter.maxExportResolution.toUpperCase()}, commercial use, Brand Kits, ${PLAN_CONFIG.starter.baseSeats} seats.`,
                 listLead: "Everything in Free, plus:",
                 footLabel: "Best For",
                 footValue: "Creators & duos",
@@ -1008,7 +1008,7 @@ export function LandingPageClient() {
                 key: "pro",
                 dark: true,
                 popular: false,
-                desc: "Everything in Starter, plus 4K export and moving-subject tracking. 5 seats.",
+                desc: `Everything in Starter, plus ${PLAN_CONFIG.pro.maxExportResolution.toUpperCase()} export and moving-subject tracking. ${PLAN_CONFIG.pro.baseSeats} seats.`,
                 listLead: "Everything in Starter, plus:",
                 footLabel: "Best For",
                 footValue: "Studios & teams",
@@ -1018,7 +1018,7 @@ export function LandingPageClient() {
                     included: true,
                   },
                   {
-                    label: `${PLAN_CONFIG.pro.baseSeats} seats (+$${EXTRA_SEAT_CONFIG.priceUsd}/mo extra seat)`,
+                    label: `${PLAN_CONFIG.pro.baseSeats} seats · Shared team workspace`,
                     included: true,
                   },
                   {

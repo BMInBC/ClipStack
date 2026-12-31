@@ -5,9 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import {
+  computeSafeSegmentFadeIn,
   generateAssCaptions,
   generateSrtCaptions,
   getSegmentsTotalDuration,
+  resolveAudibleSegmentEndSec,
   type WordToken,
 } from "@clipstack/shared";
 import { resolveAudioAwareSegments } from "../src/audio-boundaries.js";
@@ -267,5 +269,97 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     assert.ok(srt.includes("done."));
     assert.ok(!srt.includes("Avoid"));
     assert.ok(!srt.includes("illusion"));
+  });
+
+  it("pulls late Whisper word starts back to the quietest point ~0.10s before acoustic onset with short outside-word fade-in", async () => {
+    // Reproduces the "consistency" -> "sistency" bug:
+    //   0.00..1.20s  440Hz tone ("do.")
+    //   1.20..2.00s  800ms silence
+    //   2.00..3.60s  660Hz tone ("Consistency is what...") — actual acoustic start is 2.00s,
+    //                but Whisper reports "Consistency" starting late at 2.35s (+350ms late!)
+    const lateStartSrc = path.join(workDir, "late-whisper-start.mp4");
+    await runFfmpeg({
+      args: [
+        "-y",
+        "-f", "lavfi", "-i", "color=c=black:size=320x240:rate=30:d=4",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=1.20,volume=-12dB",
+        "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono:d=0.80",
+        "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=44100:duration=1.60,volume=-12dB",
+        "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono:d=0.40",
+        "-filter_complex", "[1:a][2:a][3:a][4:a]concat=n=4:v=0:a=1[a]",
+        "-map", "0:v", "-map", "[a]",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k",
+        lateStartSrc,
+      ],
+    });
+
+    const words: WordToken[] = [
+      { w: "do.", s: 0.2, e: 1.2, granularity: "word" },
+      // Whisper reports start 350ms late (2.35s instead of 2.00s)
+      { w: "Consistency", s: 2.35, e: 2.85, granularity: "word" },
+      { w: "works.", s: 2.9, e: 3.55, granularity: "word" },
+    ];
+
+    const rawSegments = [
+      { start_sec: 2.23, end_sec: 3.65, start_word_idx: 1, end_word_idx: 2 },
+    ];
+
+    const probe = await runFfprobe(lateStartSrc);
+    const { segments, speechStartSecs, diagnostics } = await resolveAudioAwareSegments({
+      sourcePath: lateStartSrc,
+      hasAudio: true,
+      words,
+      rawSegments,
+      sourceDurationSec: probe.durationSec,
+    });
+
+    assert.equal(diagnostics[0]!.startStrategy, "audio_onset_silence");
+    // Must pull start before acoustic onset 2.00s (~0.06..0.15s lead-in) and strictly after prevWord 1.20s
+    assert.ok(segments[0]!.start_sec >= 1.84 && segments[0]!.start_sec <= 1.97,
+      `Expected ~0.10s lead-in before 2.00s onset, got ${segments[0]!.start_sec}`);
+    assert.ok(speechStartSecs[0] !== null && Math.abs(speechStartSecs[0]! - 2.0) < 0.08,
+      `Expected detected acoustic onset near 2.00s, got ${speechStartSecs[0]}`);
+
+    const fadeIn = computeSafeSegmentFadeIn(words, segments[0]!, {
+      desiredFadeInSec: 0.01,
+      actualSpeechStartSec: speechStartSecs[0],
+    });
+    assert.equal(fadeIn.applyFade, true);
+    assert.ok(fadeIn.fadeInDurSec <= 0.012);
+    // Fade-in must finish strictly BEFORE the acoustic onset of "Consistency"
+    assert.ok(segments[0]!.start_sec + fadeIn.fadeInDurSec < speechStartSecs[0]!);
+  });
+
+  it("never overrides manually set start or end timestamps", async () => {
+    const words: WordToken[] = [
+      { w: "Keep", s: 0.2, e: 0.8, granularity: "word" },
+      { w: "real", s: 0.9, e: 1.4, granularity: "word" },
+      { w: "urgency", s: 1.45, e: 2.0, granularity: "word" },
+      { w: "but", s: 2.0, e: 3.3, granularity: "word" },
+    ];
+    const manualSeg = {
+      start_sec: 0.42,
+      end_sec: 1.88,
+      start_word_idx: 0,
+      end_word_idx: 2,
+      manual_start: true,
+      manual_end: true,
+    };
+
+    const probe = await runFfprobe(earlyTsSrc);
+    const { segments, diagnostics } = await resolveAudioAwareSegments({
+      sourcePath: earlyTsSrc,
+      hasAudio: true,
+      words,
+      rawSegments: [manualSeg],
+      sourceDurationSec: probe.durationSec,
+    });
+
+    assert.equal(diagnostics[0]!.startStrategy, "manual");
+    assert.equal(diagnostics[0]!.strategy, "manual");
+    assert.equal(segments[0]!.start_sec, 0.42);
+    assert.equal(segments[0]!.end_sec, 1.88);
+    assert.equal(resolveAudibleSegmentEndSec(words, manualSeg), 1.88);
   });
 });

@@ -145,16 +145,30 @@ export async function runFfprobe(
   });
 }
 
+export class FfmpegCancelledError extends Error {
+  readonly code = "RENDER_CANCELLED";
+  constructor(message = "FFmpeg render cancelled") {
+    super(message);
+    this.name = "FfmpegCancelledError";
+  }
+}
+
 export interface RunFfmpegOptions {
   args: string[];
   timeoutMs?: number;
   onProgressUs?: (outTimeUs: number) => void;
+  /** Optional external AbortSignal to immediately stop FFmpeg on user cancellation. */
+  signal?: AbortSignal;
 }
 
 export async function runFfmpeg(options: RunFfmpegOptions): Promise<void> {
-  const { args, timeoutMs = 5 * 60 * 1000, onProgressUs } = options;
+  const { args, timeoutMs = 5 * 60 * 1000, onProgressUs, signal } = options;
+  if (signal?.aborted) {
+    throw new FfmpegCancelledError();
+  }
   const controller = new AbortController();
   let timedOut = false;
+  let cancelled = false;
 
   return new Promise((resolve, reject) => {
     const child = spawn("ffmpeg", args, {
@@ -165,10 +179,28 @@ export async function runFfmpeg(options: RunFfmpegOptions): Promise<void> {
     let stderr = "";
     let stdoutBuffer = "";
     let settled = false;
+    const onExternalAbort = () => {
+      cancelled = true;
+      controller.abort();
+      const forceKill = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // process already exited
+        }
+      }, 2000);
+      forceKill.unref?.();
+    };
+    if (signal) {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (signal) {
+        signal.removeEventListener("abort", onExternalAbort);
+      }
       fn();
     };
 
@@ -209,6 +241,10 @@ export async function runFfmpeg(options: RunFfmpegOptions): Promise<void> {
     });
 
     child.on("error", (err) => {
+      if (cancelled) {
+        finish(() => reject(new FfmpegCancelledError()));
+        return;
+      }
       if (timedOut) {
         const timeoutErr = new Error(
           `ffmpeg timed out after ${Math.round(timeoutMs / 1000)}s`,
@@ -221,6 +257,10 @@ export async function runFfmpeg(options: RunFfmpegOptions): Promise<void> {
     });
 
     child.on("close", (code) => {
+      if (cancelled) {
+        finish(() => reject(new FfmpegCancelledError()));
+        return;
+      }
       if (timedOut) {
         const timeoutErr = new Error(
           `ffmpeg timed out after ${Math.round(timeoutMs / 1000)}s`,

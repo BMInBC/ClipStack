@@ -28,9 +28,29 @@ export async function PATCH(
       return NextResponse.json({ error: "Message not found" }, { status: 404 });
     }
     const existing = snap.data() as Record<string, unknown>;
-    const patch: Record<string, unknown> = { status: parsed.data.status };
+    const patch: Record<string, unknown> = {};
+    if (parsed.data.status !== undefined) {
+      patch.status = parsed.data.status;
+    }
     if (parsed.data.adminNotes !== undefined) {
       patch.admin_notes = parsed.data.adminNotes;
+    }
+    if (parsed.data.publicApproved !== undefined) {
+      if (parsed.data.publicApproved === true && existing.public_consent !== true) {
+        return NextResponse.json(
+          {
+            error:
+              "Cannot approve for public display because the user did not grant public consent.",
+          },
+          { status: 400 },
+        );
+      }
+      patch.public_approved = parsed.data.publicApproved;
+    }
+    if (Object.keys(patch).length === 0) {
+      return NextResponse.json({
+        message: { id: snap.id, ...existing },
+      });
     }
     await ref.update(patch);
 

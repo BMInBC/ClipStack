@@ -46,6 +46,7 @@ interface BillingStatusResponse {
     usedCreditsThisMonth: number;
     remainingCredits: number;
     seatCap: number;
+    periodKey?: string;
   };
   history: Array<{
     id: string;
@@ -217,7 +218,7 @@ function buildPlanChecklist(tier: PlanTier): PlanFeatureItem[] {
       label:
         cfg.baseSeats === 1
           ? "1 seat"
-          : `${cfg.baseSeats} seats (+${formatUsd(EXTRA_SEAT_CONFIG.priceUsd)}/mo extra seat w/ ${EXTRA_SEAT_CONFIG.monthlyCredits} cr)`,
+          : `${cfg.baseSeats} team seats`,
       included: true,
     },
     {
@@ -519,8 +520,11 @@ export default function BillingPage() {
                 </div>
                 <p className="mt-1.5 text-xs leading-relaxed text-text-muted">
                   {data.planSummary.remainingCredits} /{" "}
-                  {data.planSummary.monthlyCreditsTotal} credits remaining this
-                  month • {data.planSummary.seatCap} seat
+                  {data.planSummary.monthlyCreditsTotal} credits remaining{" "}
+                  {data.planSummary.periodKey?.startsWith("sub_")
+                    ? "this billing period"
+                    : "this month"}{" "}
+                  • {data.planSummary.seatCap} seat
                   {data.planSummary.seatCap === 1 ? "" : "s"} • max{" "}
                   {PLAN_CONFIG[sub.planTier].maxExportResolution.toUpperCase()}{" "}
                   exports

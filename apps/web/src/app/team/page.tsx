@@ -179,7 +179,7 @@ export default function TeamPage() {
             "Invite was saved, but the email could not be sent. Use Copy invite to share it manually.",
         );
       }
-      await loadTeam();
+      await Promise.all([loadTeam(), refreshSession()]);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to invite member");
     } finally {
@@ -293,7 +293,7 @@ export default function TeamPage() {
           : prev,
       );
       setStatusMsg("Invite revoked. Seat freed.");
-      await loadTeam();
+      await Promise.all([loadTeam(), refreshSession()]);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to revoke invite");
     } finally {
@@ -314,7 +314,7 @@ export default function TeamPage() {
       });
       const json = (await res.json()) as { error?: string };
       if (!res.ok) throw new Error(json.error || "Failed to update member");
-      await loadTeam();
+      await Promise.all([loadTeam(), refreshSession()]);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Update failed");
     }
@@ -328,7 +328,7 @@ export default function TeamPage() {
       });
       const json = (await res.json()) as { error?: string };
       if (!res.ok) throw new Error(json.error || "Failed to remove member");
-      await loadTeam();
+      await Promise.all([loadTeam(), refreshSession()]);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Remove failed");
     }
@@ -364,7 +364,7 @@ export default function TeamPage() {
                 </strong>{" "}
                 •{" "}
                 {summary
-                  ? `${summary.remainingCredits} of ${summary.monthlyCreditsTotal} credits left this month (${summary.periodKey})`
+                  ? `${summary.remainingCredits} of ${summary.monthlyCreditsTotal} credits left ${summary.periodKey.startsWith("sub_") ? "this billing period" : `this month (${summary.periodKey})`}`
                   : ""}
               </p>
             </div>
@@ -458,8 +458,7 @@ export default function TeamPage() {
                           Pro ({PLAN_CONFIG.pro.baseSeats} seats,{" "}
                           {PLAN_CONFIG.pro.monthlyCredits} credits/month) unlock
                           shared team projects, member roles, invites, and a
-                          single shared credit pool. Extra seats add +1 seat and +
-                          {EXTRA_SEAT_CONFIG.monthlyCredits} credits each.
+                          single shared credit pool.
                         </p>
                       </div>
                     </div>

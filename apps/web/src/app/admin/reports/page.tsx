@@ -44,6 +44,13 @@ interface AdminFounderMessageRow {
   subject: string | null;
   message: string;
   source_page: string | null;
+  feedback_kind?: "contact" | "clip_download" | "milestone_review" | "general_feedback";
+  clip_id?: string | null;
+  project_id?: string | null;
+  thumb?: "up" | "down" | null;
+  star_rating?: number | null;
+  public_consent?: boolean;
+  public_approved?: boolean;
   status: "unread" | "read" | "replied" | "archived";
   admin_notes: string | null;
   created_at: string;
@@ -518,7 +525,10 @@ export default function AdminReportsPage() {
 
   const handleUpdateMessageStatus = async (
     messageId: string,
-    status: "read" | "replied" | "archived",
+    patch: {
+      status?: "read" | "replied" | "archived";
+      publicApproved?: boolean;
+    },
   ) => {
     setBusyId(messageId);
     setErrorMsg(null);
@@ -526,7 +536,7 @@ export default function AdminReportsPage() {
       const res = await fetch(`/api/admin/messages/${messageId}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status }),
+        body: JSON.stringify(patch),
       });
       const data = (await res.json()) as { error?: string };
       if (!res.ok) throw new Error(data.error || "Failed to update message");
@@ -1490,6 +1500,49 @@ export default function AdminReportsPage() {
                               >
                                 {m.sender_email}
                               </a>
+                              {m.thumb && (
+                                <span
+                                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                    m.thumb === "up"
+                                      ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                      : "bg-red-500/15 text-red-700 dark:text-red-300"
+                                  }`}
+                                >
+                                  {m.thumb === "up" ? "👍 Thumbs up" : "👎 Thumbs down"}
+                                </span>
+                              )}
+                              {typeof m.star_rating === "number" && (
+                                <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                                  {"★".repeat(m.star_rating)}
+                                  {"☆".repeat(Math.max(0, 5 - m.star_rating))}{" "}
+                                  {m.star_rating}/5
+                                </span>
+                              )}
+                              {m.clip_id && (
+                                <span className="font-mono-tech rounded-full border border-surface-border bg-surface-card px-2 py-0.5 text-[10px] text-text-muted">
+                                  clip: {m.clip_id.slice(0, 8)}
+                                </span>
+                              )}
+                              {m.public_consent ? (
+                                <span
+                                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                    m.public_approved
+                                      ? "bg-emerald-500/20 text-emerald-700 dark:text-emerald-300"
+                                      : "bg-sky-500/15 text-sky-700 dark:text-sky-300"
+                                  }`}
+                                >
+                                  {m.public_approved
+                                    ? "Public: Approved"
+                                    : "Public consent given"}
+                                </span>
+                              ) : (
+                                m.feedback_kind &&
+                                m.feedback_kind !== "contact" && (
+                                  <span className="rounded-full bg-surface-card px-2 py-0.5 text-[10px] text-text-muted">
+                                    Private only
+                                  </span>
+                                )
+                              )}
                             </div>
                             {m.subject && (
                               <p className="text-xs font-medium text-text-main">
@@ -1511,12 +1564,34 @@ export default function AdminReportsPage() {
                           >
                             Reply via Email
                           </a>
+                          {m.public_consent && (
+                            <button
+                              type="button"
+                              disabled={busyId === m.id}
+                              onClick={() =>
+                                void handleUpdateMessageStatus(m.id, {
+                                  publicApproved: !m.public_approved,
+                                })
+                              }
+                              className={`rounded-full border px-3 py-1 text-[11px] font-medium ${
+                                m.public_approved
+                                  ? "border-amber-300 bg-surface-card text-amber-700 dark:border-amber-500/40 dark:text-amber-300"
+                                  : "border-sky-300 bg-surface-card text-sky-700 dark:border-sky-500/40 dark:text-sky-300"
+                              }`}
+                            >
+                              {m.public_approved
+                                ? "Revoke Public"
+                                : "Approve for Public"}
+                            </button>
+                          )}
                           {m.status === "unread" && (
                             <button
                               type="button"
                               disabled={busyId === m.id}
                               onClick={() =>
-                                void handleUpdateMessageStatus(m.id, "read")
+                                void handleUpdateMessageStatus(m.id, {
+                                  status: "read",
+                                })
                               }
                               className="rounded-full border border-surface-border bg-surface-card px-3 py-1 text-[11px] font-medium text-text-main"
                             >
@@ -1528,7 +1603,9 @@ export default function AdminReportsPage() {
                               type="button"
                               disabled={busyId === m.id}
                               onClick={() =>
-                                void handleUpdateMessageStatus(m.id, "replied")
+                                void handleUpdateMessageStatus(m.id, {
+                                  status: "replied",
+                                })
                               }
                               className="rounded-full border border-emerald-300 bg-surface-card px-3 py-1 text-[11px] font-medium text-emerald-700 dark:border-emerald-500/40 dark:text-emerald-300"
                             >
@@ -1540,7 +1617,9 @@ export default function AdminReportsPage() {
                               type="button"
                               disabled={busyId === m.id}
                               onClick={() =>
-                                void handleUpdateMessageStatus(m.id, "archived")
+                                void handleUpdateMessageStatus(m.id, {
+                                  status: "archived",
+                                })
                               }
                               className="rounded-full border border-surface-border bg-surface-card px-3 py-1 text-[11px] font-medium text-text-muted"
                             >

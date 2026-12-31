@@ -21,7 +21,11 @@ import { newId, nowIso } from "@clipstack/shared/firestore";
 import { getJsonFromS3 } from "@clipstack/shared/storage";
 import { requireAuthenticatedUser } from "@/lib/auth";
 import { COLLECTIONS, db } from "@/lib/db";
-import { addMediaRenderJob, getClipRenderQueueState } from "@/lib/redis";
+import {
+  addMediaRenderJob,
+  clearClipRenderCancellation,
+  getClipRenderQueueState,
+} from "@/lib/redis";
 import {
   buildRemovedTeamResponseIfNeeded,
   getUserDailyExportCounts,
@@ -102,10 +106,10 @@ export async function POST(
     };
 
     if (!row.source_r2_key) {
+      const freeRetentionDays = getPlanConfig("free").mediaRetentionDays ?? 30;
       return NextResponse.json(
         {
-          error:
-            "Original video was automatically deleted after 30 days on the Free plan. Re-upload the video or upgrade to Starter/Pro.",
+          error: `Original video was automatically deleted after ${freeRetentionDays} days on the Free plan. Re-upload the video or upgrade to Starter/Pro.`,
         },
         { status: 410 },
       );
@@ -250,9 +254,12 @@ export async function POST(
 
     const exportEventId = newId();
     await Promise.all([
+      clearClipRenderCancellation(id),
       db.collection(COLLECTIONS.clips).doc(id).update({
         status: "queued",
         error_message: null,
+        active_render_id: exportEventId,
+        render_cancelled_at: null,
         edit_data: updatedEditData,
       }),
       db.collection(COLLECTIONS.exportEvents).doc(exportEventId).set({
@@ -263,6 +270,7 @@ export async function POST(
         clip_id: row.clip_id,
         resolution: requestedResolution,
         aspect_ratio: requestedAspect,
+        caption_style_id: updatedEditData.captions.style_id || row.caption_preset,
         created_at: nowIso(),
       }),
     ]);
@@ -273,6 +281,7 @@ export async function POST(
         {
           projectId: row.project_id,
           clipId: row.clip_id,
+          exportEventId,
           resolution: requestedResolution,
           aspectRatio: requestedAspect,
           timelineClip: timeline.clips[0],
